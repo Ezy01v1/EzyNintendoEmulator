@@ -25,12 +25,15 @@ class State;
 //     y_scale, so a copy whose top is not 0 and whose y_scale is not 1 reads other rows there;
 //     here the rows are always the rectangle's own.
 //   - Each pair reads pixels 2i (color0) and 2i + 1 (color1) of that row.
-//   - The vertical copy filter: Dolphin weighs the rows above, at and below by its three
-//     coefficients and shifts right by 6. Here all of `filter_sum` (the sum of the seven
-//     BP 0x53/0x54 coefficients) weighs the row itself: Dolphin's "disable copy filter", its
-//     default (GetVRAMCopyFilterCoefficients), which keeps the brightness a game sets through
-//     the coefficients but drops the deflicker blur. Per channel: min((c * sum) >> 6 & 0x1FF,
-//     255); alpha untouched.
+//   - The vertical copy filter. Deviation from Dolphin's EFB-to-RAM encoder, which uses
+//     GetRAMCopyFilterCoefficients: the row above weighs coefficients 0 + 1, the row itself
+//     2 + 3 + 4, the row below 5 + 6, shifted right by 6. Here all of `filter_sum` (the sum of
+//     the seven BP 0x53/0x54 coefficients) weighs the row itself, as Dolphin's XFB-to-texture
+//     path does with "disable copy filter" ({0, sum, 0}, GetVRAMCopyFilterCoefficients). It
+//     is identical for the SDK's non-antialiased filter (0, 0, 21, 22, 21, 0, 0) and gives
+//     less blur than the hardware for the deflicker modes; the brightness a game sets through
+//     the coefficients is kept. Per channel: min((c * sum) >> 6 & 0x1FF, 255); alpha
+//     untouched.
 //   - Gamma: round(pow(c / 255, 1 / gamma) * 255) per RGB channel.
 //   - YUV with the hardware constants, colours as c / 255:
 //       Y = round(66 r + 129 g + 25 b + 16), U = round(-38 r - 74 g + 112 b + 128),
@@ -66,8 +69,8 @@ void write_xfb_copy(std::span<std::uint8_t> mem1, std::uint32_t dest, std::uint3
 //   8-15, blue 0-7), depth 0x51. RGBA6_Z24 drops each channel to 6 bits (c6 << 2 | c6 >> 4);
 //   RGB565_Z16 the colour to 5-6-5 bits (r5 << 3 | r5 >> 2, ...) and the depth to 16
 //   (z16 << 8 | z16 >> 8): Dolphin's RGBA8ToRGBA6ToRGBA8, RGBA8ToRGB565ToRGBA8 and
-//   Z24ToZ16ToZ24, recalled from Dolphin (BPFunctions.cpp's ClearScreen calls them; their
-//   source was not re-read for this task).
+//   Z24ToZ16ToZ24 (VideoCommon/VideoCommon.h, master; BPFunctions.cpp's ClearScreen calls
+//   them).
 void efb_copy(const State& state, Backend& backend, std::span<std::uint8_t> mem1, std::uint32_t copy,
               std::uint32_t at);
 

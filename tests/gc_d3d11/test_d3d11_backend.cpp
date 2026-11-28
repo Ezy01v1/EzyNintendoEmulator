@@ -27,7 +27,6 @@ std::vector<std::uint32_t> read_all_depth(gx::Backend& b) {
     return z;
 }
 std::uint32_t at(const std::vector<std::uint32_t>& px, int x, int y) { return px[static_cast<std::size_t>(y * kEfbWidth + x)]; }
-unsigned channel(std::uint32_t rgba, int i) { return (rgba >> (8 * i)) & 0xFF; }  // 0 R, 1 G, 2 B, 3 A
 
 gx::ClipVertex vertex(float x, float y, float r, float g, float b) {
     gx::ClipVertex v{};
@@ -47,23 +46,18 @@ TEST_CASE("WARP draws a vertex-coloured triangle") {
     backend->draw(gx::DrawState{}, tri);
     const auto px = read_all(*backend);
 
-    // Near each corner its colour dominates (the pixel centre is half a pixel inside).
-    const std::uint32_t red = at(px, 0, 0), green = at(px, 0, 526), blue = at(px, 319, 0);
-    CHECK(channel(red, 0) >= 250);
-    CHECK(channel(red, 1) <= 3);
-    CHECK(channel(red, 2) <= 3);
-    CHECK(channel(green, 1) >= 250);
-    CHECK(channel(green, 0) <= 3);
-    CHECK(channel(green, 2) <= 3);
-    CHECK(channel(blue, 2) >= 250);
-    CHECK(channel(blue, 0) <= 3);
-    CHECK(channel(blue, 1) <= 3);
-    CHECK(channel(red, 3) == 255);
-    // The middle of the triangle mixes all three.
-    const std::uint32_t mid = at(px, 100, 150);
-    CHECK(channel(mid, 0) > 20);
-    CHECK(channel(mid, 1) > 20);
-    CHECK(channel(mid, 2) > 20);
+    // Exact values. In pixels the triangle is red A (0, 0), green B (0, 528), blue C (320, 0);
+    // a pixel is sampled at its centre (x + 0.5, y + 0.5) and, with w = 1, the colour is the
+    // linear (barycentric) mix: blue = cx / 320, green = cy / 528, red = 1 - blue - green; each
+    // channel is then round(c * 255) (UNORM8), alpha 1 -> 255. Results are 0xAABBGGRR.
+    //   (0, 0):     red 0.99749 -> 254, green 0.00095 -> 0, blue 0.00156 -> 0
+    //   (0, 526):   red 0.00128 -> 0, green 0.99716 -> 254, blue 0.00156 -> 0
+    //   (319, 0):   red 0.00062 -> 0, green 0.00095 -> 0, blue 0.99844 -> 255 (254.60)
+    //   (100, 150): red 0.40090 -> 102 (102.23), green 0.28504 -> 73 (72.68), blue 0.31406 -> 80 (80.09)
+    CHECK(at(px, 0, 0) == 0xFF0000FEu);
+    CHECK(at(px, 0, 526) == 0xFF00FE00u);
+    CHECK(at(px, 319, 0) == 0xFFFF0000u);
+    CHECK(at(px, 100, 150) == 0xFF504966u);
     // Outside the triangle the clear colour is untouched.
     CHECK(at(px, 321, 0) == 0x80402010u);
     CHECK(at(px, 400, 10) == 0x80402010u);
@@ -76,7 +70,7 @@ TEST_CASE("WARP draws a vertex-coloured triangle") {
         state.scissor = gx::Rect{0, 0, 10, 10};
         backend->draw(state, tri);
         const auto px2 = read_all(*backend);
-        CHECK(channel(at(px2, 0, 0), 0) >= 250);
+        CHECK(at(px2, 0, 0) == 0xFF0000FEu);
         CHECK(at(px2, 10, 0) == 0x80402010u);
         CHECK(at(px2, 0, 527) == 0x80402010u);
     }

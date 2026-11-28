@@ -97,6 +97,9 @@ std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::pa
     std::unique_ptr<gc::GameCube> machine;
     try {
         machine = gc::GameCube::create(disc, make_gx_backend());
+    } catch (const gc::gx::BackendError& e) {
+        std::cerr << "The GameCube GX device (Direct3D 11, hardware and WARP) could not be created: " << e.what() << '\n';
+        return nullptr;
     } catch (const std::exception& e) {
         std::cerr << "The GameCube HLE boot failed: " << e.what() << '\n';
         return nullptr;
@@ -130,6 +133,8 @@ void GameCubeSystem::reset() {
             gc_ = std::move(machine);
             stop_reason_.clear();
         }
+    } catch (const gc::gx::BackendError& e) {
+        std::cerr << "The GameCube GX device (Direct3D 11, hardware and WARP) could not be created: " << e.what() << '\n';
     } catch (const std::exception& e) {
         std::cerr << "The GameCube HLE boot failed: " << e.what() << '\n';
     }

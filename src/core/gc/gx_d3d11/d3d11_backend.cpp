@@ -272,6 +272,9 @@ void D3d11Backend::clear(Rect rect, std::uint32_t rgba, std::uint32_t z, bool co
     if (!color && !alpha && !depth) return;
     ClearConstants constants{};
     for (int i = 0; i < 4; ++i) constants.color[i] = static_cast<float>((rgba >> (8 * i)) & 0xFF) / 255.0f;
+    // z / (2^24 - 1) as a float, written through SV_Depth to D24_UNORM. WARP gives every 24-bit
+    // value back exactly (tested); hardware may convert float to UNORM24 with a 1 LSB
+    // difference near 1.0, where a float has fewer than 24 fractional bits.
     constants.depth = static_cast<float>(static_cast<double>(z & 0xFFFFFF) / 16777215.0);
     context_->UpdateSubresource(clear_constants_.Get(), 0, nullptr, &constants, 0, 0);
 
