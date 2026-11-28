@@ -9,6 +9,7 @@
 #include "gc/gamecube.hpp"
 #include "gc/gekko/gekko.hpp"
 #include "gc/gx_fifo.hpp"
+#include "gc/gx/vertex_loader.hpp"
 #include "gc/gx_vertex.hpp"
 #include "gc/memory.hpp"
 #include "gc/pi.hpp"
@@ -707,4 +708,75 @@ TEST_CASE("the machine maps CP, PE and the pipe, and counts the FIFO per field")
     CHECK(s.gx_primitives_last_field == 0);
     CHECK(s.gx_commands_last_field[static_cast<std::size_t>(GxCommand::Nop)] == 0);
     CHECK(mem.read16(kPe + kPeToken) == 0x0042);
+}
+
+TEST_CASE("the FIFO hands primitives to the draw sink") {
+    GxRig rig;
+    rig.linked_fifo(0x20000, 0x20FE0);
+    struct Draw {
+        std::uint8_t primitive, vat;
+        std::vector<gx::LoadedVertex> vertices;
+    };
+    std::vector<Draw> draws;
+    std::vector<std::uint32_t> bps;
+    rig.gx.set_draw_sink([&](std::uint8_t primitive, std::uint8_t vat, std::vector<gx::LoadedVertex>&& v) {
+        draws.push_back({primitive, vat, std::move(v)});
+    });
+    rig.gx.set_bp_sink([&](std::uint32_t word) { bps.push_back(word); });
+
+    // Position xy u8 (fraction 1) and an RGBA8 color in VAT group 2: 6 bytes a vertex.
+    Cmds cmds;
+    cmds.cp(0x50, 1u << 9 | 1u << 13).cp(0x60, 0).cp(0x72, 1u << 4 | 5u << 14);
+    cmds.u8(0x92).u16(3);  // triangles, VAT 2
+    for (std::uint32_t i = 0; i < 3; ++i) cmds.u8(2 * i).u8(4).u8(0x10 + i).u8(0x20).u8(0x30).u8(0x40);
+    cmds.bp(0x40, 0x17).bp(0x47, 0x1234).bp(0x45, 0x02).pad();
+    rig.send(cmds);
+    REQUIRE(draws.size() == 1);
+    CHECK(draws[0].primitive == 2);  // GX_DRAW_TRIANGLES: opcode bits 3-6
+    CHECK(draws[0].vat == 2);
+    REQUIRE(draws[0].vertices.size() == 3);
+    CHECK(draws[0].vertices[2].pos[0] == 2.0f);
+    CHECK(draws[0].vertices[2].pos[1] == 2.0f);
+    CHECK(draws[0].vertices[2].color[0] == 0x40302012u);
+    CHECK(draws[0].vertices[2].color_count == 1);
+    // The counters and the PE are as without a sink.
+    CHECK(rig.gx.counters().primitives == 1);
+    CHECK(rig.gx.counters().vertices == 3);
+    CHECK(rig.gx.pe().read16(kPeToken) == 0x1234);
+    // Only BP registers with side effects reach the BP sink, with their stored value.
+    CHECK(bps == std::vector<std::uint32_t>{0x47001234u, 0x45000002u});
+
+    // A display list's primitives (a strip, VAT 2) and an EFB copy.
+    Cmds list;
+    list.u8(0x9A).u16(1).u8(6).u8(8).u8(1).u8(2).u8(3).u8(4).pad();
+    rig.put(0x30000, list);
+    rig.send(Cmds{}.call_dl(0x30000, 32).bp(0x52, 0).pad());
+    REQUIRE(draws.size() == 2);
+    CHECK(draws[1].primitive == 3);  // GX_DRAW_TRIANGLE_STRIP
+    CHECK(draws[1].vertices[0].pos[0] == 3.0f);
+    CHECK(bps.back() == 0x52000000u);
+
+    // A loader error stops at the primitive: an indexed position outside MEM1.
+    rig.send(Cmds{}.cp(0x50, 2u << 9).cp(0x72, 0).cp(0xA0, 0x017FFFFF).pad());
+    CHECK_THROWS_AS(rig.send(Cmds{}.u8(0x92).u16(1).u8(0).pad()), gx::GxError);
+}
+
+TEST_CASE("an unmodelled GX register through the FIFO stops naming it and the command's address") {
+    GxRig rig;
+    rig.linked_fifo(0x20000, 0x20FE0);
+    try {
+        rig.send(Cmds{}.nop(3).bp(0x4C, 0).pad());
+        FAIL("no error");
+    } catch (const gx::GxError& e) {
+        CHECK(e.word_or_address == 0x4C);
+        CHECK(std::string(e.what()).find("0x00020003") != std::string::npos);
+    }
+    GxRig rig2;
+    rig2.linked_fifo(0x20000, 0x20FE0);
+    try {
+        rig2.send(Cmds{}.xf(0x1013, 1).pad());
+        FAIL("no error");
+    } catch (const gx::GxError& e) {
+        CHECK(e.word_or_address == 0x1013);
+    }
 }
