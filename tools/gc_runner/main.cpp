@@ -8,17 +8,22 @@
 //       and exits with code 1.
 //   --dump-end: debugging; after the run, also prints the pc, the PC trace and the DSP's log
 //       (the microcode the DSP ROM booted and the last CPU->DSP mails).
+//   --gx-warp: the GX draws on WARP (Direct3D 11's software rasterizer) instead of the PC's
+//       graphics card (the default, Direct3D 11 hardware).
 #include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gc/dsp.hpp"
 #include "gc/gamecube.hpp"
+#include "gc/gx_d3d11/d3d11_backend.hpp"
 #include "gc_run.hpp"
 
 namespace {
@@ -84,7 +89,7 @@ void dump_state(ezy::gc::GameCube& gc) {
 }
 
 int usage() {
-    std::cerr << "Usage: ezy_gc_runner <disc.iso|.gcm> --fields N [--screenshot out.bmp] [--trace N] [--dump-end]\n";
+    std::cerr << "Usage: ezy_gc_runner <disc.iso|.gcm> --fields N [--screenshot out.bmp] [--trace N] [--dump-end] [--gx-warp]\n";
     return 2;
 }
 
@@ -94,7 +99,7 @@ int main(int argc, char* argv[]) {
     if (argc < 2) return usage();
     int fields = 600, trace = 64;
     std::string screenshot;
-    bool dump_end = false;
+    bool dump_end = false, gx_warp = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--fields" && i + 1 < argc) {
@@ -103,6 +108,8 @@ int main(int argc, char* argv[]) {
             if (!parse_int(argv[++i], trace)) return usage();
         } else if (arg == "--dump-end") {
             dump_end = true;
+        } else if (arg == "--gx-warp") {
+            gx_warp = true;
         } else if (arg == "--screenshot" && i + 1 < argc) {
             screenshot = argv[++i];
         } else {
@@ -111,9 +118,16 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    std::unique_ptr<ezy::gc::gx::Backend> backend;
+    try {
+        backend = ezy::gc::gx::make_d3d11_backend(gx_warp);
+    } catch (const std::exception& e) {
+        std::cerr << "The GX device could not be created: " << e.what() << '\n';
+        return 1;
+    }
     std::unique_ptr<ezy::gc::GameCube> gc;
     try {
-        gc = ezy::gc::GameCube::create(argv[1]);
+        gc = ezy::gc::GameCube::create(argv[1], std::move(backend));
     } catch (const std::exception& e) {
         std::cerr << "The HLE boot failed: " << e.what() << '\n';
         return 1;

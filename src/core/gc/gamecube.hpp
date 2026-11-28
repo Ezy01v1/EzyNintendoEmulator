@@ -11,6 +11,7 @@
 #include "gc/dsp.hpp"
 #include "gc/exi.hpp"
 #include "gc/gekko/gekko.hpp"
+#include "gc/gx/backend.hpp"
 #include "gc/gx_fifo.hpp"
 #include "gc/memory.hpp"
 #include "gc/mi.hpp"
@@ -44,8 +45,11 @@ struct Stats {
 class GameCube {
 public:
     // Opens the disc, builds the machine and HLE-boots it. nullptr (reason on stderr) when
-    // the disc cannot be opened; the HLE boot's std::runtime_error propagates.
-    static std::unique_ptr<GameCube> create(const std::filesystem::path& disc);
+    // the disc cannot be opened; the HLE boot's std::runtime_error propagates. `backend` is the
+    // graphics device the GX uses (the runner and ezyemu pass Direct3D 11's, from
+    // ezy_gc_d3d11); nullptr gives gx::make_null_backend(), for tests that do not render.
+    static std::unique_ptr<GameCube> create(const std::filesystem::path& disc,
+                                            std::unique_ptr<gx::Backend> backend = nullptr);
     ~GameCube();
     GameCube(const GameCube&) = delete;
     GameCube& operator=(const GameCube&) = delete;
@@ -88,11 +92,13 @@ public:
     Ai& ai() { return ai_; }
     Dsp& dsp() { return dsp_; }
     GxFifo& gx() { return gx_; }
+    gx::Backend& backend() { return *backend_; }
     Disc& disc() { return *disc_; }
 
 private:
-    explicit GameCube(std::unique_ptr<Disc> disc);
+    GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> backend);
 
+    std::unique_ptr<gx::Backend> backend_;  // before gx_, which points at it
     std::unique_ptr<Disc> disc_;
     Memory memory_;
     Gekko cpu_;

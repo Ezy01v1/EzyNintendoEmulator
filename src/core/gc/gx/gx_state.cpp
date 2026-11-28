@@ -49,7 +49,7 @@ bool State::is_xf_address(std::uint32_t a) {
         return a < 0x100 || (a >= 0x400 && a < 0x460) || (a >= 0x500 && a < 0x680);
     }
     if (a >= kXfSize) return false;
-    // XFRegWritten's unknown registers.
+    // XFRegWritten's "Unknown XF Reg" cases, and 0x1048-0x104F (its "Possible Normal Mtx XF reg?" case).
     return !(a == 0x1007 || (a >= 0x1013 && a <= 0x1017) || (a >= 0x1027 && a <= 0x103E) || (a >= 0x1048 && a <= 0x104F));
 }
 

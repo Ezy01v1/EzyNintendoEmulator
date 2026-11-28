@@ -4,10 +4,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <utility>
 #include <vector>
 
+#include "gc/gx/backend.hpp"
 #include "gc/gx/gx_state.hpp"
 #include "gc/gx/vertex_loader.hpp"
 #include "gc/gx_vertex.hpp"
@@ -106,7 +108,7 @@ struct GxCounters {
 // size, the rest is drawing state. A register the state does not model throws gx::GxError
 // (a BusError) naming it, with the command's address added to the message.
 //
-// Sinks (Task 2 wires the backend to them). With no sink set nothing is decoded and the FIFO
+// Sinks (a later task wires the drawing to them). With no sink set nothing is decoded and the FIFO
 // behaves as without them.
 //   draw sink: every primitive, after it is sized, with its type (opcode bits 3-6,
 //     gx::Primitive), its VAT group and its vertices decoded by gx::load_vertices (indexed
@@ -120,15 +122,11 @@ struct GxCounters {
 //   45 draw done: low byte 0x02 raises the PE finish signal; any other value throws.
 //   47 token: the PE token = value bits 0-15.   48 token with interrupt: also raises the PE
 //      token signal.
-//   52 EFB copy (UPE_Copy): with copy_to_xfb (bit 14) and clear (bit 11), the clear color
-//      (0x4F: alpha 8-15, red 0-7; 0x50: green 8-15, blue 0-7) is written as YUV 4:2:2 (Y U Y
-//      V, rgb_to_yuv) over the XFB area the copy targets: from 0x4B << 5, a row every 0x4D << 5
-//      bytes, the width of the rectangle 0x49 (x 0-9, y 10-19) / 0x4A (width - 1, height - 1),
-//      clamped to the 640x528 EFB, and Dolphin's height 1 + (height - 1) * yScale with yScale
-//      = 256 / 0x4E when scale_invert (bit 10), else 0x4E / 256. Nothing is written when the
-//      origin is outside the EFB or the stride is 0 (Dolphin copies nothing then). Every other
-//      copy (to a texture, or to the XFB without clearing) is accepted, no effect: the EFB is
-//      not drawn in this sub-project. The XFB area outside MEM1 throws BusError.
+//   52 EFB copy (UPE_Copy): gx::efb_copy (gc/gx/efb_copy.hpp documents it) on the backend: a
+//      copy to the XFB reads the EFB rectangle through the backend and writes it to MEM1 as
+//      YUV 4:2:2, with or without clear; with clear, the rectangle is then cleared through the
+//      backend (also for a copy to a texture, which itself is accepted with no effect until
+//      Task 6). An XFB area outside MEM1 throws BusError (gx::GxError) with its address.
 //   Every other BP register is store-only here (drawing state, in gx::State).
 //
 // PE registers, 16 bits (a 32-bit access throws), offsets from 0x0C001000:
@@ -169,6 +167,12 @@ public:
     [[nodiscard]] const VertexFormat& vertex_format() const { return state_.vertex_format(); }
     [[nodiscard]] std::uint32_t bp(std::uint8_t reg) const { return state_.bp(reg); }
     [[nodiscard]] const gx::State& state() const { return state_; }
+
+    // The graphics device the EFB copies read and clear (not owned; it must outlive the FIFO or
+    // be replaced first). nullptr, and the default, is a gx::NullBackend of the FIFO's own,
+    // which reads back black.
+    void set_backend(gx::Backend* backend) { backend_ = backend ? backend : own_backend_.get(); }
+    [[nodiscard]] gx::Backend& backend() { return *backend_; }
 
     using DrawSink = std::function<void(std::uint8_t primitive, std::uint8_t vat, std::vector<gx::LoadedVertex>&&)>;
     using BpSink = std::function<void(std::uint32_t)>;
@@ -246,6 +250,8 @@ private:
 
     // The CP/XF/BP register state and the sinks.
     gx::State state_;
+    std::unique_ptr<gx::Backend> own_backend_ = gx::make_null_backend();
+    gx::Backend* backend_ = own_backend_.get();
     DrawSink draw_sink_;
     BpSink bp_sink_;
 

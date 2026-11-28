@@ -7,14 +7,16 @@
 
 namespace ezy::gc {
 
-std::unique_ptr<GameCube> GameCube::create(const std::filesystem::path& path) {
+std::unique_ptr<GameCube> GameCube::create(const std::filesystem::path& path, std::unique_ptr<gx::Backend> backend) {
     auto disc = Disc::open(path);
     if (!disc) return nullptr;
-    return std::unique_ptr<GameCube>(new GameCube(std::move(disc)));
+    if (!backend) backend = gx::make_null_backend();
+    return std::unique_ptr<GameCube>(new GameCube(std::move(disc), std::move(backend)));
 }
 
-GameCube::GameCube(std::unique_ptr<Disc> disc)
-    : disc_(std::move(disc)),
+GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> backend)
+    : backend_(std::move(backend)),
+      disc_(std::move(disc)),
       cpu_(memory_),
       vi_(scheduler_, pi_),
       di_(scheduler_, pi_, memory_.mem1(), *disc_),
@@ -35,6 +37,9 @@ GameCube::GameCube(std::unique_ptr<Disc> disc)
     memory_.map_mmio(MmioBlock::Exi, &exi_);
     memory_.map_mmio(MmioBlock::Ai, &ai_);
     memory_.set_write_gather_pipe(&gx_);
+    // The GX's EFB copies read and clear the backend's EFB. The draw sink stays unset: the
+    // transform that turns the FIFO's vertices into draws is Task 3's.
+    gx_.set_backend(backend_.get());
 
     // Interrupt wiring: peripherals -> PI cause bits -> the Gekko's external interrupt line.
     pi_.set_line_sink([this](bool level) { cpu_.set_external_interrupt(level); });

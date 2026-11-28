@@ -83,9 +83,10 @@ struct PostTexGen {
 //   clip disable, 0x1008 VTXSPECS (accepted, stored), 0x1009 numChan, 0x100A-B ambient, 0x100C-D
 //   material, 0x100E-F color, 0x1010-11 alpha, 0x1012 dual tex, 0x1018-0x1019 MATRIXINDA/B,
 //   0x101A-0x101F viewport, 0x1020-0x1026 projection, 0x103F numTexGens, 0x1040-0x1047 texgen,
-//   0x1050-0x1057 post texgen. The addresses XFRegWritten calls unknown throw: 0x1007,
-//   0x1013-0x1017, 0x1027-0x103E, 0x1048-0x104F; so does anything from 0x1058 up (Dolphin
-//   drops it with a warning).
+//   0x1050-0x1057 post texgen. Throw: 0x1007, 0x1013-0x1017 and 0x1027-0x103E (XFRegWritten's
+//   "Unknown XF Reg" cases), 0x1048-0x104F (XFRegWritten has its own case for them, "Possible
+//   Normal Mtx XF reg?", that only logs: not modelled here), and anything from 0x1058 up
+//   (Dolphin drops it with a warning).
 //   A LOAD_XF_REG is checked whole before any word is written. Deviation: Dolphin writes the
 //   valid part of a load that runs off the end; here it stops.
 // LOAD_INDX_A..D (OpcodeDecoding.h): array 12 + which; the word's bits 16-31 are the index,
@@ -95,7 +96,9 @@ struct PostTexGen {
 //   after any load but one of 0xFE itself. Stored: every register BPWritten handles, the BPMEM_*
 //   of BPMemory.h. Not registers, throw: 0x05, 0x4C, 0x5A-0x5F, 0x6A-0x7F, the UNKNOWN slot of
 //   each texture unit (0x9C-0x9F, 0xBC-0xBF: TexUnitAddress register 7) and 0xFF; BPWritten
-//   reaches "Unknown BP opcode" for those.
+//   reaches "Unknown BP opcode" for those. Deviation (deliberate): such a register throws on
+//   any load, even one that leaves the stored value unchanged; Dolphin only warns, and only
+//   when the value changes.
 class State {
 public:
     static constexpr std::uint32_t kXfSize = 0x1058;  // XFMEM_REGISTERS_END, in words

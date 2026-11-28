@@ -5,9 +5,9 @@
 #include <string>
 
 #include "gc/gekko/gekko.hpp"
+#include "gc/gx/efb_copy.hpp"
 #include "gc/memory.hpp"
 #include "gc/pi.hpp"
-#include "gc/vi.hpp"
 
 namespace ezy::gc {
 
@@ -33,13 +33,8 @@ constexpr std::uint16_t kPeTokenEnable = 1u << 0, kPeFinishEnable = 1u << 1, kPe
                         kPeFinishAck = 1u << 3;
 constexpr std::uint32_t kPeConfigLast = 0x08, kPeCtrl = 0x0A, kPeToken = 0x0E;
 
-// BP registers with side effects or that the EFB copy reads (BPMemory.h).
-constexpr std::uint8_t kBpDrawDone = 0x45, kBpToken = 0x47, kBpTokenInt = 0x48, kBpEfbTopLeft = 0x49,
-                       kBpEfbSize = 0x4A, kBpCopyDest = 0x4B, kBpCopyStride = 0x4D, kBpCopyYScale = 0x4E,
-                       kBpClearAr = 0x4F, kBpClearGb = 0x50, kBpCopy = 0x52;
-// UPE_Copy bits.
-constexpr std::uint32_t kCopyScaleInvert = 1u << 10, kCopyClear = 1u << 11, kCopyToXfb = 1u << 14;
-constexpr std::uint32_t kEfbWidth = 640, kEfbHeight = 528;
+// BP registers with side effects (BPMemory.h).
+constexpr std::uint8_t kBpDrawDone = 0x45, kBpToken = 0x47, kBpTokenInt = 0x48, kBpCopy = 0x52;
 
 std::string hex32(std::uint32_t value) {
     char b[11];
@@ -327,42 +322,7 @@ void GxFifo::run_bp_effect(std::uint8_t reg, std::uint32_t stored, std::uint32_t
 }
 
 void GxFifo::efb_copy(std::uint32_t copy, std::uint32_t at) {
-    // Only a clearing copy to the XFB writes anything: the EFB is not drawn, so a copy that does
-    // not clear (or one to a texture) is accepted with no effect.
-    if (!(copy & kCopyToXfb) || !(copy & kCopyClear)) return;
-    const std::uint32_t top_left = state_.bp(kBpEfbTopLeft), size = state_.bp(kBpEfbSize);
-    const std::uint32_t x = top_left & 0x3FF, y = (top_left >> 10) & 0x3FF;
-    if (x >= kEfbWidth || y >= kEfbHeight) return;  // Dolphin copies nothing from outside the EFB
-    const std::uint32_t width = std::min(x + (size & 0x3FF) + 1, kEfbWidth) - x;
-    const std::uint32_t stride = state_.bp(kBpCopyStride) << 5;
-    if (stride == 0) return;  // Dolphin copies only with a stride
-    // Dolphin's XFB height: 1 + (height - 1) * yScale, in float, truncated.
-    const std::uint32_t y_scale_reg = state_.bp(kBpCopyYScale);
-    float y_scale;
-    if (copy & kCopyScaleInvert) {
-        if (y_scale_reg == 0) {
-            throw BusError("EFB copy at " + hex32(at) + " with scale_invert and a y scale of 0 is not modeled", at);
-        }
-        y_scale = 256.0f / static_cast<float>(y_scale_reg);
-    } else {
-        y_scale = static_cast<float>(y_scale_reg) / 256.0f;
-    }
-    const auto rows = static_cast<std::uint32_t>(1.0f + static_cast<float>((size >> 10) & 0x3FF) * y_scale);
-    const std::uint32_t dest = state_.bp(kBpCopyDest) << 5;
-    const std::uint32_t row_bytes = 2 * width;
-    if (std::uint64_t{dest} + std::uint64_t{rows - 1} * stride + row_bytes > mem1_.size()) {
-        throw BusError("EFB copy at " + hex32(at) + " to the XFB at " + hex32(dest) + " (" + std::to_string(rows) +
-                           " rows of " + std::to_string(row_bytes) + " bytes, stride " + std::to_string(stride) +
-                           ") runs past MEM1",
-                       dest);
-    }
-    const std::uint32_t ar = state_.bp(kBpClearAr), gb = state_.bp(kBpClearGb);
-    const Yuv c = rgb_to_yuv(static_cast<int>(ar & 0xFF), static_cast<int>((gb >> 8) & 0xFF), static_cast<int>(gb & 0xFF));
-    const std::uint8_t pattern[4] = {c.y, c.u, c.y, c.v};  // two pixels, 4:2:2
-    for (std::uint32_t row = 0; row < rows; ++row) {
-        std::uint8_t* out = mem1_.data() + dest + std::size_t{row} * stride;
-        for (std::uint32_t i = 0; i < row_bytes; ++i) out[i] = pattern[i & 3];
-    }
+    with_address(at, [&] { gx::efb_copy(state_, *backend_, mem1_, copy, at); });
 }
 
 // --- CP registers ---

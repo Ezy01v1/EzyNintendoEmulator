@@ -10,6 +10,8 @@
 
 #include "debug_ui.hpp"
 #include "gc/gekko/gekko.hpp"
+#include "gc/gx/backend.hpp"
+#include "gc/gx_d3d11/d3d11_backend.hpp"
 #include "gc/pi.hpp"
 
 namespace ezy::frontend {
@@ -77,12 +79,24 @@ std::uint8_t stick_byte(std::int16_t pad, bool keys_negative, bool keys_positive
     return static_cast<std::uint8_t>(128 + std::clamp(offset, -kStickRange, kStickRange));
 }
 
+// The GX's device: Direct3D 11 on the graphics card, or WARP (Direct3D's software rasterizer,
+// always present on Windows 10/11) when the card's device cannot be created. A WARP failure
+// throws gx::BackendError.
+std::unique_ptr<gc::gx::Backend> make_gx_backend() {
+    try {
+        return gc::gx::make_d3d11_backend(false);
+    } catch (const gc::gx::BackendError& e) {
+        std::cerr << "Warning: " << e.what() << "; the GameCube GX falls back to WARP (software).\n";
+        return gc::gx::make_d3d11_backend(true);
+    }
+}
+
 }  // namespace
 
 std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::path& disc) {
     std::unique_ptr<gc::GameCube> machine;
     try {
-        machine = gc::GameCube::create(disc);
+        machine = gc::GameCube::create(disc, make_gx_backend());
     } catch (const std::exception& e) {
         std::cerr << "The GameCube HLE boot failed: " << e.what() << '\n';
         return nullptr;
@@ -112,7 +126,7 @@ void GameCubeSystem::step_instruction() {
 
 void GameCubeSystem::reset() {
     try {
-        if (auto machine = gc::GameCube::create(disc_)) {
+        if (auto machine = gc::GameCube::create(disc_, make_gx_backend())) {
             gc_ = std::move(machine);
             stop_reason_.clear();
         }
