@@ -362,8 +362,9 @@ Diseño: `docs/superpowers/specs/2026-11-21-gamecube-base-design.md`. Subproyect
   2026-11-24 en `docs/superpowers/`. Las tareas 1 y 2 completaron el estado GX, la carga de vértices,
   el backend D3D11 y la copia del EFB al XFB. La tarea 3 incorpora transformación, iluminación,
   texgen, primitivas, recorte y profundidad. En el campo 400 de MKDD se ven Lakitu y el
-  semáforo. La tarea 4 añadió texturas, paletas, caché y mipmaps. Sigue la **tarea 5 (TEV,
-  alfa, mezcla, niebla y formatos del EFB)**. Ver
+  semáforo. La tarea 4 añadió texturas, paletas, caché y mipmaps. La tarea 5 añadió TEV,
+  prueba alfa, mezcla, niebla y formatos del EFB. Sigue la **tarea 6 (copias del EFB a
+  textura)** y después la 7 (MKDD hasta la pantalla de título). Ver
   `docs/progress/2026-11-24-gamecube-mkdd-title.md`.
 - [ ] Subproyecto 3 (audio): mezclar de verdad en el HLE Zelda (VPB, AFC, reverberación) y reproducir el AI.
 - Ojo: `ezy_gc_tests` en Debug tarda ~75 s de su límite de 120 s en ctest (la prueba de tiempos del VI
@@ -982,3 +983,7 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
 - 2026-12-02 — La tarea 4 de GameCube GX añade formatos de textura, TLUT, caché por contenido y muestreo
   con mipmaps. MKDD completó 400 campos en WARP y ya muestra detalles de textura en Lakitu y el semáforo.
   Sigue el combinador TEV de la tarea 5 para el color final.
+- 2026-12-02 — La tarea 5 de GameCube GX genera el pixel shader HLSL desde el TEV (aritmética entera
+  de Dolphin), con prueba alfa, mezcla de doble fuente, operaciones lógicas D3D11.1, RGBA6 con dither
+  y niebla. 13/13 suites Debug; Release limpio con /W4. MKDD completó 400 campos en WARP y ya muestra
+  a Lakitu, la nube y el semáforo con su color final. Sigue la tarea 6 (copias del EFB a textura).
