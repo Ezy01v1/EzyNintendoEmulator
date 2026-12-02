@@ -13,6 +13,7 @@
 #include "gc/gx/draw_state.hpp"
 #include "gc/gx/gx_state.hpp"
 #include "gc/gx/primitives.hpp"
+#include "gc/gx/texture_cache.hpp"
 #include "gc/gx/transform.hpp"
 #include "gc/gx/vertex_loader.hpp"
 #include "gc/gx_d3d11/d3d11_backend.hpp"
@@ -35,7 +36,7 @@ void bp(gx::State& s, std::uint8_t reg, std::uint32_t value) { s.load_bp(std::ui
 
 // The EFB-sized viewport and scissor the SDK sets, an identity position matrix, an orthographic
 // projection that passes x, y, z through (clip = (x, y, z, 1)), and one colour channel that is
-// the vertex colour (material from the vertex, unlit: (c * 256) >> 8 = c).
+// the vertex colour (material from the vertex, unlit: (c * 256) >> 8 = c), and the TEV below.
 gx::State setup(std::span<const std::uint8_t> mem1 = {}) {
     gx::State s(mem1);
     xff(s, 0, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0});
@@ -47,6 +48,15 @@ gx::State setup(std::span<const std::uint8_t> mem1 = {}) {
     bp(s, 0x20, 342u << 12 | 342u);
     bp(s, 0x21, (342u + 639u) << 12 | (342u + 527u));
     bp(s, 0x59, 171u | 171u << 10);
+    // The pixel pipeline the SDK sets up: one TEV stage passing the raster colour and alpha
+    // (colour d = RASC, alpha d = RASA, clamped), swap table 0 the identity, an alpha test that
+    // always passes, and colour and alpha updates on.
+    bp(s, 0xC0, 0x08FFFA);
+    bp(s, 0xC1, 0x08FFD0);
+    bp(s, 0xF6, 0u | 1u << 2);
+    bp(s, 0xF7, 2u | 3u << 2);
+    bp(s, 0xF3, 7u << 16 | 7u << 19);
+    bp(s, 0x41, 1u << 3 | 1u << 4);
     return s;
 }
 
@@ -64,7 +74,11 @@ void quad(gx::Backend& b, const gx::State& s, float z, std::uint32_t rgba) {
     }
     const auto clip = gx::transform(s, v);
     const auto tris = gx::assemble(static_cast<std::uint8_t>(gx::Primitive::Quads), clip, gx::cull_mode(s));
-    b.draw(gx::draw_state(s), tris);
+    // As GameCube's draw sink: the draw state, then the textures its stages sample.
+    auto draw = gx::draw_state(s);
+    gx::TextureCache textures(b);
+    textures.bind_draw_textures(s, draw);
+    b.draw(draw, tris);
 }
 
 std::uint32_t pixel(gx::Backend& b, int x, int y) {

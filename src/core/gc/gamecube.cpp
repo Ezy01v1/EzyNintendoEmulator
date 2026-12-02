@@ -43,8 +43,9 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
     memory_.set_write_gather_pipe(&gx_);
     // The GX's EFB copies read and clear the backend's EFB, and its primitives draw into it:
     // XF on the CPU (gx::transform), then the triangles with the console's winding, culled
-    // (gx::assemble), then the backend with the viewport, scissor and depth of the registers.
-    // Task 4 previews the raw sample for textured draws. Task 5 applies TEV.
+    // (gx::assemble), then the backend with the draw state of the registers (viewport,
+    // scissor, depth, blend, the TEV's pixel shader key and constants) and the textures the TEV
+    // stages sample.
     gx_.set_backend(backend_.get());
     gx_.set_draw_sink([this](std::uint8_t primitive, std::uint8_t, std::vector<gx::LoadedVertex>&& vertices) {
         const gx::State& state = gx_.state();

@@ -10,6 +10,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "gc/gx/pixel_key.hpp"
+
 namespace ezy::gc::gx {
 
 // The embedded frame buffer (EFB) the GX draws into: 640x528 pixels (Dolphin's EFB_WIDTH and
@@ -50,10 +52,6 @@ struct TextureKey {
     unsigned levels = 1;
     bool operator==(const TextureKey&) const = default;
 };
-// Task 5 fills in the TEV and pixel pipeline.
-struct PixelShaderKey {
-    bool operator==(const PixelShaderKey&) const = default;
-};
 // A texture the backend created; id 0 is "no texture".
 struct TextureHandle {
     std::uint32_t id = 0;
@@ -65,10 +63,9 @@ struct TextureHandle {
 enum class CompareFunc : std::uint8_t { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always };
 // The GX blend factors in the hardware's order (BPMemory.h SrcBlendFactor/DstBlendFactor).
 // `Color`/`InvColor` are the destination colour as a source factor and the source colour as a
-// destination factor.
+// destination factor. `SrcAlpha` is the TEV's 8-bit alpha (the shader's second output), not
+// the 6-bit alpha an RGBA6 EFB stores.
 enum class BlendFactor : std::uint8_t { Zero, One, Color, InvColor, SrcAlpha, InvSrcAlpha, DstAlpha, InvDstAlpha };
-// What BP 0x41 (blend mode) selects: no blending, blending, a logic op, or subtraction.
-enum class BlendMode : std::uint8_t { None, Blend, LogicOp, Subtract };
 // The EFB pixel format (BP 0x43 bits 0-2, BPMemory.h PixelFormat).
 enum class EfbFormat : std::uint8_t { RGB8_Z24, RGBA6_Z24, RGB565_Z16, Z24, Y8, U8, V8, YUV420 };
 
@@ -82,11 +79,17 @@ struct DepthState {
     CompareFunc func = CompareFunc::Always;
     bool update = false;
 };
+// The host blend from BP 0x41/0x42/0x43/0xF3, as Dolphin's BlendingState::Generate (see
+// draw_state.hpp): blending with separate colour and alpha factors (subtract: dst - src), or a
+// logic op on the integer colour (BP 0x41 bits 12-15, never NoOp, which only masks writes).
 struct BlendState {
-    BlendMode mode = BlendMode::None;
+    bool enable = false, subtract = false, subtract_alpha = false;
     BlendFactor src = BlendFactor::One, dst = BlendFactor::Zero;
-    std::uint8_t logic_op = 3;  // BP 0x41 bits 12-15; 3 = copy
+    BlendFactor src_alpha = BlendFactor::One, dst_alpha = BlendFactor::Zero;
+    bool logic_op = false;
+    std::uint8_t logic_mode = 3;  // 3 = copy
     bool color_update = true, alpha_update = true;
+    bool operator==(const BlendState&) const = default;
 };
 
 enum class TextureWrap : std::uint8_t { Clamp, Repeat, Mirror };
@@ -99,16 +102,9 @@ struct TextureSampler {
     auto operator<=>(const TextureSampler&) const = default;
 };
 
-// Temporary colour preview before TEV. The coordinate scales convert generated S,T to
-// normalized D3D11 coordinates, with Q kept for projective sampling.
-struct TexturePreview {
-    int unit = -1;
-    unsigned coordinate = 0;
-    float scale_s = 1, scale_t = 1;
-};
-
-// Everything a draw needs besides its vertices. Tasks 3-5 fill in the parts they own; the
-// defaults draw unblended, untextured and without depth into the whole EFB.
+// Everything a draw needs besides its vertices. The defaults draw colour 0 unblended,
+// untextured and without depth into the whole EFB. `textures` and `samplers` are by texture map
+// (the stages' texmap); a stage that samples needs its texture bound.
 struct DrawState {
     DrawViewport viewport;
     Rect scissor{0, 0, kEfbWidth, kEfbHeight};
@@ -116,8 +112,8 @@ struct DrawState {
     BlendState blend;
     std::array<TextureHandle, 8> textures{};
     std::array<TextureSampler, 8> samplers{};
-    TexturePreview texture_preview;
     PixelShaderKey pixel;
+    PixelConstants constants;
     EfbFormat efb_format = EfbFormat::RGB8_Z24;
 };
 
@@ -167,8 +163,3 @@ private:
 [[nodiscard]] std::unique_ptr<Backend> make_null_backend();
 
 }  // namespace ezy::gc::gx
-
-template <>
-struct std::hash<ezy::gc::gx::PixelShaderKey> {
-    std::size_t operator()(const ezy::gc::gx::PixelShaderKey&) const noexcept { return 0; }
-};

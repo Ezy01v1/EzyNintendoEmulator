@@ -152,6 +152,13 @@ public:
         return (bp(static_cast<std::uint8_t>(0x28 + stage / 2)) >> (12 * (stage % 2))) & 0xFFF;
     }
     [[nodiscard]] std::span<const std::uint16_t> palette(std::size_t offset, std::size_t entries) const;
+    // The TEV colour registers (prev, c0, c1, c2) and konst colours K0-K3, RGBA, signed 11-bit.
+    // BP 0xE0 + 2i (RA: red bits 0-10, alpha 12-22) and 0xE1 + 2i (BG: blue 0-10, green 12-22)
+    // set two channels of register i, of the konst colour when bit 23 is set (BPStructs.cpp
+    // BPMEM_TEV_COLOR_RA/BG: the hardware keeps both sets behind the same addresses).
+    using TevRegisters = std::array<std::array<std::int32_t, 4>, 4>;
+    [[nodiscard]] const TevRegisters& tev_colors() const { return tev_colors_; }
+    [[nodiscard]] const TevRegisters& tev_konst() const { return tev_konst_; }
 
     // Whether `reg` is a BP register (else load_bp throws), and whether it has a side effect
     // the FIFO hands to its BP sink: Dolphin's BPWritten runs these even when the value does
@@ -170,6 +177,7 @@ private:
     std::array<std::uint32_t, array::kCount> array_base_{}, array_stride_{};
     std::array<std::uint32_t, kXfSize> xf_{};
     std::array<std::uint32_t, 256> bp_{};
+    TevRegisters tev_colors_{}, tev_konst_{};
 };
 
 }  // namespace ezy::gc::gx

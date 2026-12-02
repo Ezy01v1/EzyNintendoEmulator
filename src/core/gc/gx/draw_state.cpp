@@ -75,6 +75,73 @@ std::uint32_t uniform_rgb24(const State& state, int texture) {
     return first;
 }
 
+// RenderState.cpp RemoveDstAlphaUsage / RemoveDstColorUsage / RemoveSrcColorUsage. The source
+// and destination factor enums share their numbers; `source` tells them apart.
+BlendFactor without_dst_alpha(BlendFactor f) {
+    if (f == BlendFactor::DstAlpha) return BlendFactor::One;
+    if (f == BlendFactor::InvDstAlpha) return BlendFactor::Zero;
+    return f;
+}
+BlendFactor alpha_factor(BlendFactor f, bool source) {
+    if (f == BlendFactor::Color) return source ? BlendFactor::DstAlpha : BlendFactor::SrcAlpha;
+    if (f == BlendFactor::InvColor) return source ? BlendFactor::InvDstAlpha : BlendFactor::InvSrcAlpha;
+    return f;
+}
+
+// BlendingState::Generate.
+BlendState blend_state(const State& state) {
+    BlendState b;
+    const std::uint32_t mode = state.bp(0x41);
+    const bool target_has_alpha = (state.bp(0x43) & 7) == 1;  // RGBA6_Z24
+    const bool may_pass = alpha_test_result(state.bp(0xF3)) != AlphaTestResult::Fail;
+    b.color_update = (mode >> 3 & 1) != 0 && may_pass;
+    b.alpha_update = (mode >> 4 & 1) != 0 && target_has_alpha && may_pass;
+    const bool dst_alpha = (state.bp(0x42) >> 8 & 1) != 0 && b.alpha_update;
+    if ((mode & 1) != 0) {
+        b.enable = true;
+        if ((mode >> 11 & 1) != 0) {
+            b.subtract = b.subtract_alpha = true;
+            b.src = b.src_alpha = BlendFactor::One;
+            b.dst = b.dst_alpha = BlendFactor::One;
+            if (dst_alpha) {
+                b.subtract_alpha = false;
+                b.src_alpha = BlendFactor::One;
+                b.dst_alpha = BlendFactor::Zero;
+            }
+        } else {
+            b.src = static_cast<BlendFactor>(mode >> 8 & 7);
+            b.dst = static_cast<BlendFactor>(mode >> 5 & 7);
+            if (!target_has_alpha) {
+                b.src = without_dst_alpha(b.src);
+                b.dst = without_dst_alpha(b.dst);
+            }
+            b.src_alpha = alpha_factor(b.src, true);
+            b.dst_alpha = alpha_factor(b.dst, false);
+            if (dst_alpha) {
+                b.src_alpha = BlendFactor::One;
+                b.dst_alpha = BlendFactor::Zero;
+            }
+        }
+    } else if ((mode >> 1 & 1) != 0) {
+        b.logic_mode = static_cast<std::uint8_t>(mode >> 12 & 15);
+        if (b.logic_mode == 5) {  // NoOp: Dolphin's fast path, writes only the constant alpha
+            b.color_update = false;
+            b.alpha_update = b.alpha_update && dst_alpha;
+        } else {
+            b.logic_op = true;
+        }
+    }
+    if (!b.color_update) {
+        b.src = BlendFactor::Zero;
+        b.dst = BlendFactor::One;
+    }
+    if (!b.alpha_update) {
+        b.src_alpha = BlendFactor::Zero;
+        b.dst_alpha = BlendFactor::One;
+    }
+    return b;
+}
+
 }  // namespace
 
 DrawState draw_state(const State& state) {
@@ -176,6 +243,11 @@ DrawState draw_state(const State& state) {
         const auto depth = static_cast<float>(static_cast<double>(z) / kMaxDepth);
         d.viewport.min_depth = d.viewport.max_depth = depth;
     }
+
+    d.pixel = make_pixel_key(state);
+    d.constants = pixel_constants(state);
+    d.blend = blend_state(state);
+    d.efb_format = static_cast<EfbFormat>(state.bp(0x43) & 7);
     return d;
 }
 

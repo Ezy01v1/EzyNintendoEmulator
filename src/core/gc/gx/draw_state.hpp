@@ -2,6 +2,7 @@
 
 #include "gc/gx/backend.hpp"
 #include "gc/gx/gx_state.hpp"
+#include "gc/gx/pixel_key.hpp"
 #include "gc/gx/primitives.hpp"
 
 namespace ezy::gc::gx {
@@ -28,7 +29,16 @@ namespace ezy::gc::gx {
 //   the test (Dolphin's backends: "if the test is disabled write is disabled too"). With late
 //   Z and constant U24 Z-texture replacement, BP 0xF4/0xF5 and the last active texture select
 //   the depth. Per-pixel Z textures need the texture and TEV pipeline (Tasks 4–5).
-// The blend, textures, pixel shader and EFB format keep their defaults (Tasks 4-5).
+// - pixel: make_pixel_key and pixel_constants (pixel_key.hpp); efb_format: BP 0x43 bits 0-2.
+// - blend: BP 0x41 as Dolphin's BlendingState::Generate (RenderState.cpp): colour updates need
+//   bit 3, alpha updates bit 4 and an RGBA6 EFB, and neither happens when the alpha test always
+//   fails. Blending (bit 0): subtract (bit 11) is dst - src with factors one; otherwise the
+//   factors (source bits 8-10, destination bits 5-7), without the destination alpha on an EFB
+//   that has none (DstAlpha -> One, InvDstAlpha -> Zero), and for alpha the colour factors
+//   become the alpha ones; BP 0x42's constant alpha (bit 8) writes alpha unblended. Otherwise a
+//   logic op (bit 1, mode bits 12-15), where NoOp only turns colour writes off. A channel that is
+//   not written keeps the factors (zero, one).
+// The textures are bound by TextureCache::bind_draw_textures.
 DrawState draw_state(const State& state);
 
 // BP 0x00 bits 14-15, with back and front swapped when XF wd < 0 (transform() then mirrors x,

@@ -118,18 +118,6 @@ void TextureCache::bind_draw_textures(const State& state, DrawState& draw) {
             draw.samplers[unit] = sampler(state, unit);
             draw.textures[unit] = get(state, unit);
         }
-
-        // The preview displays the last raw sample. The constant Z-texture pass keeps
-        // its raster colour while TEV colour is pending.
-        if (draw.depth.enable && (state.bp(0x43) & 0x40) == 0 && (state.bp(0xF5) & 0xC) != 0) continue;
-        unsigned coordinate = order >> 3 & 7;
-        if (coordinate >= coordinates) coordinate = 0;
-        const auto scale_reg = static_cast<std::uint8_t>(0x30 + coordinate * 2);
-        const auto image = state.texture_register(0x88, unit);
-        const auto scale_s = static_cast<float>((state.bp(scale_reg) & 0xFFFF) + 1);
-        const auto scale_t = static_cast<float>((state.bp(static_cast<std::uint8_t>(scale_reg + 1)) & 0xFFFF) + 1);
-        draw.texture_preview = {static_cast<int>(unit), coordinate, scale_s / static_cast<float>(width(image)),
-                                scale_t / static_cast<float>(height(image))};
     }
 }
 

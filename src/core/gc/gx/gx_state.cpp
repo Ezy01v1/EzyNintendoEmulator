@@ -204,6 +204,18 @@ void State::load_bp(std::uint32_t word) {
     if (reg == 0x63 && (stored & 0x1FFFF) != 0) {
         throw GxError("BP 0x63: manually preloaded GX textures are not implemented", reg);
     }
+    if (reg >= 0xE0 && reg <= 0xE7) {
+        // BPStructs.cpp BPMEM_TEV_COLOR_RA/BG: two signed 11-bit channels into the colour or
+        // the konst register that bit 23 names.
+        const auto s11 = [](std::uint32_t v) { return static_cast<std::int32_t>(v << 21) >> 21; };
+        auto& regs = (stored >> 23 & 1) != 0 ? tev_konst_ : tev_colors_;
+        auto& c = regs[(reg - 0xE0u) >> 1];
+        if ((reg & 1) == 0) {
+            c[0] = s11(stored & 0x7FF), c[3] = s11(stored >> 12 & 0x7FF);
+        } else {
+            c[2] = s11(stored & 0x7FF), c[1] = s11(stored >> 12 & 0x7FF);
+        }
+    }
     if (reg != kBpMask) bp_[kBpMask] = kBpValueMask;
     bp_[reg] = stored;
 }

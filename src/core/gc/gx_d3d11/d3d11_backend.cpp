@@ -1,6 +1,6 @@
 #include "gc/gx_d3d11/d3d11_backend.hpp"
 
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 // winuser.h's DrawState macro (DrawStateA/W) would rename gx::DrawState below.
@@ -14,7 +14,10 @@
 #include <map>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
+
+#include "gc/gx_d3d11/hlsl_gen.hpp"
 
 namespace ezy::gc::gx {
 
@@ -30,21 +33,27 @@ void check(HRESULT hr, const char* call) {
     }
 }
 
-// This task's shaders: the draw passes clip-space vertices and colour 0 through; the clear is
-// a full-screen triangle whose pixels are the clear colour and depth (scissored to the
+// The fixed shaders: the draw's vertex shader passes the clip-space position, both colour
+// channels and the eight texture coordinates to the generated pixel shader (hlsl_gen.hpp); the
+// clear is a full-screen triangle whose pixels are the clear colour and depth (scissored to the
 // rectangle).
 constexpr char kShaderSource[] = R"(
-struct DrawIn { float4 pos : POSITION; float4 color0 : COLOR0; float3 stq : TEXCOORD0; };
-struct DrawOut { float4 pos : SV_Position; float4 color0 : COLOR0; float3 stq : TEXCOORD0; };
-DrawOut vs_draw(DrawIn v) { DrawOut o; o.pos = v.pos; o.color0 = v.color0; o.stq = v.stq; return o; }
-float4 ps_draw(DrawOut v) : SV_Target { return v.color0; }
-
-Texture2D gx_texture : register(t0);
-SamplerState gx_sampler : register(s0);
-cbuffer TextureConstants : register(b1) { float2 tex_scale; float2 tex_pad; };
-float4 ps_texture(DrawOut v) : SV_Target {
-    float2 uv = v.stq.z == 0.0 ? v.stq.xy : v.stq.xy / v.stq.z;
-    return gx_texture.Sample(gx_sampler, uv * tex_scale);
+struct DrawIn {
+    float4 pos : POSITION; float4 col0 : COLOR0; float4 col1 : COLOR1;
+    float3 tex0 : TEXCOORD0; float3 tex1 : TEXCOORD1; float3 tex2 : TEXCOORD2; float3 tex3 : TEXCOORD3;
+    float3 tex4 : TEXCOORD4; float3 tex5 : TEXCOORD5; float3 tex6 : TEXCOORD6; float3 tex7 : TEXCOORD7;
+};
+struct DrawOut {
+    float4 pos : SV_Position; float4 col0 : COLOR0; float4 col1 : COLOR1;
+    float3 tex0 : TEXCOORD0; float3 tex1 : TEXCOORD1; float3 tex2 : TEXCOORD2; float3 tex3 : TEXCOORD3;
+    float3 tex4 : TEXCOORD4; float3 tex5 : TEXCOORD5; float3 tex6 : TEXCOORD6; float3 tex7 : TEXCOORD7;
+};
+DrawOut vs_draw(DrawIn v) {
+    DrawOut o;
+    o.pos = v.pos; o.col0 = v.col0; o.col1 = v.col1;
+    o.tex0 = v.tex0; o.tex1 = v.tex1; o.tex2 = v.tex2; o.tex3 = v.tex3;
+    o.tex4 = v.tex4; o.tex5 = v.tex5; o.tex6 = v.tex6; o.tex7 = v.tex7;
+    return o;
 }
 
 cbuffer ClearConstants : register(b0) { float4 clear_color; float clear_depth; float3 clear_pad; };
@@ -74,6 +83,8 @@ struct ClearConstants {
     float pad[3];
 };
 
+static_assert(sizeof(PixelConstants) == 320, "PixelConstants must match the pixel shader's constant buffer");
+
 D3D11_TEXTURE_ADDRESS_MODE address_mode(TextureWrap wrap) {
     switch (wrap) {
         case TextureWrap::Clamp: return D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -97,6 +108,38 @@ D3D11_COMPARISON_FUNC comparison(CompareFunc f) {
     return D3D11_COMPARISON_ALWAYS;
 }
 
+// GX blend factors (backend.hpp) as Direct3D factors. The source alpha is the pixel shader's
+// second output (dual-source blending: the TEV's 8-bit alpha, Dolphin's ocol1); `Color` is the
+// other side's colour, or its alpha in the alpha factors (draw_state already turned those into
+// alpha factors; Direct3D allows no colour factor there).
+D3D11_BLEND blend_factor(BlendFactor f, bool source, bool alpha) {
+    switch (f) {
+        case BlendFactor::Zero: return D3D11_BLEND_ZERO;
+        case BlendFactor::One: return D3D11_BLEND_ONE;
+        case BlendFactor::Color:
+            if (alpha) return source ? D3D11_BLEND_DEST_ALPHA : D3D11_BLEND_SRC1_ALPHA;
+            return source ? D3D11_BLEND_DEST_COLOR : D3D11_BLEND_SRC_COLOR;
+        case BlendFactor::InvColor:
+            if (alpha) return source ? D3D11_BLEND_INV_DEST_ALPHA : D3D11_BLEND_INV_SRC1_ALPHA;
+            return source ? D3D11_BLEND_INV_DEST_COLOR : D3D11_BLEND_INV_SRC_COLOR;
+        case BlendFactor::SrcAlpha: return D3D11_BLEND_SRC1_ALPHA;
+        case BlendFactor::InvSrcAlpha: return D3D11_BLEND_INV_SRC1_ALPHA;
+        case BlendFactor::DstAlpha: return D3D11_BLEND_DEST_ALPHA;
+        case BlendFactor::InvDstAlpha: return D3D11_BLEND_INV_DEST_ALPHA;
+    }
+    throw BackendError("invalid GX blend factor");
+}
+
+// BP 0x41's logic modes (BPMemory.h LogicOp order) as Direct3D 11.1 logic ops.
+D3D11_LOGIC_OP logic_op(std::uint8_t mode) {
+    static constexpr D3D11_LOGIC_OP kOps[16] = {
+        D3D11_LOGIC_OP_CLEAR,        D3D11_LOGIC_OP_AND,         D3D11_LOGIC_OP_AND_REVERSE, D3D11_LOGIC_OP_COPY,
+        D3D11_LOGIC_OP_AND_INVERTED, D3D11_LOGIC_OP_NOOP,        D3D11_LOGIC_OP_XOR,         D3D11_LOGIC_OP_OR,
+        D3D11_LOGIC_OP_NOR,          D3D11_LOGIC_OP_EQUIV,       D3D11_LOGIC_OP_INVERT,      D3D11_LOGIC_OP_OR_REVERSE,
+        D3D11_LOGIC_OP_COPY_INVERTED, D3D11_LOGIC_OP_OR_INVERTED, D3D11_LOGIC_OP_NAND,       D3D11_LOGIC_OP_SET};
+    return kOps[mode & 15];
+}
+
 class D3d11Backend final : public Backend {
 public:
     explicit D3d11Backend(bool warp);
@@ -111,6 +154,8 @@ public:
 private:
     ID3D11DepthStencilState* depth_state(bool enable, D3D11_COMPARISON_FUNC func, bool write);
     ID3D11BlendState* write_mask_state(bool color, bool alpha);
+    ID3D11BlendState* blend_state(const BlendState& blend);
+    ID3D11PixelShader* pixel_shader(const PixelShaderKey& key);
     ID3D11SamplerState* sampler_state(const TextureSampler& sampler);
     void set_scissor(Rect rect);
     // Copies `source` to `staging` and gives the rectangle's 32-bit texels, row by row.
@@ -118,18 +163,22 @@ private:
                    std::uint32_t mask);
 
     ComPtr<ID3D11Device> device_;
+    ComPtr<ID3D11Device1> device1_;  // null without the Direct3D 11.1 runtime
+    bool logic_ops_ = false;         // D3D11_FEATURE_D3D11_OPTIONS OutputMergerLogicOp
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<ID3D11Texture2D> color_, depth_, color_staging_, depth_staging_;
-    ComPtr<ID3D11RenderTargetView> rtv_;
+    ComPtr<ID3D11RenderTargetView> rtv_, rtv_uint_;
     ComPtr<ID3D11DepthStencilView> dsv_;
     ComPtr<ID3D11VertexShader> vs_draw_, vs_clear_;
-    ComPtr<ID3D11PixelShader> ps_draw_, ps_texture_, ps_clear_;
+    ComPtr<ID3D11PixelShader> ps_clear_;
     ComPtr<ID3D11InputLayout> layout_;
-    ComPtr<ID3D11Buffer> vertices_, clear_constants_, texture_constants_;
+    ComPtr<ID3D11Buffer> vertices_, clear_constants_, pixel_constants_;
     UINT vertex_capacity_ = 0;
     ComPtr<ID3D11RasterizerState> rasterizer_;
     std::map<std::tuple<bool, int, bool>, ComPtr<ID3D11DepthStencilState>> depth_states_;
     std::map<int, ComPtr<ID3D11BlendState>> blend_states_;
+    std::map<std::uint32_t, ComPtr<ID3D11BlendState>> gx_blend_states_;
+    std::unordered_map<PixelShaderKey, ComPtr<ID3D11PixelShader>> pixel_shaders_;
     std::vector<ComPtr<ID3D11ShaderResourceView>> textures_;
     std::map<TextureSampler, ComPtr<ID3D11SamplerState>> samplers_;
 };
@@ -139,19 +188,30 @@ D3d11Backend::D3d11Backend(bool warp) {
     check(D3D11CreateDevice(nullptr, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
                             D3D11_SDK_VERSION, &device_, nullptr, &context_),
           warp ? "D3D11CreateDevice (WARP)" : "D3D11CreateDevice (hardware)");
+    if (SUCCEEDED(device_.As(&device1_))) {
+        D3D11_FEATURE_DATA_D3D11_OPTIONS options{};
+        logic_ops_ = SUCCEEDED(device_->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &options, sizeof options)) &&
+                     options.OutputMergerLogicOp;
+    }
 
-    // The EFB.
+    // The EFB. The colour is typeless so logic ops can write it as R8G8B8A8_UINT (Direct3D 11.1
+    // logic ops need an integer target) and everything else as UNORM: the same bytes.
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = kEfbWidth;
     desc.Height = kEfbHeight;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET;
     check(device_->CreateTexture2D(&desc, nullptr, &color_), "CreateTexture2D (EFB colour)");
-    check(device_->CreateRenderTargetView(color_.Get(), nullptr, &rtv_), "CreateRenderTargetView (EFB)");
+    D3D11_RENDER_TARGET_VIEW_DESC rtv{};
+    rtv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rtv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    check(device_->CreateRenderTargetView(color_.Get(), &rtv, &rtv_), "CreateRenderTargetView (EFB)");
+    rtv.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+    check(device_->CreateRenderTargetView(color_.Get(), &rtv, &rtv_uint_), "CreateRenderTargetView (EFB, UINT)");
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -175,28 +235,30 @@ D3d11Backend::D3d11Backend(bool warp) {
     context_->ClearRenderTargetView(rtv_.Get(), zero);
     context_->ClearDepthStencilView(dsv_.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0);
 
-    // Shaders.
+    // Shaders. The draw's pixel shaders are generated per key (pixel_shader()).
     const auto vs_draw = compile("vs_draw", "vs_5_0");
     check(device_->CreateVertexShader(vs_draw->GetBufferPointer(), vs_draw->GetBufferSize(), nullptr, &vs_draw_),
           "CreateVertexShader (draw)");
-    const auto ps_draw = compile("ps_draw", "ps_5_0");
-    check(device_->CreatePixelShader(ps_draw->GetBufferPointer(), ps_draw->GetBufferSize(), nullptr, &ps_draw_),
-          "CreatePixelShader (draw)");
-    const auto ps_texture = compile("ps_texture", "ps_5_0");
-    check(device_->CreatePixelShader(ps_texture->GetBufferPointer(), ps_texture->GetBufferSize(), nullptr, &ps_texture_),
-          "CreatePixelShader (texture)");
     const auto vs_clear = compile("vs_clear", "vs_5_0");
     check(device_->CreateVertexShader(vs_clear->GetBufferPointer(), vs_clear->GetBufferSize(), nullptr, &vs_clear_),
           "CreateVertexShader (clear)");
     const auto ps_clear = compile("ps_clear", "ps_5_0");
     check(device_->CreatePixelShader(ps_clear->GetBufferPointer(), ps_clear->GetBufferSize(), nullptr, &ps_clear_),
           "CreatePixelShader (clear)");
-    const D3D11_INPUT_ELEMENT_DESC elements[] = {
-        {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(ClipVertex, pos), D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(ClipVertex, color), D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32_FLOAT, 1, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-    };
-    check(device_->CreateInputLayout(elements, 3, vs_draw->GetBufferPointer(), vs_draw->GetBufferSize(), &layout_),
+    std::array<D3D11_INPUT_ELEMENT_DESC, 11> elements{};
+    elements[0] = {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(ClipVertex, pos), D3D11_INPUT_PER_VERTEX_DATA, 0};
+    for (UINT c = 0; c < 2; ++c) {
+        elements[1 + c] = {"COLOR", c, DXGI_FORMAT_R32G32B32A32_FLOAT, 0,
+                           static_cast<UINT>(offsetof(ClipVertex, color) + c * sizeof(ClipVertex::color[0])),
+                           D3D11_INPUT_PER_VERTEX_DATA, 0};
+    }
+    for (UINT t = 0; t < 8; ++t) {
+        elements[3 + t] = {"TEXCOORD", t, DXGI_FORMAT_R32G32B32_FLOAT, 0,
+                           static_cast<UINT>(offsetof(ClipVertex, tex) + t * sizeof(ClipVertex::tex[0])),
+                           D3D11_INPUT_PER_VERTEX_DATA, 0};
+    }
+    check(device_->CreateInputLayout(elements.data(), static_cast<UINT>(elements.size()), vs_draw->GetBufferPointer(),
+                                     vs_draw->GetBufferSize(), &layout_),
           "CreateInputLayout");
 
     D3D11_BUFFER_DESC cb{};
@@ -204,8 +266,8 @@ D3d11Backend::D3d11Backend(bool warp) {
     cb.Usage = D3D11_USAGE_DEFAULT;
     cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     check(device_->CreateBuffer(&cb, nullptr, &clear_constants_), "CreateBuffer (clear constants)");
-    cb.ByteWidth = 16;
-    check(device_->CreateBuffer(&cb, nullptr, &texture_constants_), "CreateBuffer (texture constants)");
+    cb.ByteWidth = sizeof(PixelConstants);
+    check(device_->CreateBuffer(&cb, nullptr, &pixel_constants_), "CreateBuffer (pixel constants)");
 
     D3D11_RASTERIZER_DESC raster{};
     raster.FillMode = D3D11_FILL_SOLID;
@@ -249,6 +311,61 @@ ID3D11BlendState* D3d11Backend::write_mask_state(bool color, bool alpha) {
     return slot.Get();
 }
 
+ID3D11BlendState* D3d11Backend::blend_state(const BlendState& b) {
+    const auto f = [](BlendFactor x) { return static_cast<std::uint32_t>(x) & 7; };
+    const std::uint32_t id = std::uint32_t{b.enable} | std::uint32_t{b.subtract} << 1 | std::uint32_t{b.subtract_alpha} << 2 |
+                             f(b.src) << 3 | f(b.dst) << 6 | f(b.src_alpha) << 9 | f(b.dst_alpha) << 12 |
+                             std::uint32_t{b.logic_op} << 15 | std::uint32_t{b.logic_mode & 15u} << 16 |
+                             std::uint32_t{b.color_update} << 20 | std::uint32_t{b.alpha_update} << 21;
+    auto& slot = gx_blend_states_[id];
+    if (slot) return slot.Get();
+    const UINT8 mask = static_cast<UINT8>(
+        (b.color_update ? D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE : 0) |
+        (b.alpha_update ? D3D11_COLOR_WRITE_ENABLE_ALPHA : 0));
+    if (b.logic_op) {
+        if (!logic_ops_) throw BackendError("Direct3D 11: this device has no output-merger logic ops (GX BP 0x41 logic op)");
+        D3D11_BLEND_DESC1 desc{};
+        auto& rt = desc.RenderTarget[0];
+        rt.BlendEnable = FALSE;
+        rt.LogicOpEnable = TRUE;
+        rt.SrcBlend = rt.SrcBlendAlpha = D3D11_BLEND_ONE;
+        rt.DestBlend = rt.DestBlendAlpha = D3D11_BLEND_ZERO;
+        rt.BlendOp = rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        rt.LogicOp = logic_op(b.logic_mode);
+        rt.RenderTargetWriteMask = mask;
+        ComPtr<ID3D11BlendState1> state;
+        check(device1_->CreateBlendState1(&desc, &state), "CreateBlendState1 (logic op)");
+        slot = state;
+        return slot.Get();
+    }
+    D3D11_BLEND_DESC desc{};
+    auto& rt = desc.RenderTarget[0];
+    rt.BlendEnable = b.enable ? TRUE : FALSE;
+    rt.SrcBlend = blend_factor(b.src, true, false);
+    rt.DestBlend = blend_factor(b.dst, false, false);
+    rt.BlendOp = b.subtract ? D3D11_BLEND_OP_REV_SUBTRACT : D3D11_BLEND_OP_ADD;
+    rt.SrcBlendAlpha = blend_factor(b.src_alpha, true, true);
+    rt.DestBlendAlpha = blend_factor(b.dst_alpha, false, true);
+    rt.BlendOpAlpha = b.subtract_alpha ? D3D11_BLEND_OP_REV_SUBTRACT : D3D11_BLEND_OP_ADD;
+    rt.RenderTargetWriteMask = mask;
+    check(device_->CreateBlendState(&desc, &slot), "CreateBlendState (GX blend)");
+    return slot.Get();
+}
+
+ID3D11PixelShader* D3d11Backend::pixel_shader(const PixelShaderKey& key) {
+    auto& slot = pixel_shaders_[key];
+    if (!slot) {
+        try {
+            const auto code = d3d11::compile_pixel_shader(d3d11::generate_pixel_shader(key));
+            check(device_->CreatePixelShader(code.data(), code.size(), nullptr, &slot), "CreatePixelShader (GX TEV)");
+        } catch (...) {
+            pixel_shaders_.erase(key);
+            throw;
+        }
+    }
+    return slot.Get();
+}
+
 void D3d11Backend::set_scissor(Rect rect) {
     const D3D11_RECT r{rect.x, rect.y, rect.x + rect.width, rect.y + rect.height};
     context_->RSSetScissorRects(1, &r);
@@ -279,13 +396,34 @@ void D3d11Backend::draw(const DrawState& state, std::span<const ClipVertex> tria
     if (triangles.size() % 3 != 0) {
         throw BackendError("draw: " + std::to_string(triangles.size()) + " vertices are not whole triangles");
     }
-    if (state.blend.mode != BlendMode::None) throw BackendError("draw: blending is not implemented yet (Task 5)");
     // Nothing can be drawn into an empty viewport or scissor (Direct3D needs a viewport of
     // positive size; draw_state gives an empty scissor when the GX one covers no pixel).
     if (triangles.empty() || state.viewport.width <= 0 || state.viewport.height <= 0 || state.scissor.width <= 0 ||
         state.scissor.height <= 0) {
         return;
     }
+    if (state.pixel.logic_op != state.blend.logic_op) {
+        throw BackendError("draw: the pixel shader's logic-op output and the blend state's logic op disagree");
+    }
+
+    // The textures the stages sample, by texture map.
+    std::array<ID3D11ShaderResourceView*, 8> views{};
+    std::array<ID3D11SamplerState*, 8> samplers{};
+    for (unsigned n = 0; n < state.pixel.stages && n < state.pixel.stage.size(); ++n) {
+        const TevStageKey& stage = state.pixel.stage[n];
+        if (!stage.texture || state.pixel.texgens == 0) continue;
+        const unsigned map = stage.texmap & 7u;
+        if (views[map]) continue;
+        const auto id = state.textures[map].id;
+        if (id == 0 || id > textures_.size() || !textures_[id - 1]) {
+            throw BackendError("draw: TEV stage " + std::to_string(n) + " samples texture map " + std::to_string(map) +
+                               ", which has no texture");
+        }
+        views[map] = textures_[id - 1].Get();
+        samplers[map] = sampler_state(state.samplers[map]);
+    }
+    ID3D11PixelShader* const ps = pixel_shader(state.pixel);
+    ID3D11BlendState* const blend = blend_state(state.blend);
 
     const auto bytes = static_cast<UINT>(triangles.size_bytes());
     if (bytes > vertex_capacity_) {
@@ -302,38 +440,24 @@ void D3d11Backend::draw(const DrawState& state, std::span<const ClipVertex> tria
     check(context_->Map(vertices_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped), "Map (vertices)");
     std::memcpy(mapped.pData, triangles.data(), bytes);
     context_->Unmap(vertices_.Get(), 0);
+    context_->UpdateSubresource(pixel_constants_.Get(), 0, nullptr, &state.constants, 0, 0);
 
     const D3D11_VIEWPORT vp{state.viewport.x,     state.viewport.y,         state.viewport.width,
                             state.viewport.height, state.viewport.min_depth, state.viewport.max_depth};
     context_->RSSetViewports(1, &vp);
     set_scissor(state.scissor);
+    context_->OMSetRenderTargets(1, state.blend.logic_op ? rtv_uint_.GetAddressOf() : rtv_.GetAddressOf(), dsv_.Get());
     context_->OMSetDepthStencilState(depth_state(state.depth.enable, comparison(state.depth.func), state.depth.update), 0);
-    context_->OMSetBlendState(write_mask_state(state.blend.color_update, state.blend.alpha_update), nullptr, 0xFFFFFFFF);
-    const auto& preview = state.texture_preview;
-    ID3D11ShaderResourceView* texture = nullptr;
-    ID3D11SamplerState* sampler = nullptr;
-    if (preview.unit >= 0) {
-        const auto unit = static_cast<std::size_t>(preview.unit);
-        if (unit >= state.textures.size() || preview.coordinate >= 8) throw BackendError("invalid GX texture preview");
-        const auto id = state.textures[unit].id;
-        if (id == 0 || id > textures_.size() || !textures_[id - 1]) throw BackendError("invalid GX texture handle");
-        texture = textures_[id - 1].Get();
-        sampler = sampler_state(state.samplers[unit]);
-        const float constants[4]{preview.scale_s, preview.scale_t, 0, 0};
-        context_->UpdateSubresource(texture_constants_.Get(), 0, nullptr, constants, 0, 0);
-        context_->PSSetConstantBuffers(1, 1, texture_constants_.GetAddressOf());
-    }
-    context_->PSSetShaderResources(0, 1, &texture);
-    context_->PSSetSamplers(0, 1, &sampler);
-    const UINT strides[2]{sizeof(ClipVertex), sizeof(ClipVertex)};
-    const UINT offsets[2]{0, static_cast<UINT>(offsetof(ClipVertex, tex) +
-                          (texture ? preview.coordinate : 0u) * sizeof(ClipVertex::tex[0]))};
-    ID3D11Buffer* buffers[2]{vertices_.Get(), vertices_.Get()};
+    context_->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
+    context_->PSSetShaderResources(0, 8, views.data());
+    context_->PSSetSamplers(0, 8, samplers.data());
+    context_->PSSetConstantBuffers(0, 1, pixel_constants_.GetAddressOf());
+    const UINT stride = sizeof(ClipVertex), offset = 0;
     context_->IASetInputLayout(layout_.Get());
-    context_->IASetVertexBuffers(0, 2, buffers, strides, offsets);
+    context_->IASetVertexBuffers(0, 1, vertices_.GetAddressOf(), &stride, &offset);
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context_->VSSetShader(vs_draw_.Get(), nullptr, 0);
-    context_->PSSetShader(texture ? ps_texture_.Get() : ps_draw_.Get(), nullptr, 0);
+    context_->PSSetShader(ps, nullptr, 0);
     context_->Draw(static_cast<UINT>(triangles.size()), 0);
 }
 
@@ -350,6 +474,7 @@ void D3d11Backend::clear(Rect rect, std::uint32_t rgba, std::uint32_t z, bool co
     const D3D11_VIEWPORT vp{0, 0, static_cast<float>(kEfbWidth), static_cast<float>(kEfbHeight), 0, 1};
     context_->RSSetViewports(1, &vp);
     set_scissor(rect);
+    context_->OMSetRenderTargets(1, rtv_.GetAddressOf(), dsv_.Get());
     context_->OMSetDepthStencilState(depth_state(depth, D3D11_COMPARISON_ALWAYS, depth), 0);
     context_->OMSetBlendState(write_mask_state(color, alpha), nullptr, 0xFFFFFFFF);
     context_->IASetInputLayout(nullptr);

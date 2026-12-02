@@ -48,3 +48,26 @@ título. Las capturas quedan en `build/gc/` (fuera del repositorio).
   y en las tres luces del semáforo. El render provisional muestra la última
   muestra directa de textura, por lo que varias zonas quedan oscuras. La tarea
   5 incorpora el combinador TEV y la mezcla para calcular el color final.
+
+## Tarea 5: TEV, prueba alfa, mezcla, niebla y formatos del EFB (2026-12-02)
+
+- El pixel shader se genera en HLSL a partir de una clave (`PixelShaderKey`) que guarda solo
+  lo que el shader lee: etapas TEV con aritmética entera, constantes K, tablas de swap,
+  coordenadas de textura en punto fijo, prueba alfa, cuantización y dither de RGBA6, alfa de
+  destino y niebla. Las constantes van en un cbuffer. Sigue la generación de Dolphin.
+  [Referencia en Dolphin](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/VideoCommon/PixelShaderGen.cpp)
+- La mezcla porta `BlendingState::Generate`. Usa mezcla de doble fuente para el alfa de 8 bits,
+  y las operaciones lógicas usan Direct3D 11.1 sobre una vista UINT del EFB.
+- Lanzan `GxError` con su registro: texturas indirectas, zfreeze, niebla por rango, los
+  canales de rasterizado 2–6 y los formatos del EFB de profundidad o YUV.
+- Las pruebas WARP comprueban valores exactos contra una referencia en C++. Cubren
+  modulación, suma, comparaciones, constantes K, muestreo proyectivo con swap, los cuatro
+  modos lógicos de la prueba alfa, la mezcla, siete operaciones lógicas, el RGBA6 con su
+  dither, y la compilación de 200 claves aleatorias.
+- Pasaron las 13 suites Debug (149 casos de `ezy_gc_tests`, 15 de WARP). Release compila
+  `ezyemu` y `ezy_gc_runner` sin advertencias con `/W4`.
+- MKDD completó 400 campos con WARP sin ningún `GxError`. Hubo 398 campos seguidos con
+  datos del FIFO e interrupción del VI, y 298 primitivas por campo desde el campo 300.
+- La captura `build/gc/gx_t5_verified.bmp` (608×448) muestra a Lakitu con su color, la nube
+  blanca con su cara y el semáforo con las tres luces, con iluminación y bordes suavizados por
+  la transparencia. Las copias del EFB a textura son de la tarea 6.
