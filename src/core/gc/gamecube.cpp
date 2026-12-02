@@ -19,6 +19,7 @@ std::unique_ptr<GameCube> GameCube::create(const std::filesystem::path& path, st
 
 GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> backend)
     : backend_(std::move(backend)),
+      texture_cache_(*backend_),
       disc_(std::move(disc)),
       cpu_(memory_),
       vi_(scheduler_, pi_),
@@ -43,10 +44,7 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
     // The GX's EFB copies read and clear the backend's EFB, and its primitives draw into it:
     // XF on the CPU (gx::transform), then the triangles with the console's winding, culled
     // (gx::assemble), then the backend with the viewport, scissor and depth of the registers.
-    // Textures and TEV are Tasks 4-5: until then every draw, textured or not and whatever the
-    // TEV stages say, outputs colour channel 0 (the backend's pixel shader). That is a
-    // temporary placeholder, not an emulation of them; a textured draw must not throw yet,
-    // or MKDD would stop at its first one.
+    // Task 4 previews the raw sample for textured draws. Task 5 applies TEV.
     gx_.set_backend(backend_.get());
     gx_.set_draw_sink([this](std::uint8_t primitive, std::uint8_t, std::vector<gx::LoadedVertex>&& vertices) {
         const gx::State& state = gx_.state();
@@ -55,7 +53,9 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
         const std::vector<gx::ClipVertex> clip = gx::transform(state, vertices);
         const std::vector<gx::ClipVertex> triangles = gx::assemble(primitive, clip, cull);
         if (triangles.empty()) return;
-        backend_->draw(gx::draw_state(state), triangles);
+        auto draw = gx::draw_state(state);
+        texture_cache_.bind_draw_textures(state, draw);
+        backend_->draw(draw, triangles);
     });
 
     // Interrupt wiring: peripherals -> PI cause bits -> the Gekko's external interrupt line.

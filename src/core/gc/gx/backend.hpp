@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -43,11 +44,13 @@ struct ClipVertex {
     float tex[8][3];
 };
 
-// Placeholders that Tasks 4 (textures) and 5 (TEV and pixel pipeline) fill in. They compare
-// and hash (std::hash below) so the backend can already key its caches by them.
 struct TextureKey {
+    std::uint32_t address = 0, image = 0, palette = 0;
+    std::uint64_t content = 0;
+    unsigned levels = 1;
     bool operator==(const TextureKey&) const = default;
 };
+// Task 5 fills in the TEV and pixel pipeline.
 struct PixelShaderKey {
     bool operator==(const PixelShaderKey&) const = default;
 };
@@ -86,6 +89,24 @@ struct BlendState {
     bool color_update = true, alpha_update = true;
 };
 
+enum class TextureWrap : std::uint8_t { Clamp, Repeat, Mirror };
+struct TextureSampler {
+    TextureWrap s = TextureWrap::Clamp, t = TextureWrap::Clamp;
+    bool min_linear = false, mag_linear = false;
+    bool mip_linear = false;
+    int lod_bias = 0;  // 1/32 LOD
+    unsigned min_lod = 0, max_lod = 0;  // 1/16 LOD
+    auto operator<=>(const TextureSampler&) const = default;
+};
+
+// Temporary colour preview before TEV. The coordinate scales convert generated S,T to
+// normalized D3D11 coordinates, with Q kept for projective sampling.
+struct TexturePreview {
+    int unit = -1;
+    unsigned coordinate = 0;
+    float scale_s = 1, scale_t = 1;
+};
+
 // Everything a draw needs besides its vertices. Tasks 3-5 fill in the parts they own; the
 // defaults draw unblended, untextured and without depth into the whole EFB.
 struct DrawState {
@@ -94,6 +115,8 @@ struct DrawState {
     DepthState depth;
     BlendState blend;
     std::array<TextureHandle, 8> textures{};
+    std::array<TextureSampler, 8> samplers{};
+    TexturePreview texture_preview;
     PixelShaderKey pixel;
     EfbFormat efb_format = EfbFormat::RGB8_Z24;
 };
@@ -114,8 +137,10 @@ public:
     // exactly width * height values and the rectangle lies inside the EFB.
     virtual void read_color(Rect rect, std::span<std::uint32_t> rgba) = 0;
     virtual void read_depth(Rect rect, std::span<std::uint32_t> z24) = 0;
-    // Creates a w x h texture from 0xAABBGGRR texels, row by row.
+    // Creates a texture from key.levels tightly packed mip levels, starting at w x h.
+    // Each level is in row order with 0xAABBGGRR texels.
     virtual TextureHandle texture(const TextureKey& key, int w, int h, std::span<const std::uint32_t> rgba8) = 0;
+    virtual void release_texture(TextureHandle) noexcept {}
 };
 
 // A backend that draws nothing: it counts the draws and triangles, every read gives opaque
@@ -143,10 +168,6 @@ private:
 
 }  // namespace ezy::gc::gx
 
-template <>
-struct std::hash<ezy::gc::gx::TextureKey> {
-    std::size_t operator()(const ezy::gc::gx::TextureKey&) const noexcept { return 0; }
-};
 template <>
 struct std::hash<ezy::gc::gx::PixelShaderKey> {
     std::size_t operator()(const ezy::gc::gx::PixelShaderKey&) const noexcept { return 0; }

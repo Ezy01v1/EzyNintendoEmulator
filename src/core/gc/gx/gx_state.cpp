@@ -187,8 +187,32 @@ void State::load_bp(std::uint32_t word) {
     }
     const std::uint32_t mask = bp_[kBpMask];
     const std::uint32_t stored = (bp_[reg] & ~mask) | (word & mask & kBpValueMask);
+    if (reg == 0x65) {
+        // BPStructs' LOADTLUT1 latches the palette now, including repeated writes.
+        const std::size_t address = (bp_[0x64] << 5) & 0x01FFFFFF;
+        const std::size_t offset = (stored & 0x3FF) * 256;
+        const std::size_t count = (stored >> 10 & 0x7FF) * 16;
+        if (count != 0) {
+            if (address + count * 2 > mem1_.size()) throw GxError("BP 0x65: TLUT source outside MEM1", reg);
+            if (tmem_.empty()) tmem_.resize(512 * 1024);  // 1 MiB of TMEM
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto* pair = mem1_.data() + address + i * 2;
+                tmem_[offset + i] = static_cast<std::uint16_t>(unsigned{pair[0]} << 8 | pair[1]);
+            }
+        }
+    }
+    if (reg == 0x63 && (stored & 0x1FFFF) != 0) {
+        throw GxError("BP 0x63: manually preloaded GX textures are not implemented", reg);
+    }
     if (reg != kBpMask) bp_[kBpMask] = kBpValueMask;
     bp_[reg] = stored;
+}
+
+std::span<const std::uint16_t> State::palette(std::size_t offset, std::size_t entries) const {
+    if (offset > tmem_.size() || entries > tmem_.size() - offset) {
+        throw GxError("GX texture references a TLUT outside initialized TMEM", 0x98);
+    }
+    return std::span<const std::uint16_t>(tmem_).subspan(offset, entries);
 }
 
 }  // namespace ezy::gc::gx

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "gc/gekko/gekko.hpp"
 #include "gc/gx_vertex.hpp"
@@ -144,6 +145,13 @@ public:
 
     // BP: the 24-bit stored value.
     [[nodiscard]] std::uint32_t bp(std::uint8_t reg) const { return bp_[reg]; }
+    [[nodiscard]] std::uint32_t texture_register(unsigned base, unsigned unit) const {
+        return bp(static_cast<std::uint8_t>(base + (unit & 3) + ((unit & 4) << 3)));
+    }
+    [[nodiscard]] std::uint32_t tev_order(unsigned stage) const {
+        return (bp(static_cast<std::uint8_t>(0x28 + stage / 2)) >> (12 * (stage % 2))) & 0xFFF;
+    }
+    [[nodiscard]] std::span<const std::uint16_t> palette(std::size_t offset, std::size_t entries) const;
 
     // Whether `reg` is a BP register (else load_bp throws), and whether it has a side effect
     // the FIFO hands to its BP sink: Dolphin's BPWritten runs these even when the value does
@@ -156,6 +164,7 @@ public:
 
 private:
     std::span<const std::uint8_t> mem1_;
+    std::vector<std::uint16_t> tmem_;
     VertexFormat vertex_;
     std::array<std::uint32_t, 2> cp_matrix_index_{};
     std::array<std::uint32_t, array::kCount> array_base_{}, array_stride_{};

@@ -32,7 +32,7 @@ int last_tev_texture(const State& state) {
     if ((genmode & 0xF) == 0) return texture;
     const unsigned last_stage = genmode >> 10 & 0xF;
     for (unsigned stage = 0; stage <= last_stage; ++stage) {
-        const auto order = state.bp(static_cast<std::uint8_t>(0x28 + stage / 2)) >> (12 * (stage % 2));
+        const auto order = state.tev_order(stage);
         if (order & 0x40) texture = static_cast<int>(order & 7);
     }
     return texture;
@@ -41,8 +41,7 @@ int last_tev_texture(const State& state) {
 // Uniform RGB makes a U24 depth sample independent of coordinates and base-level filtering.
 // RGBA8 tiles store the A/R pairs first, followed by the G/B pairs.
 std::uint32_t uniform_rgb24(const State& state, int texture) {
-    const auto reg_offset = (texture & 3) + ((texture & 4) != 0 ? 0x20 : 0);
-    const auto reg = [&](int base) { return state.bp(static_cast<std::uint8_t>(base + reg_offset)); };
+    const auto reg = [&](unsigned base) { return state.texture_register(base, static_cast<unsigned>(texture)); };
     const std::uint32_t image = reg(0x88);
     const bool manually_cached = (reg(0x8C) & (1u << 21)) != 0;
     const bool mipmapped = (reg(0x80) & 0x60) != 0 && (reg(0x84) & 0xFF00) != 0;

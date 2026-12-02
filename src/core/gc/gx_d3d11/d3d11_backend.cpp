@@ -7,6 +7,7 @@
 #undef DrawState
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -33,10 +34,18 @@ void check(HRESULT hr, const char* call) {
 // a full-screen triangle whose pixels are the clear colour and depth (scissored to the
 // rectangle).
 constexpr char kShaderSource[] = R"(
-struct DrawIn { float4 pos : POSITION; float4 color0 : COLOR0; };
-struct DrawOut { float4 pos : SV_Position; float4 color0 : COLOR0; };
-DrawOut vs_draw(DrawIn v) { DrawOut o; o.pos = v.pos; o.color0 = v.color0; return o; }
+struct DrawIn { float4 pos : POSITION; float4 color0 : COLOR0; float3 stq : TEXCOORD0; };
+struct DrawOut { float4 pos : SV_Position; float4 color0 : COLOR0; float3 stq : TEXCOORD0; };
+DrawOut vs_draw(DrawIn v) { DrawOut o; o.pos = v.pos; o.color0 = v.color0; o.stq = v.stq; return o; }
 float4 ps_draw(DrawOut v) : SV_Target { return v.color0; }
+
+Texture2D gx_texture : register(t0);
+SamplerState gx_sampler : register(s0);
+cbuffer TextureConstants : register(b1) { float2 tex_scale; float2 tex_pad; };
+float4 ps_texture(DrawOut v) : SV_Target {
+    float2 uv = v.stq.z == 0.0 ? v.stq.xy : v.stq.xy / v.stq.z;
+    return gx_texture.Sample(gx_sampler, uv * tex_scale);
+}
 
 cbuffer ClearConstants : register(b0) { float4 clear_color; float clear_depth; float3 clear_pad; };
 float4 vs_clear(uint id : SV_VertexID) : SV_Position {
@@ -65,6 +74,15 @@ struct ClearConstants {
     float pad[3];
 };
 
+D3D11_TEXTURE_ADDRESS_MODE address_mode(TextureWrap wrap) {
+    switch (wrap) {
+        case TextureWrap::Clamp: return D3D11_TEXTURE_ADDRESS_CLAMP;
+        case TextureWrap::Repeat: return D3D11_TEXTURE_ADDRESS_WRAP;
+        case TextureWrap::Mirror: return D3D11_TEXTURE_ADDRESS_MIRROR;
+    }
+    throw BackendError("invalid GX texture wrap mode");
+}
+
 D3D11_COMPARISON_FUNC comparison(CompareFunc f) {
     switch (f) {
         case CompareFunc::Never: return D3D11_COMPARISON_NEVER;
@@ -88,10 +106,12 @@ public:
     void read_color(Rect rect, std::span<std::uint32_t> rgba) override;
     void read_depth(Rect rect, std::span<std::uint32_t> z24) override;
     TextureHandle texture(const TextureKey& key, int w, int h, std::span<const std::uint32_t> rgba8) override;
+    void release_texture(TextureHandle handle) noexcept override;
 
 private:
     ID3D11DepthStencilState* depth_state(bool enable, D3D11_COMPARISON_FUNC func, bool write);
     ID3D11BlendState* write_mask_state(bool color, bool alpha);
+    ID3D11SamplerState* sampler_state(const TextureSampler& sampler);
     void set_scissor(Rect rect);
     // Copies `source` to `staging` and gives the rectangle's 32-bit texels, row by row.
     void read_back(ID3D11Texture2D* source, ID3D11Texture2D* staging, Rect rect, std::span<std::uint32_t> out,
@@ -103,14 +123,15 @@ private:
     ComPtr<ID3D11RenderTargetView> rtv_;
     ComPtr<ID3D11DepthStencilView> dsv_;
     ComPtr<ID3D11VertexShader> vs_draw_, vs_clear_;
-    ComPtr<ID3D11PixelShader> ps_draw_, ps_clear_;
+    ComPtr<ID3D11PixelShader> ps_draw_, ps_texture_, ps_clear_;
     ComPtr<ID3D11InputLayout> layout_;
-    ComPtr<ID3D11Buffer> vertices_, clear_constants_;
+    ComPtr<ID3D11Buffer> vertices_, clear_constants_, texture_constants_;
     UINT vertex_capacity_ = 0;
     ComPtr<ID3D11RasterizerState> rasterizer_;
     std::map<std::tuple<bool, int, bool>, ComPtr<ID3D11DepthStencilState>> depth_states_;
     std::map<int, ComPtr<ID3D11BlendState>> blend_states_;
-    std::vector<ComPtr<ID3D11Texture2D>> textures_;
+    std::vector<ComPtr<ID3D11ShaderResourceView>> textures_;
+    std::map<TextureSampler, ComPtr<ID3D11SamplerState>> samplers_;
 };
 
 D3d11Backend::D3d11Backend(bool warp) {
@@ -161,6 +182,9 @@ D3d11Backend::D3d11Backend(bool warp) {
     const auto ps_draw = compile("ps_draw", "ps_5_0");
     check(device_->CreatePixelShader(ps_draw->GetBufferPointer(), ps_draw->GetBufferSize(), nullptr, &ps_draw_),
           "CreatePixelShader (draw)");
+    const auto ps_texture = compile("ps_texture", "ps_5_0");
+    check(device_->CreatePixelShader(ps_texture->GetBufferPointer(), ps_texture->GetBufferSize(), nullptr, &ps_texture_),
+          "CreatePixelShader (texture)");
     const auto vs_clear = compile("vs_clear", "vs_5_0");
     check(device_->CreateVertexShader(vs_clear->GetBufferPointer(), vs_clear->GetBufferSize(), nullptr, &vs_clear_),
           "CreateVertexShader (clear)");
@@ -170,8 +194,9 @@ D3d11Backend::D3d11Backend(bool warp) {
     const D3D11_INPUT_ELEMENT_DESC elements[] = {
         {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(ClipVertex, pos), D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(ClipVertex, color), D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32_FLOAT, 1, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
-    check(device_->CreateInputLayout(elements, 2, vs_draw->GetBufferPointer(), vs_draw->GetBufferSize(), &layout_),
+    check(device_->CreateInputLayout(elements, 3, vs_draw->GetBufferPointer(), vs_draw->GetBufferSize(), &layout_),
           "CreateInputLayout");
 
     D3D11_BUFFER_DESC cb{};
@@ -179,6 +204,8 @@ D3d11Backend::D3d11Backend(bool warp) {
     cb.Usage = D3D11_USAGE_DEFAULT;
     cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     check(device_->CreateBuffer(&cb, nullptr, &clear_constants_), "CreateBuffer (clear constants)");
+    cb.ByteWidth = 16;
+    check(device_->CreateBuffer(&cb, nullptr, &texture_constants_), "CreateBuffer (texture constants)");
 
     D3D11_RASTERIZER_DESC raster{};
     raster.FillMode = D3D11_FILL_SOLID;
@@ -227,14 +254,32 @@ void D3d11Backend::set_scissor(Rect rect) {
     context_->RSSetScissorRects(1, &r);
 }
 
+ID3D11SamplerState* D3d11Backend::sampler_state(const TextureSampler& sampler) {
+    auto& slot = samplers_[sampler];
+    if (!slot) {
+        D3D11_SAMPLER_DESC desc{};
+        const auto min = sampler.min_linear ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT;
+        const auto mag = sampler.mag_linear ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT;
+        const auto mip = sampler.mip_linear ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT;
+        desc.Filter = D3D11_ENCODE_BASIC_FILTER(min, mag, mip, D3D11_FILTER_REDUCTION_TYPE_STANDARD);
+        desc.AddressU = address_mode(sampler.s);
+        desc.AddressV = address_mode(sampler.t);
+        desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        desc.MipLODBias = static_cast<float>(sampler.lod_bias) / 32.0f;
+        desc.MinLOD = static_cast<float>(sampler.min_lod) / 16.0f;
+        desc.MaxLOD = static_cast<float>(sampler.max_lod) / 16.0f;
+        desc.MaxAnisotropy = 1;
+        desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        check(device_->CreateSamplerState(&desc, &slot), "CreateSamplerState");
+    }
+    return slot.Get();
+}
+
 void D3d11Backend::draw(const DrawState& state, std::span<const ClipVertex> triangles) {
     if (triangles.size() % 3 != 0) {
         throw BackendError("draw: " + std::to_string(triangles.size()) + " vertices are not whole triangles");
     }
     if (state.blend.mode != BlendMode::None) throw BackendError("draw: blending is not implemented yet (Task 5)");
-    for (const TextureHandle& t : state.textures) {
-        if (t.id != 0) throw BackendError("draw: textures are not implemented yet (Task 4)");
-    }
     // Nothing can be drawn into an empty viewport or scissor (Direct3D needs a viewport of
     // positive size; draw_state gives an empty scissor when the GX one covers no pixel).
     if (triangles.empty() || state.viewport.width <= 0 || state.viewport.height <= 0 || state.scissor.width <= 0 ||
@@ -264,12 +309,31 @@ void D3d11Backend::draw(const DrawState& state, std::span<const ClipVertex> tria
     set_scissor(state.scissor);
     context_->OMSetDepthStencilState(depth_state(state.depth.enable, comparison(state.depth.func), state.depth.update), 0);
     context_->OMSetBlendState(write_mask_state(state.blend.color_update, state.blend.alpha_update), nullptr, 0xFFFFFFFF);
-    const UINT stride = sizeof(ClipVertex), offset = 0;
+    const auto& preview = state.texture_preview;
+    ID3D11ShaderResourceView* texture = nullptr;
+    ID3D11SamplerState* sampler = nullptr;
+    if (preview.unit >= 0) {
+        const auto unit = static_cast<std::size_t>(preview.unit);
+        if (unit >= state.textures.size() || preview.coordinate >= 8) throw BackendError("invalid GX texture preview");
+        const auto id = state.textures[unit].id;
+        if (id == 0 || id > textures_.size() || !textures_[id - 1]) throw BackendError("invalid GX texture handle");
+        texture = textures_[id - 1].Get();
+        sampler = sampler_state(state.samplers[unit]);
+        const float constants[4]{preview.scale_s, preview.scale_t, 0, 0};
+        context_->UpdateSubresource(texture_constants_.Get(), 0, nullptr, constants, 0, 0);
+        context_->PSSetConstantBuffers(1, 1, texture_constants_.GetAddressOf());
+    }
+    context_->PSSetShaderResources(0, 1, &texture);
+    context_->PSSetSamplers(0, 1, &sampler);
+    const UINT strides[2]{sizeof(ClipVertex), sizeof(ClipVertex)};
+    const UINT offsets[2]{0, static_cast<UINT>(offsetof(ClipVertex, tex) +
+                          (texture ? preview.coordinate : 0u) * sizeof(ClipVertex::tex[0]))};
+    ID3D11Buffer* buffers[2]{vertices_.Get(), vertices_.Get()};
     context_->IASetInputLayout(layout_.Get());
-    context_->IASetVertexBuffers(0, 1, vertices_.GetAddressOf(), &stride, &offset);
+    context_->IASetVertexBuffers(0, 2, buffers, strides, offsets);
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context_->VSSetShader(vs_draw_.Get(), nullptr, 0);
-    context_->PSSetShader(ps_draw_.Get(), nullptr, 0);
+    context_->PSSetShader(texture ? ps_texture_.Get() : ps_draw_.Get(), nullptr, 0);
     context_->Draw(static_cast<UINT>(triangles.size()), 0);
 }
 
@@ -330,26 +394,47 @@ void D3d11Backend::read_depth(Rect rect, std::span<std::uint32_t> z24) {
     read_back(depth_.Get(), depth_staging_.Get(), rect, z24, 0x00FFFFFFu);
 }
 
-TextureHandle D3d11Backend::texture(const TextureKey&, int w, int h, std::span<const std::uint32_t> rgba8) {
-    // Task 4 adds the cache by key; for now every call makes a texture.
-    if (w <= 0 || h <= 0 || rgba8.size() != static_cast<std::size_t>(w) * static_cast<std::size_t>(h)) {
-        throw BackendError("texture: " + std::to_string(rgba8.size()) + " texels for " + std::to_string(w) + "x" +
-                           std::to_string(h));
+TextureHandle D3d11Backend::texture(const TextureKey& key, int w, int h, std::span<const std::uint32_t> rgba8) {
+    const auto max_mips = static_cast<unsigned>(std::bit_width(static_cast<unsigned>(std::max(w, h))));
+    if (w <= 0 || h <= 0 || std::max(w, h) > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        key.levels == 0 || key.levels > max_mips) {
+        throw BackendError("texture: invalid dimensions or mip count");
     }
+    std::array<D3D11_SUBRESOURCE_DATA, D3D11_REQ_MIP_LEVELS> data{};
+    std::size_t offset = 0;
+    for (unsigned level = 0; level < key.levels; ++level) {
+        const auto width = static_cast<UINT>(std::max(1, w >> level));
+        const auto height = static_cast<UINT>(std::max(1, h >> level));
+        const auto size = std::size_t{width} * height;
+        if (offset + size > rgba8.size()) throw BackendError("texture: incomplete RGBA8 mip level");
+        data[level] = {rgba8.data() + offset, width * 4, 0};
+        offset += size;
+    }
+    if (offset != rgba8.size()) throw BackendError("texture: extra RGBA8 texels");
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = static_cast<UINT>(w);
     desc.Height = static_cast<UINT>(h);
-    desc.MipLevels = 1;
+    desc.MipLevels = key.levels;
     desc.ArraySize = 1;
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_IMMUTABLE;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    const D3D11_SUBRESOURCE_DATA data{rgba8.data(), static_cast<UINT>(w) * 4, 0};
     ComPtr<ID3D11Texture2D> tex;
-    check(device_->CreateTexture2D(&desc, &data, &tex), "CreateTexture2D (texture)");
-    textures_.push_back(std::move(tex));
+    check(device_->CreateTexture2D(&desc, data.data(), &tex), "CreateTexture2D (texture)");
+    ComPtr<ID3D11ShaderResourceView> view;
+    check(device_->CreateShaderResourceView(tex.Get(), nullptr, &view), "CreateShaderResourceView (texture)");
+    const auto slot = std::ranges::find_if(textures_, [](const auto& item) { return !item; });
+    if (slot != textures_.end()) {
+        *slot = std::move(view);
+        return TextureHandle{static_cast<std::uint32_t>(slot - textures_.begin() + 1)};
+    }
+    textures_.push_back(std::move(view));
     return TextureHandle{static_cast<std::uint32_t>(textures_.size())};
+}
+
+void D3d11Backend::release_texture(TextureHandle handle) noexcept {
+    if (handle.id > 0 && handle.id <= textures_.size()) textures_[handle.id - 1].Reset();
 }
 
 }  // namespace

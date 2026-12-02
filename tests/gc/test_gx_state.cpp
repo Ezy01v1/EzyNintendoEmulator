@@ -183,9 +183,12 @@ TEST_CASE("an unmodelled BP register stops with its address") {
     for (unsigned reg = 0; reg < 256; ++reg) {
         if (reg == 0xFE || std::find(unknown.begin(), unknown.end(), reg) != unknown.end()) continue;
         CAPTURE(reg);
-        s.load_bp(reg << 24 | 0x123456);
-        CHECK(s.bp(static_cast<std::uint8_t>(reg)) == 0x123456);
+        const unsigned value = reg == 0x63 || reg == 0x65 ? 0u : 0x123456u;
+        s.load_bp(reg << 24 | value);
+        CHECK(s.bp(static_cast<std::uint8_t>(reg)) == value);
     }
+    CHECK(error_of([&] { s.load_bp(0x63000001); }) == 0x63);
+    CHECK(error_of([&] { s.load_bp(0x65000400); }) == 0x65);
     // The BP mask (0xFE) applies to the next load only (Dolphin's LoadBPReg).
     CHECK(s.bp(0xFE) == 0xFFFFFF);
     s.load_bp(0xFEu << 24 | 0x0000FF);

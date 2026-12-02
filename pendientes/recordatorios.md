@@ -362,7 +362,8 @@ Diseño: `docs/superpowers/specs/2026-11-21-gamecube-base-design.md`. Subproyect
   2026-11-24 en `docs/superpowers/`. Las tareas 1 y 2 completaron el estado GX, la carga de vértices,
   el backend D3D11 y la copia del EFB al XFB. La tarea 3 incorpora transformación, iluminación,
   texgen, primitivas, recorte y profundidad. En el campo 400 de MKDD se ven Lakitu y el
-  semáforo sin texturas. Sigue la **tarea 4 (texturas)**. Ver
+  semáforo. La tarea 4 añadió texturas, paletas, caché y mipmaps. Sigue la **tarea 5 (TEV,
+  alfa, mezcla, niebla y formatos del EFB)**. Ver
   `docs/progress/2026-11-24-gamecube-mkdd-title.md`.
 - [ ] Subproyecto 3 (audio): mezclar de verdad en el HLE Zelda (VPB, AFC, reverberación) y reproducir el AI.
 - Ojo: `ezy_gc_tests` en Debug tarda ~75 s de su límite de 120 s en ctest (la prueba de tiempos del VI
@@ -978,3 +979,6 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
 - 2026-12-02 — En la tarea 3 de GameCube GX (`gc/gx`), el reemplazo Z-texture U24 con RGB uniforme permite que
   el cuadrilátero inicial escriba la profundidad correcta. MKDD completó 400 campos en WARP y mostró
   a Lakitu y el semáforo sin texturas. Sigue la decodificación, la caché y el muestreo de texturas (tarea 4).
+- 2026-12-02 — La tarea 4 de GameCube GX añade formatos de textura, TLUT, caché por contenido y muestreo
+  con mipmaps. MKDD completó 400 campos en WARP y ya muestra detalles de textura en Lakitu y el semáforo.
+  Sigue el combinador TEV de la tarea 5 para el color final.

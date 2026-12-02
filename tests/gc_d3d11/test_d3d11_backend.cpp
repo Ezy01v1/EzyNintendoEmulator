@@ -125,17 +125,16 @@ TEST_CASE("clear sets color and depth inside the rectangle only") {
 
 TEST_CASE("a backend failure surfaces as an error") {
     auto backend = gx::make_d3d11_backend(true);
-    // 2^24 texels wide. WARP accepts textures past Direct3D 11's documented 16384 (it made
-    // 16385 and 2^20 wide ones when tried), but refuses this one with E_INVALIDARG.
-    const std::vector<std::uint32_t> texels(1u << 24, 0xFFFFFFFFu);
+    // Reject oversize textures before walking the mip levels or allocating a GPU resource.
     try {
-        (void)backend->texture(gx::TextureKey{}, 1 << 24, 1, texels);
+        (void)backend->texture(gx::TextureKey{}, 1 << 24, 1, {});
         FAIL("no error");
     } catch (const gx::BackendError& e) {
-        const std::string what = e.what();
-        CHECK(what.find("CreateTexture2D") != std::string::npos);
-        CHECK(what.find("0x80070057") != std::string::npos);  // E_INVALIDARG
+        CHECK(std::string(e.what()).find("invalid dimensions") != std::string::npos);
     }
+    gx::TextureKey mipped;
+    mipped.levels = 2;
+    CHECK_THROWS_AS(backend->texture(mipped, 2, 2, std::vector<std::uint32_t>(4, 0)), gx::BackendError);
     // A texture the device accepts gets a handle.
     CHECK(backend->texture(gx::TextureKey{}, 2, 2, std::vector<std::uint32_t>(4, 0)).id != 0);
     // Reads must be inside the EFB and match their span.

@@ -12,6 +12,7 @@
 #include "gc/exi.hpp"
 #include "gc/gekko/gekko.hpp"
 #include "gc/gx/backend.hpp"
+#include "gc/gx/texture_cache.hpp"
 #include "gc/gx_fifo.hpp"
 #include "gc/memory.hpp"
 #include "gc/mi.hpp"
@@ -99,6 +100,7 @@ private:
     GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> backend);
 
     std::unique_ptr<gx::Backend> backend_;  // before gx_, which points at it
+    gx::TextureCache texture_cache_;
     std::unique_ptr<Disc> disc_;
     Memory memory_;
     Gekko cpu_;

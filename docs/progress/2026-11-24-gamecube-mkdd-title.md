@@ -33,3 +33,18 @@ título. Las capturas quedan en `build/gc/` (fuera del repositorio).
 - En la nueva captura del XFB (608×448) se ven Lakitu, la nube y el semáforo, con 16.377
   píxeles no negros. El color sigue saliendo del canal 0. Las texturas de color, la profundidad
   por píxel y la combinación TEV corresponden a las tareas 4 y 5.
+
+## Tarea 4: texturas, paletas y mipmaps (2026-12-02)
+
+- El GX decodifica las texturas directas, indexadas y CMPR. La caché compara el
+  contenido de los niveles y de la paleta para recoger las escrituras en MEM1
+  y las recargas de TLUT. [Referencia de formatos en Dolphin](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/VideoCommon/TextureDecoder_Generic.cpp)
+- Pasaron las 13 suites Debug después de repetir la de WARP, que comprueba los
+  colores obtenidos con repetición, espejo, filtro lineal y selección de mipmap.
+- MKDD se detuvo en el campo 271 al pedir mipmaps. Después de implementar su
+  carga y selección en D3D11, completó 400 campos con WARP. Hubo 398 campos
+  seguidos con datos del FIFO e interrupciones del VI.
+- La captura `build/gc/gx_t4_verified.bmp` (608×448) muestra textura en Lakitu
+  y en las tres luces del semáforo. El render provisional muestra la última
+  muestra directa de textura, por lo que varias zonas quedan oscuras. La tarea
+  5 incorpora el combinador TEV y la mezcla para calcular el color final.
