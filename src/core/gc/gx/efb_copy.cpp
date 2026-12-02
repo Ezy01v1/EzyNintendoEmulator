@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "gc/gx/efb_encode.hpp"
 #include "gc/gx/gx_state.hpp"
 
 namespace ezy::gc::gx {
@@ -20,6 +21,14 @@ constexpr std::uint8_t kBpZMode = 0x40, kBpBlendMode = 0x41, kBpZControl = 0x43,
 constexpr std::uint32_t kScaleInvert = 1u << 10, kClear = 1u << 11, kToXfb = 1u << 14;
 // PixelFormat (BP 0x43 bits 0-2).
 constexpr std::uint32_t kRgb8Z24 = 0, kRgba6Z24 = 1, kRgb565Z16 = 2, kZ24 = 3;
+// UPE_Copy gamma (bits 7-8): Dolphin's s_gammaLUT.
+constexpr float kGamma[4] = {1.0f, 1.7f, 2.2f, 2.2f};
+
+// The seven copy filter coefficients of BP 0x53 (bits 0-23) and 0x54 (bits 0-17).
+std::array<std::uint32_t, 7> filter_weights(const State& state) {
+    const std::uint32_t f0 = state.bp(kBpFilter0), f1 = state.bp(kBpFilter1);
+    return {f0 & 0x3F, f0 >> 6 & 0x3F, f0 >> 12 & 0x3F, f0 >> 18 & 0x3F, f1 & 0x3F, f1 >> 6 & 0x3F, f1 >> 12 & 0x3F};
+}
 
 std::string hex32(std::uint32_t value) {
     char b[11];
@@ -55,6 +64,37 @@ void check_even(Rect src, std::uint32_t dest) {
                           " pixels) is not modelled",
                       dest);
     }
+}
+
+// A copy of `rect` to a texture (efb_encode.hpp), with the copy registers.
+void copy_to_texture(const State& state, Backend& backend, std::span<std::uint8_t> mem1, std::uint32_t copy, Rect rect,
+                     std::uint32_t at) {
+    TextureCopy tc;
+    tc.format = efb_copy_format(copy, at);
+    tc.efb_format = state.bp(kBpZControl) & 7;
+    if (tc.efb_format > kZ24) {
+        throw GxError("EFB copy at " + hex32(at) + " to a texture with pixel format " + std::to_string(tc.efb_format) +
+                          " is not modelled",
+                      at);
+    }
+    tc.intensity = (copy >> 15 & 1) != 0 && (copy >> 16 & 1) != 0;
+    tc.half = (copy >> 9 & 1) != 0;
+    tc.gamma = kGamma[(copy >> 7) & 3];
+    const auto w = filter_weights(state);
+    tc.filter = {w[0] + w[1], w[2] + w[3] + w[4], w[5] + w[6]};
+    tc.clamp_top = (copy & 1) != 0;
+    tc.clamp_bottom = (copy >> 1 & 1) != 0;
+    const TextureCopySize size = texture_copy_size(tc, rect);
+    if (size.padded_width == 0 || size.padded_height == 0) return;  // a half-size copy of one pixel
+    const Rect area = texture_copy_area(tc, rect);
+    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(area.width) * static_cast<std::size_t>(area.height));
+    if (tc.efb_format == kZ24) {
+        backend.read_depth(area, pixels);
+    } else {
+        backend.read_color(area, pixels);
+    }
+    encode_efb_copy(tc.format, sample_texture_copy(tc, rect, area, pixels), size.padded_width, size.padded_height, mem1,
+                    state.bp(kBpDest) << 5, state.bp(kBpStride) << 5);
 }
 
 // ClearScreen (BPFunctions.cpp) for the copy's rectangle.
@@ -156,11 +196,9 @@ void efb_copy(const State& state, Backend& backend, std::span<std::uint8_t> mem1
         } else {
             y_scale = static_cast<float>(y_scale_reg) / 256.0f;
         }
-        static constexpr float kGamma[4] = {1.0f, 1.7f, 2.2f, 2.2f};  // s_gammaLUT
         const float gamma = kGamma[(copy >> 7) & 3];
-        const std::uint32_t f0 = state.bp(kBpFilter0), f1 = state.bp(kBpFilter1);
-        const std::uint32_t filter_sum = (f0 & 0x3F) + (f0 >> 6 & 0x3F) + (f0 >> 12 & 0x3F) + (f0 >> 18 & 0x3F) +
-                                         (f1 & 0x3F) + (f1 >> 6 & 0x3F) + (f1 >> 12 & 0x3F);
+        std::uint32_t filter_sum = 0;
+        for (const std::uint32_t w : filter_weights(state)) filter_sum += w;
         const std::uint32_t dest = state.bp(kBpDest) << 5;
         // Checked before the EFB is read, so an error leaves everything as it was.
         check_even(rect, dest);
@@ -170,8 +208,7 @@ void efb_copy(const State& state, Backend& backend, std::span<std::uint8_t> mem1
         backend.read_color(rect, pixels);
         write_xfb_copy(mem1, dest, stride, rect, y_scale, pixels, gamma, filter_sum);
     }
-    // A copy to a texture (bit 14 clear): accepted, no effect until Task 6 (EFB copies to
-    // textures). Its clear below still runs.
+    if (!(copy & kToXfb) && stride != 0) copy_to_texture(state, backend, mem1, copy, rect, at);
     if (copy & kClear) clear_screen(state, backend, rect);
 }
 

@@ -71,3 +71,27 @@ título. Las capturas quedan en `build/gc/` (fuera del repositorio).
 - La captura `build/gc/gx_t5_verified.bmp` (608×448) muestra a Lakitu con su color, la nube
   blanca con su cara y el semáforo con las tres luces, con iluminación y bordes suavizados por
   la transparencia. Las copias del EFB a textura son de la tarea 6.
+
+## Tarea 6: copias del EFB a texturas (2026-12-02)
+
+- Las copias a textura (BP 0x52 sin `copy_to_xfb`) se hacen en la CPU como el codificador
+  EFB-a-RAM de Dolphin. Leen el EFB con `read_color` o `read_depth`, muestrean cada texel y
+  lo escriben en MEM1 en el formato con bloques de la textura. La caché de texturas recoge la
+  copia porque compara el contenido de MEM1.
+  [Referencia en Dolphin](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/VideoCommon/TextureConversionShader.cpp)
+- Soporta los 13 formatos de copia (R4, R8, RA4, RA8, RGB565, RGB5A3, RGBA8, A8, G8, B8, RG8,
+  GB8), con la conversión de cada formato del EFB (RGB8, RGBA6, RGB565 y profundidad Z24),
+  el filtro de copia de tres filas, gamma, intensidad (YUV), el filtro 2×2 de media escala y
+  el recorte vertical con `clamp_top` y `clamp_bottom`. Un stride 0 no copia nada.
+- Lanzan `GxError` con su registro los formatos de copia 0xD a 0xF, las copias de formatos del
+  EFB distintos de RGB8, RGBA6, RGB565 o Z24, y una copia que se saldría de MEM1. En este
+  último caso, Dolphin registra el error y omite la copia.
+- Las pruebas comprueban los bytes de cada formato en su dirección dentro del bloque, el
+  filtro de copia y su desbordamiento, gamma, intensidad, profundidad y media escala. Con WARP
+  se dibuja, se copia por registros y se vuelve a dibujar con la copia como textura. Otra
+  prueba copia la profundidad.
+- Pasaron las 13 suites Debug (153 casos de `ezy_gc_tests`, 17 de WARP). Release compila
+  `ezyemu` y `ezy_gc_runner` sin advertencias con `/W4`.
+- MKDD completó 400 campos con WARP sin ningún `GxError`. La captura
+  `build/gc/gx_t6_verified.bmp` muestra lo mismo que la de la tarea 5. La tarea 7 lleva el
+  juego hasta la pantalla de título.

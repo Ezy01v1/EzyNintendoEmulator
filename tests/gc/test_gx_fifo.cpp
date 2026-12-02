@@ -588,12 +588,35 @@ TEST_CASE("an EFB copy reads the EFB through the backend, writes the XFB, then c
         CHECK(row_is(rig.ram, 0x40040, yuv_row(kRedYuv, 8)));
         CHECK(efb.at(0, 0) == kRedPixel);
     }
-    SUBCASE("a copy to a texture writes nothing to RAM (Task 6), but its clear clears") {
-        rig.send(copy_setup(255, 255, 255).bp(0x52, kClear).pad());
-        CHECK(efb.order == "C");
-        CHECK(all_bytes(rig.ram, 0x40000, 0x200, 0xAA));
-        rig.send(Cmds{}.bp(0x52, 0).pad());
-        CHECK(efb.order == "C");
+    SUBCASE("a copy to a texture encodes the EFB at the destination, then clears") {
+        // Format field 1: R8 (I8, 8x4 blocks of 32 bytes). The 8x3 rectangle pads to 4 rows,
+        // read with the rows around them for the copy filter: EFB rows 0..4.
+        rig.send(copy_setup(255, 255, 255).bp(0x52, 1u << 3 | kClear).pad());
+        CHECK(efb.order == "RC");
+        REQUIRE(efb.reads.size() == 1);
+        CHECK(efb.reads[0] == gx::Rect{0, 0, 8, 5});
+        // The SDK's filter weighs only the row itself (21 + 22 + 21 = 64): rows 0..2 red, 255;
+        // row 3, the padding, the black EFB below the rectangle.
+        CHECK(all_bytes(rig.ram, 0x40000, 24, 255));
+        CHECK(all_bytes(rig.ram, 0x40018, 8, 0));
+        CHECK(all_bytes(rig.ram, 0x40020, 0x1E0, 0xAA));
+
+        // With the deflicker filter (8, 8, 10, 12, 10, 8, 8): above 16, row 32, below 16. Row 2
+        // has black below: (48 * 255) >> 6 = 191; row 3 red above: (16 * 255) >> 6 = 63.
+        rig.send(Cmds{}.bp(0x53, 8u | 8u << 6 | 10u << 12 | 12u << 18).bp(0x54, 10u | 8u << 6 | 8u << 12)
+                     .bp(0x52, 1u << 3).pad());
+        CHECK(all_bytes(rig.ram, 0x40000, 16, 255));
+        CHECK(all_bytes(rig.ram, 0x40010, 8, 191));
+        CHECK(all_bytes(rig.ram, 0x40018, 8, 63));
+        rig.send(copy_setup(255, 255, 255).pad());
+        REQUIRE(efb.clears.size() == 1);
+        CHECK(efb.clears[0].rect == rect);
+
+        // No stride: nothing is copied (Dolphin's destStride != 0); the clear still runs.
+        rig.send(Cmds{}.bp(0x4D, 0).bp(0x52, 1u << 3 | kClear).pad());
+        CHECK(efb.order == "RCRC");
+        // A copy format without a texture format stops the GX.
+        CHECK_THROWS_AS(rig.send(Cmds{}.bp(0x4D, 1).bp(0x52, 13u << 3).pad()), BusError);
     }
     SUBCASE("at an offset, the rectangle is clamped to the EFB") {
         rig.send(copy_setup(0, 0, 0).bp(0x49, 600 | 10u << 10).bp(0x4A, 63 | 0u << 10).bp(0x52, kToXfb | kClear).pad());
