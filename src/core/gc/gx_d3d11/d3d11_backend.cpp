@@ -182,7 +182,7 @@ D3d11Backend::D3d11Backend(bool warp) {
 
     D3D11_RASTERIZER_DESC raster{};
     raster.FillMode = D3D11_FILL_SOLID;
-    raster.CullMode = D3D11_CULL_NONE;  // culling is Task 3's
+    raster.CullMode = D3D11_CULL_NONE;  // gx::assemble culls on the CPU
     raster.DepthClipEnable = TRUE;
     raster.ScissorEnable = TRUE;
     check(device_->CreateRasterizerState(&raster, &rasterizer_), "CreateRasterizerState");
@@ -235,7 +235,12 @@ void D3d11Backend::draw(const DrawState& state, std::span<const ClipVertex> tria
     for (const TextureHandle& t : state.textures) {
         if (t.id != 0) throw BackendError("draw: textures are not implemented yet (Task 4)");
     }
-    if (triangles.empty()) return;
+    // Nothing can be drawn into an empty viewport or scissor (Direct3D needs a viewport of
+    // positive size; draw_state gives an empty scissor when the GX one covers no pixel).
+    if (triangles.empty() || state.viewport.width <= 0 || state.viewport.height <= 0 || state.scissor.width <= 0 ||
+        state.scissor.height <= 0) {
+        return;
+    }
 
     const auto bytes = static_cast<UINT>(triangles.size_bytes());
     if (bytes > vertex_capacity_) {

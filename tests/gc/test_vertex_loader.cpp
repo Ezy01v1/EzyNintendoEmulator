@@ -188,11 +188,13 @@ TEST_CASE("each position, normal, color and texcoord format decodes with its fra
             set_format(s, col(0, kDirect), 0, {col_fmt(0, c.format)});
             auto v = one(s, c.data);
             CHECK(v.color_count == 1);
+            CHECK(v.color_mask == 1);
             CHECK(v.color[0] == c.rgba);
             // The same on color 1 alone: color 0 absent reads white (Dolphin's missing color).
             set_format(s, col(1, kDirect), 0, {col_fmt(1, c.format)});
             v = one(s, c.data);
             CHECK(v.color_count == 2);
+            CHECK(v.color_mask == 2);
             CHECK(v.color[0] == 0xFFFFFFFFu);
             CHECK(v.color[1] == c.rgba);
         }
@@ -250,6 +252,7 @@ TEST_CASE("each position, normal, color and texcoord format decodes with its fra
         CHECK(v.tex_matrix[4] == 18);
         CHECK(v.tex_matrix[7] == 27);
         CHECK(v.color_count == 0);
+        CHECK(v.color_mask == 0);
         CHECK(v.tex_count == 0);
 
         set_format(s, 1u | 1u << 1 | 1u << 8, 0, {});  // PosMatIdx, Tex0MatIdx, Tex7MatIdx

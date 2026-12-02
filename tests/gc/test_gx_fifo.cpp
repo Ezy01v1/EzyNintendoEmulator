@@ -1,7 +1,10 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
+#include <initializer_list>
 #include <span>
 #include <string>
 #include <vector>
@@ -60,6 +63,13 @@ struct Cmds {
         for (int i = 0; i < count; ++i) u32(0x18181818);  // junk opcodes: mis-sizing shows
         return *this;
     }
+    // LOAD_XF_REG with real values.
+    Cmds& xf_values(std::uint16_t address, std::initializer_list<std::uint32_t> values) {
+        u8(0x10).u32(std::uint32_t(values.size() - 1) << 16 | address);
+        for (const std::uint32_t v : values) u32(v);
+        return *this;
+    }
+    Cmds& f32(float v) { return u32(std::bit_cast<std::uint32_t>(v)); }
     Cmds& call_dl(std::uint32_t address, std::uint32_t size) { return u8(0x40).u32(address).u32(size); }
     // A primitive whose vertex data is `bytes` junk bytes.
     Cmds& primitive(std::uint8_t opcode, std::uint16_t count, int bytes) { return u8(opcode).u16(count).junk(bytes); }
@@ -870,6 +880,55 @@ TEST_CASE("the machine maps CP, PE and the pipe, and counts the FIFO per field")
     CHECK(s.gx_primitives_last_field == 0);
     CHECK(s.gx_commands_last_field[static_cast<std::size_t>(GxCommand::Nop)] == 0);
     CHECK(mem.read16(kPe + kPeToken) == 0x0042);
+}
+
+TEST_CASE("the machine draws the FIFO's primitives through transform and assembly") {
+    DiscBuilder builder;
+    const auto image = builder.write("gx_draw");
+    auto gc = GameCube::create(image);
+    REQUIRE(gc != nullptr);
+    // The HLE boot leaves the IPL's identity post matrix in rows 61-63 (Dolphin's EmulatedBS2).
+    CHECK(gc->gx().state().post_matrix(61) == std::array<float, 12>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0});
+    auto& mem = gc->memory();
+    constexpr std::uint32_t kCp = 0x0C000000, kPi = 0x0C003000;
+    mem.write32(kPi + kPiFifoBase, 0x00100000);
+    mem.write32(kPi + kPiFifoEnd, 0x00107FE0);
+    mem.write32(kPi + kPiFifoWptr, 0x00100000);
+    for (const std::uint32_t reg : {kCpBase, kCpWptr, kCpRptr}) {
+        mem.write16(kCp + reg, 0x0000);
+        mem.write16(kCp + reg + 2, 0x0010);
+    }
+    mem.write16(kCp + kCpEnd, 0x7FE0);
+    mem.write16(kCp + kCpEnd + 2, 0x0010);
+    mem.write16(kCp + kCpHiMark, 0x4000);
+    mem.write16(kCp + kCpCtrl, kGpRead | kGpLink);
+    const auto f = [](float v) { return std::bit_cast<std::uint32_t>(v); };
+    // Position xyz f32 direct (VAT 0), identity matrix 0, the EFB viewport, orthographic
+    // pass-through projection.
+    Cmds setup;
+    setup.cp(0x50, 1u << 9).cp(0x60, 0).cp(0x70, 1u | 4u << 1);
+    setup.xf_values(0, {f(1), 0, 0, 0, 0, f(1), 0, 0, 0, 0, f(1), 0});
+    setup.xf_values(0x101A, {f(320), f(-264), f(16777215), f(662), f(606), f(16777215)});
+    setup.xf_values(0x1020, {f(1), 0, f(1), 0, f(1), 0, 1});
+    const auto triangle = [](Cmds& c) {
+        c.u8(0x90).u16(3);  // triangles, VAT 0
+        c.f32(-0.5f).f32(-0.5f).f32(-0.5f).f32(0).f32(0.5f).f32(-0.5f).f32(0.5f).f32(-0.5f).f32(-0.5f);
+    };
+    triangle(setup);
+    gc->gx().write(setup.pad().b);
+    auto& backend = static_cast<gx::NullBackend&>(gc->backend());
+    CHECK(backend.draws() == 1);
+    CHECK(backend.triangles() == 1);
+    // Cull all: nothing reaches the backend.
+    Cmds culled;
+    culled.bp(0x00, 3u << 14);
+    triangle(culled);
+    gc->gx().write(culled.pad().b);
+    CHECK(backend.draws() == 1);
+    // Lines are not implemented yet: the draw stops with a GX error.
+    Cmds lines;
+    lines.bp(0x00, 0).u8(0xA8).u16(2).f32(0).f32(0).f32(0).f32(1).f32(1).f32(0);
+    CHECK_THROWS_AS(gc->gx().write(lines.pad().b), gx::GxError);
 }
 
 TEST_CASE("the FIFO hands primitives to the draw sink") {

@@ -103,8 +103,9 @@ class State {
 public:
     static constexpr std::uint32_t kXfSize = 0x1058;  // XFMEM_REGISTERS_END, in words
 
-    // `mem1` is what LOAD_INDX reads (empty: every indexed load throws).
+    // Guest memory for indexed XF loads and texture reads.
     explicit State(std::span<const std::uint8_t> mem1 = {});
+    [[nodiscard]] std::span<const std::uint8_t> mem1() const { return mem1_; }
 
     void load_cp(std::uint8_t reg, std::uint32_t value);
     void load_xf(std::uint16_t addr, std::span<const std::uint32_t> values);

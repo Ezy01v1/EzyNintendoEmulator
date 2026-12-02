@@ -1,6 +1,6 @@
 add_library(ezy_gc STATIC gekko/gekko.cpp gekko/gekko_integer.cpp gekko/gekko_fpu.cpp gekko/gekko_paired.cpp
             disc.cpp dol.cpp hle_boot.cpp memory.cpp scheduler.cpp pi.cpp mi.cpp vi.cpp di.cpp si.cpp exi.cpp ai.cpp dsp.cpp dsp_zelda.cpp
-            gx_vertex.cpp gx_fifo.cpp gx/gx_state.cpp gx/vertex_loader.cpp gx/null_backend.cpp gx/efb_copy.cpp
+            gx_vertex.cpp gx_fifo.cpp gx/gx_state.cpp gx/vertex_loader.cpp gx/null_backend.cpp gx/efb_copy.cpp gx/transform.cpp gx/primitives.cpp gx/draw_state.cpp
             gamecube.cpp)
 target_include_directories(ezy_gc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(ezy_gc PRIVATE ezy_warnings)

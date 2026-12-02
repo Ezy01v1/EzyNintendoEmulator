@@ -167,6 +167,8 @@ public:
     [[nodiscard]] const VertexFormat& vertex_format() const { return state_.vertex_format(); }
     [[nodiscard]] std::uint32_t bp(std::uint8_t reg) const { return state_.bp(reg); }
     [[nodiscard]] const gx::State& state() const { return state_; }
+    // For the HLE boot, which sets the XF state the IPL leaves (hle_boot_gx).
+    [[nodiscard]] gx::State& state() { return state_; }
 
     // The graphics device the EFB copies read and clear (not owned; it must outlive the FIFO or
     // be replaced first). nullptr, and the default, is a gx::NullBackend of the FIFO's own,

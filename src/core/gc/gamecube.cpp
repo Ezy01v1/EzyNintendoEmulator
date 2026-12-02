@@ -3,6 +3,9 @@
 #include <algorithm>
 
 #include "gc/disc.hpp"
+#include "gc/gx/draw_state.hpp"
+#include "gc/gx/primitives.hpp"
+#include "gc/gx/transform.hpp"
 #include "gc/hle_boot.hpp"
 
 namespace ezy::gc {
@@ -37,9 +40,23 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
     memory_.map_mmio(MmioBlock::Exi, &exi_);
     memory_.map_mmio(MmioBlock::Ai, &ai_);
     memory_.set_write_gather_pipe(&gx_);
-    // The GX's EFB copies read and clear the backend's EFB. The draw sink stays unset: the
-    // transform that turns the FIFO's vertices into draws is Task 3's.
+    // The GX's EFB copies read and clear the backend's EFB, and its primitives draw into it:
+    // XF on the CPU (gx::transform), then the triangles with the console's winding, culled
+    // (gx::assemble), then the backend with the viewport, scissor and depth of the registers.
+    // Textures and TEV are Tasks 4-5: until then every draw, textured or not and whatever the
+    // TEV stages say, outputs colour channel 0 (the backend's pixel shader). That is a
+    // temporary placeholder, not an emulation of them; a textured draw must not throw yet,
+    // or MKDD would stop at its first one.
     gx_.set_backend(backend_.get());
+    gx_.set_draw_sink([this](std::uint8_t primitive, std::uint8_t, std::vector<gx::LoadedVertex>&& vertices) {
+        const gx::State& state = gx_.state();
+        const gx::CullMode cull = gx::cull_mode(state);
+        if (cull == gx::CullMode::All && primitive < static_cast<std::uint8_t>(gx::Primitive::Lines)) return;
+        const std::vector<gx::ClipVertex> clip = gx::transform(state, vertices);
+        const std::vector<gx::ClipVertex> triangles = gx::assemble(primitive, clip, cull);
+        if (triangles.empty()) return;
+        backend_->draw(gx::draw_state(state), triangles);
+    });
 
     // Interrupt wiring: peripherals -> PI cause bits -> the Gekko's external interrupt line.
     pi_.set_line_sink([this](bool level) { cpu_.set_external_interrupt(level); });
@@ -47,6 +64,7 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
     pi_.set_fifo_reset_sink([this] { gx_.reset_pipe(); });
 
     hle_boot(cpu_, memory_, *disc_);
+    hle_boot_gx(gx_.state());
 }
 
 GameCube::~GameCube() = default;

@@ -28,7 +28,8 @@ enum class Primitive : std::uint8_t {
 // - color[i] is channel i (Color0, Color1), RGBA8 with R in bits 0-7, G 8-15, B 16-23, A 24-31
 //   (Dolphin's vertex color layout, DXGI R8G8B8A8 in memory). color_count = 1 + the highest
 //   channel present (0 when none); a channel not present reads 0xFFFFFFFF (Dolphin's
-//   missing_color_value default).
+//   missing_color_value default). color_mask has bit i set when channel i is present (the
+//   transform picks the colours by it, as Dolphin's VertexShaderGen).
 // - tex[n] is texture coordinate n (s, t; t = 0 for an s-only coordinate); tex_count = 1 + the
 //   highest coordinate present; an absent coordinate reads 0, 0.
 // - pos_matrix and tex_matrix[n]: the vertex's matrix index byte & 0x3F when present, else
@@ -42,6 +43,7 @@ struct LoadedVertex {
     std::uint8_t tex_matrix[8]{};
     bool has_normal = false;
     std::uint8_t color_count = 0, tex_count = 0;
+    std::uint8_t color_mask = 0;
 };
 
 // Decodes `count` vertices of VAT group `vat` (0-7) from a primitive's vertex data, which must

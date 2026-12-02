@@ -1,0 +1,94 @@
+#include "gc/gx/primitives.hpp"
+
+#include <string>
+#include <utility>
+
+#include "gc/gx/vertex_loader.hpp"
+
+// Keep the determinant's products as written, so a degenerate triangle cancels to exactly 0
+// (Dolphin's CPUCull.cpp turns off contraction for the same reason).
+#ifdef _MSC_VER
+#pragma fp_contract(off)
+#endif
+
+namespace ezy::gc::gx {
+
+namespace {
+
+// Clipper.cpp IsBackface's normalZDir: > 0 when the triangle runs counter-clockwise in clip
+// space with y up (Direct3D's, and the GameCube's when ht < 0).
+float winding(const ClipVertex& a, const ClipVertex& b, const ClipVertex& c) {
+    const float x0 = a.pos[0], y0 = a.pos[1], w0 = a.pos[3];
+    const float x1 = b.pos[0], y1 = b.pos[1], w1 = b.pos[3];
+    const float x2 = c.pos[0], y2 = c.pos[1], w2 = c.pos[3];
+    return (x0 * w2 - x2 * w0) * y1 + (x2 * y0 - x0 * y2) * w1 + (y2 * w0 - y0 * w2) * x1;
+}
+
+struct Assembler {
+    std::span<const ClipVertex> in;
+    CullMode cull;
+    std::vector<ClipVertex> out;
+
+    void triangle(std::size_t a, std::size_t b, std::size_t c) {
+        if (cull == CullMode::All) return;
+        if (cull != CullMode::None) {
+            const bool back = winding(in[a], in[b], in[c]) > 0.0f;
+            // Clipper.cpp ProcessTriangle: cull mode back drops these, front drops the others.
+            if ((cull == CullMode::Back) == back) return;
+        }
+        out.push_back(in[a]);
+        out.push_back(in[b]);
+        out.push_back(in[c]);
+    }
+};
+
+}  // namespace
+
+std::vector<ClipVertex> assemble(std::uint8_t primitive, std::span<const ClipVertex> vertices, CullMode cull) {
+    Assembler as{vertices, cull, {}};
+    const std::size_t n = vertices.size();
+    switch (static_cast<Primitive>(primitive)) {
+        case Primitive::Quads:
+        case Primitive::Quads2: {
+            // AddQuads.
+            std::size_t i = 3;
+            as.out.reserve(n / 4 * 6 + 3);
+            for (; i < n; i += 4) {
+                as.triangle(i - 3, i - 2, i - 1);
+                as.triangle(i - 3, i - 1, i);
+            }
+            if (i == n) as.triangle(n - 3, n - 2, n - 1);  // three vertices left: one triangle
+            break;
+        }
+        case Primitive::Triangles:
+            as.out.reserve(n);
+            for (std::size_t i = 2; i < n; i += 3) as.triangle(i - 2, i - 1, i);
+            break;
+        case Primitive::TriangleStrip: {
+            // AddStrip: (i-2, i-1, i), then (i-2, i, i-1), alternating.
+            if (n >= 3) as.out.reserve((n - 2) * 3);
+            bool wind = false;
+            for (std::size_t i = 2; i < n; ++i) {
+                as.triangle(i - 2, wind ? i : i - 1, wind ? i - 1 : i);
+                wind = !wind;
+            }
+            break;
+        }
+        case Primitive::TriangleFan:
+            // AddFan.
+            if (n >= 3) as.out.reserve((n - 2) * 3);
+            for (std::size_t i = 2; i < n; ++i) as.triangle(0, i - 1, i);
+            break;
+        case Primitive::Lines:
+        case Primitive::LineStrip:
+        case Primitive::Points:
+            throw GxError(std::string(static_cast<Primitive>(primitive) == Primitive::Points ? "points" : "lines") +
+                              " (primitive " + std::to_string(primitive) + ") are not implemented yet",
+                          primitive);
+        default:
+            throw GxError("primitive type " + std::to_string(primitive) + " does not exist", primitive);
+    }
+    return std::move(as.out);
+}
+
+}  // namespace ezy::gc::gx

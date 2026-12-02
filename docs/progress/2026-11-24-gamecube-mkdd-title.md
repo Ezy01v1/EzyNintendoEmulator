@@ -15,3 +15,21 @@ título. Las capturas quedan en `build/gc/` (fuera del repositorio).
 - Captura `build/gc/gx_t2.bmp`, 608x448: **toda negra** (los 272.384 píxeles son RGB 0,0,0).
   Es lo esperado: todavía no se dibuja nada (el sumidero de dibujo se conecta en la Tarea 3, con
   la transformación), así que el XFB muestra un EFB que solo tiene borrados a negro.
+
+## Tarea 3: transformación, primitivas, recorte y profundidad (2026-12-02)
+
+- Pasaron las 13 suites Debug, incluida la prueba WARP que comprueba el valor exacto de la
+  profundidad reemplazada y que después se pueda dibujar un cuadrilátero más cercano.
+- El runner se ejecutó en Release con
+  `ezy_gc_runner "<MKDD>.nkit.iso" --gx-warp --fields 400 --screenshot build/gc/gx_t3_verified.bmp`.
+- El juego completó los 400 campos sin paradas. Hubo 398 campos consecutivos con
+  datos del FIFO e interrupción del VI (3–400). En el campo 400, el FIFO recibió
+  298 primitivas y 1.618 vértices.
+- La primera captura era negra. El juego dibuja un cuadrilátero al comienzo de la escena con
+  Z-texture U24 en modo reemplazo y una textura RGBA8 de profundidad uniforme. Sin ese
+  reemplazo, el cuadrilátero escribía la profundidad cercana y ocultaba la geometría siguiente.
+  Se implementó el reemplazo constante a partir del último muestreo activo y el sesgo de BP.
+  [Referencia de profundidad en Dolphin](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/VideoCommon/PixelShaderGen.cpp#L974-L1005)
+- En la nueva captura del XFB (608×448) se ven Lakitu, la nube y el semáforo, con 16.377
+  píxeles no negros. El color sigue saliendo del canal 0. Las texturas de color, la profundidad
+  por píxel y la combinación TEV corresponden a las tareas 4 y 5.

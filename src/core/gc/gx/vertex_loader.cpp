@@ -229,9 +229,13 @@ std::vector<LoadedVertex> load_vertices(const State& state, std::uint8_t vat, st
                           " bytes of vertex data",
                       static_cast<std::uint32_t>(data.size()));
     }
-    std::uint8_t color_count = 0, tex_count = 0;
-    for (unsigned i = 0; i < 2; ++i)
-        if (plan.color[i].mode != kNotPresent) color_count = static_cast<std::uint8_t>(i + 1);
+    std::uint8_t color_count = 0, tex_count = 0, color_mask = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (plan.color[i].mode != kNotPresent) {
+            color_count = static_cast<std::uint8_t>(i + 1);
+            color_mask = static_cast<std::uint8_t>(color_mask | 1u << i);
+        }
+    }
     for (unsigned i = 0; i < 8; ++i)
         if (plan.tex[i].mode != kNotPresent) tex_count = static_cast<std::uint8_t>(i + 1);
     const std::uint32_t ind_a = state.xf_matrix_index_a(), ind_b = state.xf_matrix_index_b();
@@ -244,6 +248,7 @@ std::vector<LoadedVertex> load_vertices(const State& state, std::uint8_t vat, st
         LoadedVertex v;
         v.has_normal = plan.normal.mode != kNotPresent;
         v.color_count = color_count;
+        v.color_mask = color_mask;
         v.tex_count = tex_count;
         v.color[0] = v.color[1] = 0xFFFFFFFF;
         // Matrix indices (XF MATRIXINDA: position 0-5, tex0-3 6-29; MATRIXINDB: tex4-7 0-23).

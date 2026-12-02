@@ -7,6 +7,9 @@ namespace ezy::gc {
 class Disc;
 class Gekko;
 class Memory;
+namespace gx {
+class State;
+}
 
 struct HleBootOptions {
     // The boot time the IPL leaves at 0x800030D8, as seconds since 2000-01-01 (the RTC's
@@ -27,5 +30,12 @@ struct HleBootOptions {
 // writes what the apploader would (0x80000024, 0x80000034-3C, 0x800000F0/F4, BI2). Task 7
 // decides whether MKDD needs the real apploader.
 void hle_boot(Gekko& cpu, Memory& memory, Disc& disc, const HleBootOptions& options = {});
+
+// The GX state the IPL leaves (the machine calls it with hle_boot): XF post-transform matrix
+// rows 61-63 (0x5F4-0x5FF) are the identity, as Dolphin's EmulatedBS2_GC sets them
+// (postMatrices[0x3d * 4 + 0], [0x3e * 4 + 1], [0x3f * 4 + 2] = 1; Boot_BS2Emu.cpp, master,
+// read 2026-11-28). The SDK's GX_PTIDENTITY is that matrix; games that enable the dual
+// texture transform without loading it rely on it. Everything else of XF stays as it is.
+void hle_boot_gx(gx::State& state);
 
 }  // namespace ezy::gc

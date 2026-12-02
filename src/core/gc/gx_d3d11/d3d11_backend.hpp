@@ -19,9 +19,11 @@ namespace ezy::gc::gx {
 // - Shaders: HLSL compiled at run time with D3DCompile (d3dcompiler_47.dll). This task's draw
 //   is a pass-through vertex shader (clip-space position, colour 0) and a pixel shader that
 //   outputs the interpolated colour 0.
-// - Draw: viewport, scissor, depth (enable, function, update) and the colour/alpha update masks
-//   of the DrawState; no culling (Task 3). A blend mode other than None or a bound texture
-//   throws BackendError until Tasks 4 and 5 implement them.
+// - Draw: viewport (with its depth range), scissor, depth (enable, function, update) and the
+//   colour/alpha update masks of the DrawState (gx::draw_state derives them from the GX
+//   registers). No culling here: gx::assemble culls on the CPU. An empty viewport or scissor
+//   draws nothing. A blend mode other than None or a bound texture throws BackendError until
+//   Tasks 4 and 5 implement them.
 // - Clear: a full-screen triangle scissored to the rectangle (not ClearView, which has no depth
 //   and no per-channel mask): its pixel shader outputs the colour and, through SV_Depth, the
 //   depth; the blend write mask picks RGB and/or alpha, the depth test is ALWAYS with writes
