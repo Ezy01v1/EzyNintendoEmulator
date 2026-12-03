@@ -187,19 +187,6 @@ TEST_CASE("texture sizes and coordinate scales in the constants") {
 
 TEST_CASE("unsupported pixel features stop with an error") {
     gx::State s;
-    SUBCASE("indirect texturing") {
-        bp(s, 0x10, 1u << 16);
-        CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
-    }
-    SUBCASE("indirect command of an unused stage is fine") {
-        bp(s, 0x11, 1u << 16);
-        CHECK_NOTHROW((void)gx::make_pixel_key(s));
-    }
-    SUBCASE("bump alpha as the raster channel") {
-        bp(s, 0xC0, cc(kCZero, kCZero, kCZero, kCRasColor));
-        bp(s, 0x28, 5u << 7);
-        CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
-    }
     SUBCASE("z freeze") {
         bp(s, 0x00, 1u << 19);
         CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
@@ -211,6 +198,107 @@ TEST_CASE("unsupported pixel features stop with an error") {
     }
     SUBCASE("a Z24 colour format") {
         bp(s, 0x43, 3);
+        CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
+    }
+}
+
+// Indirect texturing (Dolphin's GetPixelShaderUid and PixelShaderManager, read 2026-12-02).
+TEST_CASE("the key records indirect commands and the indirect stages in use") {
+    gx::State s;
+    bp(s, 0x00, 2u | 2u << 16);  // 2 texgens, 2 indirect stages, 1 TEV stage
+    bp(s, 0x10, 1u | 1u << 9);   // bt 1, matrix 0
+    SUBCASE("map and coordinate from IREF") {
+        bp(s, 0x27, 3u << 6 | 1u << 9 | 5u | 7u << 3);
+        const auto key = gx::make_pixel_key(s);
+        CHECK(key.stage[0].indirect == (1u | 1u << 9));
+        CHECK(key.ind_stages == 2);
+        CHECK_FALSE(key.indirect[0].used);
+        CHECK(key.indirect[1] == gx::IndirectStageKey{true, 3, 1});
+    }
+    SUBCASE("a coordinate not below numtexgens reads coordinate 0") {
+        bp(s, 0x27, 3u << 6 | 7u << 9);
+        CHECK(gx::make_pixel_key(s).indirect[1] == gx::IndirectStageKey{true, 3, 0});
+    }
+}
+
+TEST_CASE("indirect state of unused stages is ignored") {
+    gx::State s;
+    bp(s, 0x11, 0x1FFFFF);
+    gx::PixelShaderKey key;
+    CHECK_NOTHROW(key = gx::make_pixel_key(s));
+    CHECK(key == gx::make_pixel_key(gx::State{}));
+}
+
+TEST_CASE("indirect matrices and scales stay out of the key") {
+    gx::State s;
+    bp(s, 0x00, 1u | 1u << 16);
+    bp(s, 0x10, 1u << 9);
+    const auto key = gx::make_pixel_key(s);
+    const auto constants = gx::pixel_constants(s);
+    for (std::uint8_t reg = 0x06; reg <= 0x0E; ++reg) bp(s, reg, 0x123456u + reg);
+    bp(s, 0x25, 0x4321);
+    bp(s, 0x26, 0x8765);
+    CHECK(gx::make_pixel_key(s) == key);
+    CHECK(gx::make_pixel_key(s).hash() == key.hash());
+    CHECK_FALSE(gx::pixel_constants(s) == constants);
+}
+
+TEST_CASE("indirect matrices decode as PixelShaderManager") {
+    gx::State s;
+    bp(s, 0x09, 0x7FFu | 0x001u << 11 | 3u << 22);
+    bp(s, 0x0A, 0x400u | 0x3FFu << 11 | 2u << 22);
+    bp(s, 0x0B, 5u | 0x7FBu << 11 | 3u << 22);  // bit 23 set: the hardware ignores it
+    const auto k = gx::pixel_constants(s);
+    // scale = 3 | 2 << 2 | 1 << 4 = 27
+    CHECK(k.ind_matrix[2] == std::array<std::int32_t, 4>{-1, -1024, 5, 17 - 27});
+    CHECK(k.ind_matrix[3] == std::array<std::int32_t, 4>{1, 1023, -5, 17 - 27});
+    CHECK(k.ind_matrix[0] == std::array<std::int32_t, 4>{0, 0, 0, 17});
+}
+
+TEST_CASE("indirect coordinate scales come from RAS1_SS0/1") {
+    gx::State s;
+    bp(s, 0x25, 1u | 2u << 4 | 3u << 8 | 4u << 12);
+    bp(s, 0x26, 5u | 6u << 4 | 7u << 8 | 8u << 12);
+    const auto k = gx::pixel_constants(s);
+    CHECK(k.ind_scale[0] == std::array<std::int32_t, 4>{1, 2, 3, 4});
+    CHECK(k.ind_scale[1] == std::array<std::int32_t, 4>{5, 6, 7, 8});
+}
+
+TEST_CASE("invalid indirect commands stop with an error") {
+    gx::State s;
+    SUBCASE("a matrix id without a matrix") {
+        bp(s, 0x10, 1u << 11);
+        CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
+        try {
+            (void)gx::make_pixel_key(s);
+        } catch (const gx::GxError& e) {
+            CHECK(e.word_or_address == 0x10);
+        }
+    }
+    SUBCASE("matrix id 3 on an existing indirect stage") {
+        bp(s, 0x00, 1u << 16);
+        bp(s, 0x10, 1u << 9 | 3u << 11);
+        CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
+    }
+    SUBCASE("matrix id 3 on a missing indirect stage applies no matrix") {
+        bp(s, 0x10, 1u << 9 | 3u << 11);
+        CHECK_NOTHROW((void)gx::make_pixel_key(s));
+    }
+}
+
+TEST_CASE("bump alpha is a raster channel") {
+    gx::State s;
+    bp(s, 0xC0, cc(kCZero, kCZero, kCZero, kCRasColor));
+    SUBCASE("bump alpha") {
+        bp(s, 0x28, 5u << 7);
+        CHECK(gx::make_pixel_key(s).stage[0].ras == 5);
+    }
+    SUBCASE("normalized bump alpha") {
+        bp(s, 0x28, 6u << 7);
+        CHECK(gx::make_pixel_key(s).stage[0].ras == 6);
+    }
+    SUBCASE("channel 3 is still invalid") {
+        bp(s, 0x28, 3u << 7);
         CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
     }
 }

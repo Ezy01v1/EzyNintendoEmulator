@@ -98,7 +98,7 @@ struct ClearConstants {
     float pad[3];
 };
 
-static_assert(sizeof(PixelConstants) == 320, "PixelConstants must match the pixel shader's constant buffer");
+static_assert(sizeof(PixelConstants) == 448, "PixelConstants must match the pixel shader's constant buffer");
 
 D3D11_TEXTURE_ADDRESS_MODE address_mode(TextureWrap wrap) {
     switch (wrap) {
