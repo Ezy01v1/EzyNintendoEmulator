@@ -358,7 +358,7 @@ Diseño: `docs/superpowers/specs/2026-11-21-gamecube-base-design.md`. Subproyect
   principal**: 600+ campos seguidos con datos en el FIFO y la interrupción del VI, sin paradas (registro:
   `docs/progress/2026-11-21-gamecube-mkdd-boot.md`). El DSP es un HLE del protocolo de correos del
   microcódigo "Zelda" de JAudio (CRC 0x2FCDF1EC), sin mezclar audio. Fusionado en `main` mediante el PR #20.
-- [ ] **Subproyecto 2: GX en Direct3D 11.** Hito: la pantalla de título de MKDD se ve. Diseño y plan del
+- [x] **Subproyecto 2: GX en Direct3D 11.** Hito: la pantalla de título de MKDD se ve. Diseño y plan del
   2026-11-24 en `docs/superpowers/`. Las tareas 1 y 2 completaron el estado GX, la carga de vértices,
   el backend D3D11 y la copia del EFB al XFB. La tarea 3 incorpora transformación, iluminación,
   texgen, primitivas, recorte y profundidad. En el campo 400 de MKDD se ven Lakitu y el
@@ -366,8 +366,10 @@ Diseño: `docs/superpowers/specs/2026-11-21-gamecube-base-design.md`. Subproyect
   prueba alfa, mezcla, niebla y formatos del EFB. La tarea 6 añadió las copias del EFB a
   textura. **Tarea 7 hecha: MKDD llega a su pantalla de título en WARP** (campo ~3450, "PRESS
   START" desde el ~3600), tras los logos, la pantalla de carga y la intro. Revisión final de la
-  rama hecha y corregida. Falta: **que el usuario confirme el título en `ezyemu` con la GPU
-  real** y fusionar `gc/gx` en `main`. Ver `docs/progress/2026-11-24-gamecube-mkdd-title.md`.
+  rama hecha y corregida. Fusionado en `main` mediante el PR #21 (2026-12-02). Ver
+  `docs/progress/2026-11-24-gamecube-mkdd-title.md`.
+- [ ] Confirmar la pantalla de título de MKDD en `ezyemu` con la GPU real (todo lo verificado fue en
+  WARP).
 - [ ] **Siguiente en GX: texturas indirectas** (BP 0x10 y las matrices indirectas). Si se deja el
   título sin pulsar Start, la demo de carrera se detiene en el campo 4291 con `GxError` por ellas;
   las carreras también las usan.
@@ -1008,3 +1010,5 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
   dispositivo perdido en los errores de D3D11 y una prueba de culling con viewports reflejados; el
   culling y `frame_to_field` siguen a Dolphin. 13/13 suites Debug; Release limpio con /W4. Sigue:
   confirmar el título en ezyemu con la GPU real, fusionar en main, y texturas indirectas.
+- 2026-12-02 (4) — El subproyecto 2 de GameCube (GX en Direct3D 11) se fusionó en `main` mediante el
+  PR #21. Sigue: confirmar el título en ezyemu con la GPU real, y texturas indirectas.
