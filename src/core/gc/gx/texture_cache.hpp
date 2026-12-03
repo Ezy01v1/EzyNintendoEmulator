@@ -17,6 +17,8 @@ public:
     TextureCache& operator=(const TextureCache&) = delete;
 
     TextureHandle get(const State& state, unsigned unit);
+    // Binds, with their samplers, the texture maps draw.pixel reads: those of the TEV stages
+    // that sample and those of the indirect stages in use (even with no texgens).
     void bind_draw_textures(const State& state, DrawState& draw);
 
 private:
