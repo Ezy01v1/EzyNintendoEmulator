@@ -95,3 +95,29 @@ título. Las capturas quedan en `build/gc/` (fuera del repositorio).
 - MKDD completó 400 campos con WARP sin ningún `GxError`. La captura
   `build/gc/gx_t6_verified.bmp` muestra lo mismo que la de la tarea 5. La tarea 7 lleva el
   juego hasta la pantalla de título.
+
+## Tarea 7: MKDD llega a su pantalla de título (2026-12-02)
+
+- No hubo que corregir nada nuevo: con las tareas 1 a 6, MKDD llega a la pantalla de título
+  en WARP sin detenerse. El runner tiene una opción nueva, `--screenshot-every N`, que guarda
+  una captura cada N campos (`<salida>_<campo>.bmp`) para ver la secuencia completa en una
+  sola corrida.
+- La secuencia, con una captura cada 100 o 150 campos (60 campos por segundo):
+  - Campo 100: el logo de Nintendo, rojo sobre negro.
+  - Campo 200: el logo de Dolby Surround Pro Logic II.
+  - Campos 300 a 600: la pantalla de carga, Lakitu en su nube con el semáforo.
+  - Campos 700 a 3000: la intro del juego, renderizada en tiempo real. Pasa por Luigi
+    Circuit, Mushroom Bridge, Dry Dry Desert, Baby Park, DK Mountain, Dino Dino Jungle,
+    Wario Colosseum y otros circuitos, con karts, personajes, ítems, texturas, transparencias
+    y efectos de fuego y polvo.
+  - Campos 3150 a 3300: el logo de Mario Kart aparece sobre un fondo blanco con su reflejo.
+  - Desde el campo 3450: **la pantalla de título**. El logo "Mario Kart Double Dash!!" está
+    arriba, con los personajes en sus karts de fondo (Mario y Luigi al centro, Bowser, Peach y
+    Yoshi a los lados). "PRESS START" parpadea desde el campo 3600 y "© 2003 Nintendo" está
+    abajo. La captura es `build/gc/mkdd_title_3600.bmp` (608×448).
+- Si nadie pulsa Start, el título pasa a la demo de una carrera. Primero muestra la pantalla
+  de carga y luego, en el campo 4291, la carrera usa texturas indirectas (BP 0x10, etapa TEV
+  0). Ahí se detiene con `GxError`, porque las texturas indirectas aún no están
+  implementadas. Es el primer pendiente después del título.
+- Pasaron las 13 suites Debug. Release compila `ezyemu` y `ezy_gc_runner` sin advertencias
+  con `/W4`.

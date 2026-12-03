@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <functional>
 #include <ostream>
 #include <string>
 
@@ -76,7 +77,9 @@ struct RunReport {
 // emulated second; 0: only at the end) and at the end. When emulation
 // stops (GekkoError, BusError, or any other error the machine throws), prints the reason, the
 // pc, the word or address, and the PCs gc.recent_pcs() holds, then returns exit code 1.
-inline RunReport run_fields(gc::GameCube& gc, int fields, std::ostream& out, int print_every = 60) {
+// `on_field`, if set, is called after every finished field with its number (from 1).
+inline RunReport run_fields(gc::GameCube& gc, int fields, std::ostream& out, int print_every = 60,
+                            const std::function<void(int)>& on_field = {}) {
     RunReport report;
     auto summary = [&] {
         out << "fields with FIFO data: " << report.fields_with_fifo_data << " of " << report.fields_run
@@ -99,6 +102,7 @@ inline RunReport run_fields(gc::GameCube& gc, int fields, std::ostream& out, int
             if (vi) ++report.fields_with_vi_interrupt;
             report.streak.add(report.fields_run, s.fifo_bytes_last_field > 0, vi);
             if (print_every > 0 && report.fields_run % print_every == 0 && report.fields_run != fields) print_stats(out, s);
+            if (on_field) on_field(report.fields_run);
         }
     } catch (const gc::GekkoError& e) {
         out << "Stopped after " << gc.stats().instructions << " instructions, in field " << report.fields_run + 1 << ": "

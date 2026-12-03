@@ -1,6 +1,6 @@
 // Headless GameCube runner (design, "Runner y ezyemu").
 //
-//   ezy_gc_runner <disc.iso|.gcm> --fields N [--screenshot out.bmp] [--trace N]
+//   ezy_gc_runner <disc.iso|.gcm> --fields N [--screenshot out.bmp [--screenshot-every N]] [--trace N]
 //       HLE-boots the disc and runs N fields (default 600), printing the stats every 60 fields
 //       and at the end. --screenshot saves the XFB (what the VI shows) as a 24-bit BMP, also
 //       when emulation stopped. On an unimplemented instruction, MMIO register or disc command
@@ -15,6 +15,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -97,7 +98,7 @@ int usage() {
 
 int main(int argc, char* argv[]) {
     if (argc < 2) return usage();
-    int fields = 600, trace = 64;
+    int fields = 600, trace = 64, screenshot_every = 0;
     std::string screenshot;
     bool dump_end = false, gx_warp = false;
     for (int i = 2; i < argc; ++i) {
@@ -110,6 +111,8 @@ int main(int argc, char* argv[]) {
             dump_end = true;
         } else if (arg == "--gx-warp") {
             gx_warp = true;
+        } else if (arg == "--screenshot-every" && i + 1 < argc) {
+            if (!parse_int(argv[++i], screenshot_every) || screenshot_every <= 0) return usage();
         } else if (arg == "--screenshot" && i + 1 < argc) {
             screenshot = argv[++i];
         } else {
@@ -117,6 +120,7 @@ int main(int argc, char* argv[]) {
             return usage();
         }
     }
+    if (screenshot_every > 0 && screenshot.empty()) return usage();
 
     std::unique_ptr<ezy::gc::gx::Backend> backend;
     try {
@@ -135,18 +139,31 @@ int main(int argc, char* argv[]) {
     if (!gc) return 1;  // Disc::open printed why
     gc->set_pc_trace(static_cast<std::size_t>(trace));
 
-    const ezy::gc_runner::RunReport report = ezy::gc_runner::run_fields(*gc, fields, std::cout);
-    if (dump_end) dump_state(*gc);
-    if (!screenshot.empty()) {
+    // Writes the XFB the VI shows as a BMP.
+    auto save_xfb = [&](const std::string& path) {
         const ezy::gc::Image img = gc->xfb();
         const std::vector<char> bmp = encode_bmp(img);
-        std::ofstream file(screenshot, std::ios::binary);
+        std::ofstream file(path, std::ios::binary);
         file.write(bmp.data(), static_cast<std::streamsize>(bmp.size()));
         if (!file) {
-            std::cerr << "Could not write " << screenshot << '\n';
-            return 1;
+            std::cerr << "Could not write " << path << '\n';
+            return false;
         }
-        std::cout << "XFB " << img.width << "x" << img.height << " saved to " << screenshot << '\n';
+        std::cout << "XFB " << img.width << "x" << img.height << " saved to " << path << '\n';
+        return true;
+    };
+    // --screenshot-every N: also <out without .bmp>_<field>.bmp every N fields.
+    std::string stem = screenshot;
+    if (stem.size() > 4 && stem.compare(stem.size() - 4, 4, ".bmp") == 0) stem.resize(stem.size() - 4);
+    std::function<void(int)> on_field;
+    if (screenshot_every > 0) {
+        on_field = [&](int field) {
+            if (field % screenshot_every == 0) save_xfb(stem + "_" + std::to_string(field) + ".bmp");
+        };
     }
+
+    const ezy::gc_runner::RunReport report = ezy::gc_runner::run_fields(*gc, fields, std::cout, 60, on_field);
+    if (dump_end) dump_state(*gc);
+    if (!screenshot.empty() && !save_xfb(screenshot)) return 1;
     return report.exit_code;
 }
