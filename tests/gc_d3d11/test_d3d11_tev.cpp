@@ -311,6 +311,11 @@ TEST_CASE("every generated shader compiles") {
         gx::PixelShaderKey key;
         key.stages = static_cast<std::uint8_t>(1 + pick(16));
         key.texgens = static_cast<std::uint8_t>(pick(9));
+        key.ind_stages = static_cast<std::uint8_t>(pick(5));
+        for (unsigned j = 0; j < key.ind_stages; ++j) {
+            key.indirect[j] = {pick(2) != 0, static_cast<std::uint8_t>(pick(8)),
+                               static_cast<std::uint8_t>(key.texgens != 0 ? pick(key.texgens) : 0)};
+        }
         for (unsigned n = 0; n < key.stages; ++n) {
             auto& s = key.stage[n];
             s.color = static_cast<std::uint32_t>(rng() & 0xFFFFFF);
@@ -318,12 +323,23 @@ TEST_CASE("every generated shader compiles") {
             s.texture = key.texgens != 0 && pick(2) != 0;
             s.texmap = static_cast<std::uint8_t>(pick(8));
             s.texcoord = static_cast<std::uint8_t>(key.texgens != 0 ? pick(key.texgens) : 0);
-            constexpr std::uint8_t ras[3]{0, 1, 7};
-            s.ras = ras[pick(3)];
+            constexpr std::uint8_t ras[5]{0, 1, 5, 6, 7};
+            s.ras = ras[pick(5)];
+            // A valid indirect command: matrix_id 0-2 with a matrix, 0 without (make_pixel_key's checks).
+            const unsigned matrix = pick(4), id = matrix != 0 ? pick(3) : 0;
+            s.indirect = pick(3) == 0 ? 0u
+                                      : static_cast<std::uint32_t>(pick(4) | pick(4) << 2 | pick(8) << 4 | pick(4) << 7 |
+                                                                   matrix << 9 | id << 11 | pick(8) << 13 |
+                                                                   pick(8) << 16 | pick(2) << 19 | pick(2) << 20);
             s.konst_color = static_cast<std::uint8_t>(pick(32));
             s.konst_alpha = static_cast<std::uint8_t>(pick(32));
             for (auto& c : s.ras_swap) c = static_cast<std::uint8_t>(pick(4));
             for (auto& c : s.tex_swap) c = static_cast<std::uint8_t>(pick(4));
+            // As make_pixel_key: an active command (bs or a matrix) marks its indirect stage used.
+            const unsigned bt = s.indirect & 3;
+            if ((s.indirect >> 7 & 3) != 0 || matrix != 0) {
+                if (bt < key.ind_stages && s.indirect != 0) key.indirect[bt].used = true;
+            }
         }
         key.alpha_test = pick(2) != 0;
         key.alpha_comp0 = static_cast<std::uint8_t>(pick(8));
