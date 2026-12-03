@@ -22,6 +22,7 @@ del repositorio).
   - En el campo 4950 se ven un kart derrapando con nubes de polvo y un caparazón verde.
   - En el campo 5400 se ven la pista de tierra con polvo, las gradas, los carteles de Waluigi/Super Mario y las flechas de curva.
 - **No hizo falta nada más que lo indirecto:** entre los campos 4291 y 5400 no apareció ningún otro registro sin implementar.
+- **Revisión final:** convirtió en `GxError` el tercer `ASSERT` de Dolphin: una matriz dinámica S o T sin la coordenada de textura de la etapa. Con ese cambio se repitió la corrida de 5400 campos (`run2.log`), con el mismo resultado: código 0 y las mismas cifras de FIFO y VI. MKDD no usa esa combinación.
 - **Siguiente parada:** queda sin probar lo que pida MKDD después del campo 5400 o fuera de la demo (menús tras pulsar Start, otras pistas).
 
 ## Un error interno del compilador que no era del código (2026-12-02)

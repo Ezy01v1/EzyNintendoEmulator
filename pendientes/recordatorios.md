@@ -346,7 +346,7 @@ eferenciares-v148` (fuera del repo).
 - [ ] Más adelante: RDP en la GPU (estilo parallel-RDP con compute shaders).
 - Nota GameCube/Wii: necesitarán JIT y gráficos en la GPU desde el principio (diseñarlo así).
 
-## GameCube (en curso, rama `gc/gx`)
+## GameCube (en curso, rama `gc/indirect`)
 
 Diseño: `docs/superpowers/specs/2026-11-21-gamecube-base-design.md`. Subproyectos: 1 base y arranque →
 2 GX en la GPU del host → 3 audio (DSP y AI) → 4 JIT de Gekko → 5 tarjeta de memoria, más juegos, Wii.
@@ -370,15 +370,23 @@ Diseño: `docs/superpowers/specs/2026-11-21-gamecube-base-design.md`. Subproyect
   `docs/progress/2026-11-24-gamecube-mkdd-title.md`.
 - [ ] Confirmar la pantalla de título de MKDD en `ezyemu` con la GPU real (todo lo verificado fue en
   WARP).
-- [ ] **Siguiente en GX: texturas indirectas** (BP 0x10 y las matrices indirectas). Si se deja el
-  título sin pulsar Start, la demo de carrera se detiene en el campo 4291 con `GxError` por ellas;
-  las carreras también las usan.
+- [x] **GX: texturas indirectas** (rama `gc/indirect`, diseño y plan del 2026-12-02 en
+  `docs/superpowers/`). BP 0x10-0x1F, matrices (0x06-0x0E), escalas (0x25/0x26), IREF (0x27), wrap,
+  suma con la etapa anterior y bump alpha, como `WriteStage` de Dolphin, con pruebas WARP exactas. La
+  demo de carrera de MKDD (Waluigi Stadium) corre y se dibuja hasta el campo 5400 sin paradas. Ver
+  `docs/progress/2026-12-02-gamecube-mkdd-indirect.md`. Falta: abrir el PR (el usuario) y fusionar.
+- [ ] Siguiente en GX: lo que pida MKDD más allá de la demo (pulsar Start: menús, selección y
+  carreras de otras pistas). Probarlo en `ezyemu` con el mando o con una entrada grabada en el runner.
 - [ ] GX, rendimiento (junto con el JIT): la caché de texturas calcula el hash de toda la textura en
   cada draw (invalidar por escrituras en MEM1), compilación síncrona de shaders, un draw por
   primitiva, y las copias del EFB leen el área completa desde la GPU (codificar en la GPU).
 - [ ] GX, menores de la revisión final (en el registro del plan): CMPR de 3 colores con `(a + b) / 2`,
   filtro de 3 filas también en la copia al XFB, cuantizar RGB565 en la copia al XFB, prioridad de
   subtract en la mezcla, detalles de la Z-texture, comentarios viejos.
+- [ ] GX indirectas, menores de la revisión final: GENMODE con 5-7 etapas indirectas se acepta (lanzar o
+  limitar a 4, y que el barrido de sombreadores lo pruebe con `pick(8)`), el backend arma un
+  `std::string` por etapa en cada draw solo para un posible error, y `generate_pixel_shader` no
+  rechaza claves que `make_pixel_key` nunca produce (etapa activa con `indirect[bt].used` falso).
 - [ ] Subproyecto 3 (audio): mezclar de verdad en el HLE Zelda (VPB, AFC, reverberación) y reproducir el AI.
 - Ojo: `ezy_gc_tests` en Debug tarda ~75 s de su límite de 120 s en ctest (la prueba de tiempos del VI
   sola ~56 s); poco margen para más pruebas largas de MKDD.
@@ -1012,3 +1020,9 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
   confirmar el título en ezyemu con la GPU real, fusionar en main, y texturas indirectas.
 - 2026-12-02 (4) — El subproyecto 2 de GameCube (GX en Direct3D 11) se fusionó en `main` mediante el
   PR #21. Sigue: confirmar el título en ezyemu con la GPU real, y texturas indirectas.
+- 2026-12-03 — GameCube GX: texturas indirectas hechas en la rama `gc/indirect` (diseño, plan, 4 tareas y revisión
+  final con un revisor independiente; su punto importante, el `ASSERT(has_tex_coord)` de Dolphin, ya lanza `GxError`).
+  La demo de carrera de MKDD corre y se dibuja hasta el campo 5400 sin paradas (Waluigi Stadium; registro en
+  `docs/progress/2026-12-02-gamecube-mkdd-indirect.md`). 13/13 suites Debug; Release limpio con /W4 (hubo que borrar
+  datos LTCG incrementales viejos de `ezy_gc_tests`). Commit local por pedido del usuario, sin push. Sigue: push y PR,
+  menores de la revisión, y lo que pida MKDD después de pulsar Start.
