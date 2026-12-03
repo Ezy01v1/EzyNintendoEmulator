@@ -364,8 +364,19 @@ Diseño: `docs/superpowers/specs/2026-11-21-gamecube-base-design.md`. Subproyect
   texgen, primitivas, recorte y profundidad. En el campo 400 de MKDD se ven Lakitu y el
   semáforo. La tarea 4 añadió texturas, paletas, caché y mipmaps. La tarea 5 añadió TEV,
   prueba alfa, mezcla, niebla y formatos del EFB. La tarea 6 añadió las copias del EFB a
-  textura. Sigue la **tarea 7 (MKDD hasta la pantalla de título)** y la revisión final. Ver
-  `docs/progress/2026-11-24-gamecube-mkdd-title.md`.
+  textura. **Tarea 7 hecha: MKDD llega a su pantalla de título en WARP** (campo ~3450, "PRESS
+  START" desde el ~3600), tras los logos, la pantalla de carga y la intro. Revisión final de la
+  rama hecha y corregida. Falta: **que el usuario confirme el título en `ezyemu` con la GPU
+  real** y fusionar `gc/gx` en `main`. Ver `docs/progress/2026-11-24-gamecube-mkdd-title.md`.
+- [ ] **Siguiente en GX: texturas indirectas** (BP 0x10 y las matrices indirectas). Si se deja el
+  título sin pulsar Start, la demo de carrera se detiene en el campo 4291 con `GxError` por ellas;
+  las carreras también las usan.
+- [ ] GX, rendimiento (junto con el JIT): la caché de texturas calcula el hash de toda la textura en
+  cada draw (invalidar por escrituras en MEM1), compilación síncrona de shaders, un draw por
+  primitiva, y las copias del EFB leen el área completa desde la GPU (codificar en la GPU).
+- [ ] GX, menores de la revisión final (en el registro del plan): CMPR de 3 colores con `(a + b) / 2`,
+  filtro de 3 filas también en la copia al XFB, cuantizar RGB565 en la copia al XFB, prioridad de
+  subtract en la mezcla, detalles de la Z-texture, comentarios viejos.
 - [ ] Subproyecto 3 (audio): mezclar de verdad en el HLE Zelda (VPB, AFC, reverberación) y reproducir el AI.
 - Ojo: `ezy_gc_tests` en Debug tarda ~75 s de su límite de 120 s en ctest (la prueba de tiempos del VI
   sola ~56 s); poco margen para más pruebas largas de MKDD.
@@ -991,3 +1002,9 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
   formatos de copia, filtro de copia, gamma, intensidad, media escala y copias de profundidad. 13/13
   suites Debug; Release limpio con /W4. MKDD completó 400 campos en WARP sin errores. Sigue la tarea 7
   (MKDD hasta la pantalla de título) y la revisión final de la rama.
+- 2026-12-02 (3) — GameCube GX, tarea 7: MKDD llega a su pantalla de título en WARP sin correcciones
+  nuevas (logos de Nintendo y Dolby, carga, intro en tiempo real, título con "PRESS START"). El runner
+  tiene `--screenshot-every N`. Revisión final de la rama: sin críticos; se añadió el motivo de un
+  dispositivo perdido en los errores de D3D11 y una prueba de culling con viewports reflejados; el
+  culling y `frame_to_field` siguen a Dolphin. 13/13 suites Debug; Release limpio con /W4. Sigue:
+  confirmar el título en ezyemu con la GPU real, fusionar en main, y texturas indirectas.
