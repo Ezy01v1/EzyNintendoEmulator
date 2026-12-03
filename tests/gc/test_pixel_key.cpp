@@ -280,6 +280,19 @@ TEST_CASE("invalid indirect commands stop with an error") {
         bp(s, 0x10, 1u << 9 | 3u << 11);
         CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
     }
+    SUBCASE("a dynamic matrix needs the stage's texture coordinate") {
+        bp(s, 0x00, 1u | 1u << 16);           // one texgen, one indirect stage
+        bp(s, 0x10, 1u << 9 | 1u << 11);      // matrix 0, dynamic S
+        bp(s, 0x28, 1u << 3);                 // TEV stage 0 coordinate 1: not below numtexgens
+        CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
+        bp(s, 0x10, 1u << 9 | 2u << 11);      // dynamic T
+        CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
+        bp(s, 0x28, 0);                       // coordinate 0
+        CHECK_NOTHROW((void)gx::make_pixel_key(s));
+        bp(s, 0x28, 1u << 3);
+        bp(s, 0x10, 1u | 1u << 9 | 2u << 11);  // bt 1: no such indirect stage, no matrix applied
+        CHECK_NOTHROW((void)gx::make_pixel_key(s));
+    }
     SUBCASE("matrix id 3 on a missing indirect stage applies no matrix") {
         bp(s, 0x10, 1u << 9 | 3u << 11);
         CHECK_NOTHROW((void)gx::make_pixel_key(s));

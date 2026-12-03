@@ -126,7 +126,8 @@ struct PixelConstants {
 
 // The key from the BP registers. Throws GxError (with the register) for what is not modelled
 // or invalid: an indirect command (BP 0x10 + n, stage in use) with a matrix id but no matrix,
-// or matrix id 3 on an existing indirect stage (Dolphin's ASSERTs in WriteStage), the invalid
+// matrix id 3 on an existing indirect stage, or a dynamic S/T matrix on an existing indirect
+// stage whose TEV coordinate is not below numtexgens (Dolphin's ASSERTs in WriteStage), the invalid
 // raster channels 2-4, z freeze (BP 0x00 bit 19), fog range adjustment
 // (BP 0xE8 bit 10), and EFB pixel formats other than RGB8_Z24, RGBA6_Z24 and RGB565_Z16 (BP 0x43;
 // RGB565 draws as RGB8, as in Dolphin: its 5/6-bit rounding happens in the EFB copy).

@@ -106,8 +106,10 @@ PixelShaderKey make_pixel_key(const State& state) {
         s.indirect = state.bp(ind) & 0x1FFFFF;
         const unsigned bt = s.indirect & 3, bs = s.indirect >> 7 & 3;
         const unsigned matrix_index = s.indirect >> 9 & 3, matrix_id = s.indirect >> 11 & 3;
-        // WriteStage's ASSERTs: matrix_id must be Indirect (0) with matrix_index Off, and S, T or
-        // Indirect (0-2) when an existing indirect stage applies a matrix.
+        const std::uint32_t order = state.tev_order(n);
+        // WriteStage's ASSERTs: matrix_id must be Indirect (0) with matrix_index Off, S, T or
+        // Indirect (0-2) when an existing indirect stage applies a matrix, and the dynamic S/T
+        // matrices need the stage's texture coordinate (has_tex_coord).
         if (matrix_index == 0 && matrix_id != 0) {
             throw GxError("BP " + hex(ind) + ": indirect matrix id " + std::to_string(matrix_id) +
                               " without a matrix (TEV stage " + std::to_string(n) + ") is invalid",
@@ -116,12 +118,16 @@ PixelShaderKey make_pixel_key(const State& state) {
         if (bt < key.ind_stages && matrix_index != 0 && matrix_id == 3) {
             throw GxError("BP " + hex(ind) + ": indirect matrix id 3 (TEV stage " + std::to_string(n) + ") is invalid", ind);
         }
+        if (bt < key.ind_stages && matrix_index != 0 && matrix_id != 0 && (order >> 3 & 7) >= key.texgens) {
+            throw GxError("BP " + hex(ind) + ": dynamic indirect matrix (TEV stage " + std::to_string(n) +
+                              ") without a texture coordinate is invalid",
+                          ind);
+        }
         if (bs != 0 || matrix_index != 0) indirect_used |= 1u << bt;  // TevStageIndirect::IsActive
         const std::uint32_t cc = state.bp(static_cast<std::uint8_t>(kBpTevColorEnv + 2 * n)) & 0xFFFFFF;
         const std::uint32_t ac = state.bp(static_cast<std::uint8_t>(kBpTevColorEnv + 2 * n + 1)) & 0xFFFFFF;
         s.color = cc;
         s.alpha = ac & 0xFFFFF0;
-        const std::uint32_t order = state.tev_order(n);
 
         const auto color_uses = [cc](unsigned arg) {
             return (cc >> 12 & 15) == arg || (cc >> 8 & 15) == arg || (cc >> 4 & 15) == arg || (cc & 15) == arg;
