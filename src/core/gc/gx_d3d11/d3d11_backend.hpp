@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 
 #include "gc/gx/backend.hpp"
 
@@ -32,7 +33,12 @@ namespace ezy::gc::gx {
 //   and no per-channel mask): its pixel shader outputs the colour and, through SV_Depth, the
 //   depth; the blend write mask picks RGB and/or alpha, the depth test is ALWAYS with writes
 //   only when depth is cleared.
-// - Errors: any failed HRESULT throws BackendError naming the call and the HRESULT in hex.
+// - Errors: any failed HRESULT throws BackendError with d3d11_error_message.
 [[nodiscard]] std::unique_ptr<Backend> make_d3d11_backend(bool warp);
+
+// The message of a failed Direct3D call `call` (an HRESULT `hr`): the call and the HRESULT in
+// hex; for DXGI_ERROR_DEVICE_REMOVED and DXGI_ERROR_DEVICE_RESET (a lost device), also the
+// device's GetDeviceRemovedReason, `removed_reason`.
+[[nodiscard]] std::string d3d11_error_message(const char* call, long hr, long removed_reason);
 
 }  // namespace ezy::gc::gx

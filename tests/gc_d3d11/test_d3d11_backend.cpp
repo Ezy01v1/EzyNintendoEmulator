@@ -10,6 +10,7 @@
 #include "gc/gx/efb_copy.hpp"
 #include "gc/gx/gx_state.hpp"
 #include "gc/gx_d3d11/d3d11_backend.hpp"
+#include "gc/gx_d3d11/hlsl_gen.hpp"
 
 using namespace ezy::gc;
 using gx::kEfbHeight;
@@ -141,6 +142,29 @@ TEST_CASE("a backend failure surfaces as an error") {
     std::vector<std::uint32_t> px(4);
     CHECK_THROWS_AS(backend->read_color(gx::Rect{639, 0, 2, 2}, px), gx::BackendError);
     CHECK_THROWS_AS(backend->read_color(gx::Rect{0, 0, 3, 1}, px), gx::BackendError);
+}
+
+TEST_CASE("a failed Direct3D call names the call, the HRESULT and a removed device's reason") {
+    // Any failure: the call and the HRESULT in hex.
+    CHECK(gx::d3d11_error_message("Map (vertices)", static_cast<long>(0x80070057), 0) ==
+          "Direct3D 11: Map (vertices) failed with HRESULT 0x80070057");
+    // DXGI_ERROR_DEVICE_REMOVED and DXGI_ERROR_DEVICE_RESET also give GetDeviceRemovedReason
+    // (here DXGI_ERROR_DEVICE_HUNG).
+    CHECK(gx::d3d11_error_message("Draw", static_cast<long>(0x887A0005), static_cast<long>(0x887A0006)) ==
+          "Direct3D 11: Draw failed with HRESULT 0x887A0005 (the device was removed, reason 0x887A0006)");
+    CHECK(gx::d3d11_error_message("Draw", static_cast<long>(0x887A0007), static_cast<long>(0x887A0007)) ==
+          "Direct3D 11: Draw failed with HRESULT 0x887A0007 (the device was removed, reason 0x887A0007)");
+}
+
+TEST_CASE("a pixel shader that does not compile throws BackendError with the compiler's message") {
+    try {
+        (void)gx::d3d11::compile_pixel_shader("not hlsl");
+        FAIL("no error");
+    } catch (const gx::BackendError& e) {
+        const std::string what = e.what();
+        CHECK(what.find("D3DCompile (GX pixel shader) failed with HRESULT 0x") != std::string::npos);
+        CHECK(what.find("error X") != std::string::npos);  // the compiler's own message
+    }
 }
 
 TEST_CASE("an EFB copy through the D3D11 EFB writes the XFB") {

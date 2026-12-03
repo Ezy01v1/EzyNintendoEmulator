@@ -59,7 +59,9 @@ void write_xfb_copy(std::span<std::uint8_t> mem1, std::uint32_t dest, std::uint3
 //   Deviation: Dolphin uses 0x4A's height unclamped; they differ only for a copy that runs past
 //   the EFB's bottom. The odd-width and MEM1 checks run before the EFB is read. Not read for XFB copies, as Dolphin's XFB path:
 //   clamp_top/bottom (bits 0-1: no row outside the rectangle is read here), the pixel format
-//   (3-6), half_scale (9), frame_to_field (12-13), intensity (15), auto_conv (16). An XFB copy
+//   (3-6), half_scale (9), frame_to_field (12-13), intensity (15), auto_conv (16): accepted, no
+//   effect, as Dolphin master (BPStructs.cpp reads none of them for an XFB copy; frame_to_field,
+//   the interlaced field copy, is read nowhere: games run with every row copied). An XFB copy
 //   while the pixel format (0x43 bits 0-2) is Z24 (a depth copy) throws: not modelled.
 //   To a texture (bit 14 clear) with a stride (0x4D << 5; 0: nothing is written): the
 //   rectangle is sampled and encoded to 0x4B << 5 as efb_encode.hpp describes, with the format
@@ -67,7 +69,8 @@ void write_xfb_copy(std::span<std::uint8_t> mem1, std::uint32_t dest, std::uint3
 //   the colour through read_color; formats above Z24 throw), intensity (bits 15 and 16 both
 //   set), half_scale (9), gamma (7-8), clamp_top/bottom (0-1) and the three sums of the copy
 //   filter (w0 + w1, w2 + w3 + w4, w5 + w6). Not read for texture copies, as Dolphin's path:
-//   scale_invert (10), frame_to_field (12-13), the y scale. The texture cache sees the new
+//   scale_invert (10), frame_to_field (12-13), the y scale (accepted, no effect, as Dolphin
+//   master). The texture cache sees the new
 //   bytes through its content hash.
 //   Clear (bit 11), after the copy, to the XFB or to a texture: Dolphin's ClearScreen on the
 //   rectangle: colour if BP 0x41 bit 3 (color_update), alpha if 0x41 bit 4 (alpha_update) and

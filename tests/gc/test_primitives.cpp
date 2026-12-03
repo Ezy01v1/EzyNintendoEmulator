@@ -10,6 +10,7 @@
 #include "gc/gx/draw_state.hpp"
 #include "gc/gx/gx_state.hpp"
 #include "gc/gx/primitives.hpp"
+#include "gc/gx/transform.hpp"
 #include "gc/gx/vertex_loader.hpp"
 
 using namespace ezy::gc;
@@ -189,4 +190,47 @@ TEST_CASE("draw state: viewport, scissor with offset, depth range and ZMODE") {
         bp(s, 0x00, 3u << 14);
         CHECK(gx::cull_mode(s) == CullMode::All);
     }
+}
+
+// Dolphin's reference for culling with a mirrored viewport, the software renderer's
+// Clipper.cpp IsBackface: the winding of the projected (not yet mirrored) positions, inverted
+// when ht > 0, and not for wd < 0. transform() mirrors x for wd < 0 and y for ht > 0, so a
+// triangle kept with the SDK's viewport (wd > 0, ht < 0) is culled with ht > 0 and kept with
+// wd < 0, as the hardware does.
+TEST_CASE("back-face culling through transform with mirrored viewports") {
+    std::vector<std::uint8_t> mem1(0x100);
+    gx::State s(mem1);
+    xff(s, 0, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0});  // position matrix 0: identity
+    xff(s, 0x1020, {1, 0, 1, 0, 1, 0});               // orthographic, pass-through
+    std::vector<std::uint32_t> ortho{1};
+    s.load_xf(0x1026, ortho);
+    bp(s, 0x00, 1u << 14);  // cull back
+
+    // A triangle and the same one wound the other way, in the middle of the screen.
+    std::vector<gx::LoadedVertex> tri(3), rev(3);
+    const float corners[3][2] = {{0, 0.5f}, {0.5f, -0.5f}, {-0.5f, -0.5f}};
+    for (std::size_t i = 0; i < 3; ++i) {
+        tri[i].pos[0] = corners[i][0], tri[i].pos[1] = corners[i][1], tri[i].pos[2] = -0.5f;
+        rev[2 - i] = tri[i];
+    }
+    const auto kept_after_transform = [&](const std::vector<gx::LoadedVertex>& v) {
+        return gx::assemble(static_cast<std::uint8_t>(Primitive::Triangles), gx::transform(s, v), gx::cull_mode(s))
+                   .size() / 3;
+    };
+
+    xff(s, 0x101A, {320, -264, 16777215, 662, 606, 16777215});  // the SDK's: wd > 0, ht < 0
+    const std::size_t sdk_tri = kept_after_transform(tri), sdk_rev = kept_after_transform(rev);
+    CHECK(sdk_tri + sdk_rev == 1);  // exactly one of the two is a back face
+
+    xff(s, 0x101A, {320, 264});  // ht > 0: inverted
+    CHECK(kept_after_transform(tri) == sdk_rev);
+    CHECK(kept_after_transform(rev) == sdk_tri);
+
+    xff(s, 0x101A, {-320, -264});  // wd < 0: as the SDK's
+    CHECK(kept_after_transform(tri) == sdk_tri);
+    CHECK(kept_after_transform(rev) == sdk_rev);
+
+    xff(s, 0x101A, {-320, 264});  // both: inverted
+    CHECK(kept_after_transform(tri) == sdk_rev);
+    CHECK(kept_after_transform(rev) == sdk_tri);
 }

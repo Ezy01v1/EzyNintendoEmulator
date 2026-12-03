@@ -22,14 +22,29 @@
 namespace ezy::gc::gx {
 
 namespace {
+bool device_lost(long hr) { return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET; }
+std::string hex32(long value) {
+    char text[16];
+    std::snprintf(text, sizeof text, "0x%08X", static_cast<unsigned>(value));
+    return text;
+}
+}  // namespace
+
+std::string d3d11_error_message(const char* call, long hr, long removed_reason) {
+    std::string message = std::string("Direct3D 11: ") + call + " failed with HRESULT " + hex32(hr);
+    if (device_lost(hr)) message += " (the device was removed, reason " + hex32(removed_reason) + ")";
+    return message;
+}
+
+namespace {
 
 using Microsoft::WRL::ComPtr;
 
-void check(HRESULT hr, const char* call) {
+// Throws BackendError if `hr` failed; with the device, a lost device also gives its reason.
+void check_hr(HRESULT hr, const char* call, ID3D11Device* device = nullptr) {
     if (FAILED(hr)) {
-        char code[16];
-        std::snprintf(code, sizeof code, "0x%08X", static_cast<unsigned>(hr));
-        throw BackendError(std::string("Direct3D 11: ") + call + " failed with HRESULT " + code);
+        const long reason = device != nullptr && device_lost(hr) ? device->GetDeviceRemovedReason() : 0;
+        throw BackendError(d3d11_error_message(call, hr, reason));
     }
 }
 
@@ -72,7 +87,7 @@ ComPtr<ID3DBlob> compile(const char* entry, const char* target) {
     if (FAILED(hr)) {
         std::string message = std::string("D3DCompile(") + entry + ")";
         if (errors) message += ": " + std::string(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
-        check(hr, message.c_str());
+        check_hr(hr, message.c_str());
     }
     return code;
 }
@@ -161,6 +176,9 @@ private:
     // Copies `source` to `staging` and gives the rectangle's 32-bit texels, row by row.
     void read_back(ID3D11Texture2D* source, ID3D11Texture2D* staging, Rect rect, std::span<std::uint32_t> out,
                    std::uint32_t mask);
+
+    // A failed HRESULT throws BackendError; a lost device's reason comes from device_.
+    void check(HRESULT hr, const char* call) const { check_hr(hr, call, device_.Get()); }
 
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11Device1> device1_;  // null without the Direct3D 11.1 runtime
