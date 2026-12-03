@@ -1,0 +1,273 @@
+// The pixel shader key, its constants and the host blend state from the GX registers (Dolphin's
+// GetPixelShaderUid, PixelShaderManager and BlendingState::Generate).
+#include <doctest/doctest.h>
+
+#include <bit>
+#include <cstdint>
+
+#include "gc/gx/draw_state.hpp"
+#include "gc/gx/gx_state.hpp"
+#include "gc/gx/pixel_key.hpp"
+
+using namespace ezy::gc;
+
+namespace {
+void bp(gx::State& s, std::uint8_t reg, std::uint32_t value) { s.load_bp(std::uint32_t{reg} << 24 | value); }
+
+// Colour combiner with the four inputs (a, b, c, d) and nothing else set.
+constexpr std::uint32_t cc(unsigned a, unsigned b, unsigned c, unsigned d) { return a << 12 | b << 8 | c << 4 | d; }
+// Alpha combiner with the four inputs and the swap selections.
+constexpr std::uint32_t ac(unsigned a, unsigned b, unsigned c, unsigned d, unsigned rswap = 0, unsigned tswap = 0) {
+    return a << 13 | b << 10 | c << 7 | d << 4 | tswap << 2 | rswap;
+}
+constexpr unsigned kCRasColor = 10, kCTexColor = 8, kCKonst = 14, kCZero = 15;
+constexpr unsigned kARasAlpha = 5, kATexAlpha = 4, kAKonst = 6, kAZero = 7;
+
+// The EFB-sized viewport the draw_state tests need (draw_state checks it).
+gx::State with_viewport() {
+    gx::State s;
+    const float vp[6] = {320, -264, 16777215, 662, 606, 16777215};
+    std::uint32_t w[6];
+    for (int i = 0; i < 6; ++i) w[i] = std::bit_cast<std::uint32_t>(vp[i]);
+    s.load_xf(0x101A, w);
+    return s;
+}
+}  // namespace
+
+TEST_CASE("TEV colour and konst registers latch by the type bit") {
+    gx::State s;
+    bp(s, 0xE2, 0x123u << 12 | 0x045u);              // c0: red 0x45, alpha 0x123
+    bp(s, 0xE3, 0x7FFu << 12 | 0x400u);              // c0: blue -1024, green -1
+    bp(s, 0xE6, 1u << 23 | 0x0FFu << 12 | 0x080u);   // K3: red 0x80, alpha 0xFF
+    bp(s, 0xE7, 1u << 23 | 0x010u << 12 | 0x020u);   // K3: blue 0x20, green 0x10
+    CHECK(s.tev_colors()[1] == std::array<std::int32_t, 4>{0x45, -1, -1024, 0x123});
+    CHECK(s.tev_konst()[3] == std::array<std::int32_t, 4>{0x80, 0x10, 0x20, 0xFF});
+    CHECK(s.tev_colors()[3] == std::array<std::int32_t, 4>{0, 0, 0, 0});  // konst write left c2 alone
+    const auto k = gx::pixel_constants(s);
+    CHECK(k.colors[1] == s.tev_colors()[1]);
+    CHECK(k.konst[3] == s.tev_konst()[3]);
+}
+
+TEST_CASE("the key keeps only what the shader reads") {
+    gx::State a;
+    bp(a, 0x00, 1u | 1u << 10);  // one texgen, two stages
+    bp(a, 0xC0, cc(kCZero, kCZero, kCZero, kCRasColor));
+    bp(a, 0xC1, ac(kAZero, kAZero, kAZero, kARasAlpha));
+    bp(a, 0xC2, cc(kCTexColor, kCZero, kCZero, kCZero));
+    bp(a, 0xC3, ac(kAZero, kAZero, kAZero, kAZero));
+    bp(a, 0x28, 1u << 7 | 0x0FFFu << 12);  // stage 0: colour 1, no texture; stage 1: map 7, coord 7, enabled, zero
+    const auto key = gx::make_pixel_key(a);
+    CHECK(key.stages == 2);
+    CHECK(key.texgens == 1);
+    CHECK(key.stage[0].ras == 1);
+    CHECK_FALSE(key.stage[0].texture);
+    CHECK(key.stage[1].texture);
+    CHECK(key.stage[1].texmap == 7);
+    CHECK(key.stage[1].texcoord == 0);  // coordinate 7 >= one texgen: coordinate 0
+    CHECK(key.stage[1].ras == 0);       // no raster input in stage 1: default
+    CHECK(key.stage[2] == gx::TevStageKey{});
+
+    SUBCASE("a konst selection matters only with a konst input") {
+        gx::State b = a;
+        bp(b, 0xF6, 5u << 4 | 9u << 9);
+        CHECK(gx::make_pixel_key(b) == key);
+        bp(b, 0xC0, cc(kCKonst, kCZero, kCZero, kCRasColor));
+        CHECK(gx::make_pixel_key(b).stage[0].konst_color == 5);
+        CHECK(gx::make_pixel_key(b).stage[0].konst_alpha == 9);
+    }
+    SUBCASE("swap tables come from KSEL pairs") {
+        gx::State b = a;
+        // Table 1: KSEL 2 (r, g) and 3 (b, a): r <- a, g <- b, b <- g, a <- r.
+        bp(b, 0xF8, 3u | 2u << 2);
+        bp(b, 0xF9, 1u | 0u << 2);
+        CHECK(gx::make_pixel_key(b) == key);            // stage 0 still uses table 0
+        bp(b, 0xC1, ac(kAZero, kAZero, kAZero, kARasAlpha, 1, 1));  // ras table 1; tex table unused
+        const auto swapped = gx::make_pixel_key(b);
+        CHECK(swapped.stage[0].ras_swap == std::array<std::uint8_t, 4>{3, 2, 1, 0});
+        CHECK(swapped.stage[0].tex_swap == std::array<std::uint8_t, 4>{0, 1, 2, 3});
+        bp(b, 0xC3, ac(kAZero, kAZero, kAZero, kATexAlpha, 0, 1));
+        CHECK(gx::make_pixel_key(b).stage[1].tex_swap == std::array<std::uint8_t, 4>{3, 2, 1, 0});
+    }
+    SUBCASE("no texgens: nothing samples") {
+        gx::State b = a;
+        bp(b, 0x00, 1u << 10);
+        CHECK_FALSE(gx::make_pixel_key(b).stage[1].texture);
+    }
+    CHECK(std::hash<gx::PixelShaderKey>{}(key) == std::hash<gx::PixelShaderKey>{}(gx::make_pixel_key(a)));
+    CHECK(std::hash<gx::PixelShaderKey>{}(key) != std::hash<gx::PixelShaderKey>{}(gx::PixelShaderKey{}));
+}
+
+TEST_CASE("alpha test outcome as Dolphin's TestResult") {
+    using R = gx::AlphaTestResult;
+    const auto reg = [](unsigned comp0, unsigned comp1, unsigned logic) { return comp0 << 16 | comp1 << 19 | logic << 22; };
+    constexpr unsigned kNever = 0, kGreater = 4, kAlways = 7;
+    CHECK(gx::alpha_test_result(reg(kAlways, kAlways, 0)) == R::Pass);
+    CHECK(gx::alpha_test_result(reg(kNever, kGreater, 0)) == R::Fail);
+    CHECK(gx::alpha_test_result(reg(kGreater, kAlways, 0)) == R::Undetermined);
+    CHECK(gx::alpha_test_result(reg(kGreater, kAlways, 1)) == R::Pass);
+    CHECK(gx::alpha_test_result(reg(kNever, kNever, 1)) == R::Fail);
+    CHECK(gx::alpha_test_result(reg(kAlways, kNever, 2)) == R::Pass);
+    CHECK(gx::alpha_test_result(reg(kAlways, kAlways, 2)) == R::Fail);
+    CHECK(gx::alpha_test_result(reg(kAlways, kNever, 3)) == R::Fail);
+    CHECK(gx::alpha_test_result(reg(kNever, kNever, 3)) == R::Pass);
+
+    gx::State s;
+    CHECK_FALSE(gx::make_pixel_key(s).alpha_test);  // reset: Never AND Never, no depth test: masked, not tested
+    bp(s, 0xF3, reg(kAlways, kAlways, 0));
+    CHECK_FALSE(gx::make_pixel_key(s).alpha_test);
+    bp(s, 0xF3, reg(kGreater, kAlways, 0) | 0x40);
+    auto key = gx::make_pixel_key(s);
+    CHECK(key.alpha_test);
+    CHECK(key.alpha_comp0 == kGreater);
+    CHECK(gx::pixel_constants(s).alpha[0] == 0x40);
+    CHECK_FALSE(key.early_z);
+    bp(s, 0x40, 1);           // depth test on
+    bp(s, 0x43, 0x40);        // early Z
+    CHECK(gx::make_pixel_key(s).early_z);
+    bp(s, 0xF3, reg(kNever, kNever, 0));  // always fails, early Z: depth only, no test
+    CHECK_FALSE(gx::make_pixel_key(s).alpha_test);
+    bp(s, 0x43, 0);
+    CHECK(gx::make_pixel_key(s).alpha_test);  // always fails, late Z: discard
+}
+
+TEST_CASE("the default key reads as the reset registers") {
+    gx::State s;
+    bp(s, 0xF3, 7u << 16 | 7u << 19);  // alpha test always passes
+    bp(s, 0xC0, 0x08FFFA);
+    bp(s, 0xC1, 0x08FFD0);
+    bp(s, 0xF6, 0u | 1u << 2);  // swap table 0 the identity, as the SDK sets it
+    bp(s, 0xF7, 2u | 3u << 2);
+    CHECK(gx::make_pixel_key(s) == gx::PixelShaderKey{});
+}
+
+TEST_CASE("pixel formats, dither, dst alpha and fog in the key and constants") {
+    gx::State s;
+    bp(s, 0x43, 1);  // RGBA6_Z24
+    bp(s, 0x41, 1u << 2 | 1u << 4);  // dither, alpha update
+    bp(s, 0x42, 1u << 8 | 0x5A);
+    auto key = gx::make_pixel_key(s);
+    CHECK(key.rgba6);
+    CHECK(key.dither);
+    CHECK(key.dst_alpha);
+    CHECK(gx::pixel_constants(s).alpha[3] == 0x5A);
+    bp(s, 0x43, 2);  // RGB565_Z16 draws as RGB8
+    key = gx::make_pixel_key(s);
+    CHECK_FALSE(key.rgba6);
+    CHECK_FALSE(key.dither);
+    CHECK_FALSE(key.dst_alpha);
+
+    // Fog: A = 1.5 (exp 127, mantissa 0x400), C = -0.25, B = 0x123456 >> 3, linear, orthographic.
+    bp(s, 0xEE, 127u << 11 | 0x400u);
+    bp(s, 0xEF, 0x123456);
+    bp(s, 0xF0, 3);
+    bp(s, 0xF1, 1u << 19 | 125u << 11 | 2u << 21 | 1u << 20);
+    bp(s, 0xF2, 0x102030);
+    key = gx::make_pixel_key(s);
+    CHECK(key.fog == 2);
+    CHECK(key.fog_orthographic);
+    const auto k = gx::pixel_constants(s);
+    CHECK(k.fog_float[0] == 1.5f);
+    CHECK(k.fog_float[1] == -0.25f);
+    CHECK(k.fog_int[1] == 0x123456);
+    CHECK(k.fog_int[3] == 3);
+    CHECK(k.fog_color == std::array<std::int32_t, 4>{0x10, 0x20, 0x30, 0});
+}
+
+TEST_CASE("texture sizes and coordinate scales in the constants") {
+    gx::State s;
+    bp(s, 0xA9, 63u | 31u << 10);  // texture map 5: 64 x 32
+    bp(s, 0x34, 127);              // coordinate 2: s scale 128
+    bp(s, 0x35, 15);               //               t scale 16
+    const auto k = gx::pixel_constants(s);
+    CHECK(k.texdims[5][0] == 64);
+    CHECK(k.texdims[5][1] == 32);
+    CHECK(k.texdims[2][2] == 128);
+    CHECK(k.texdims[2][3] == 16);
+}
+
+TEST_CASE("unsupported pixel features stop with an error") {
+    gx::State s;
+    SUBCASE("indirect texturing") {
+        bp(s, 0x10, 1u << 16);
+        CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
+    }
+    SUBCASE("indirect command of an unused stage is fine") {
+        bp(s, 0x11, 1u << 16);
+        CHECK_NOTHROW((void)gx::make_pixel_key(s));
+    }
+    SUBCASE("bump alpha as the raster channel") {
+        bp(s, 0xC0, cc(kCZero, kCZero, kCZero, kCRasColor));
+        bp(s, 0x28, 5u << 7);
+        CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
+    }
+    SUBCASE("z freeze") {
+        bp(s, 0x00, 1u << 19);
+        CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
+    }
+    SUBCASE("fog range adjustment") {
+        bp(s, 0xF1, 2u << 21);
+        bp(s, 0xE8, 1u << 10);
+        CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
+    }
+    SUBCASE("a Z24 colour format") {
+        bp(s, 0x43, 3);
+        CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
+    }
+}
+
+TEST_CASE("blend state follows Dolphin's BlendingState::Generate") {
+    gx::State s = with_viewport();
+    bp(s, 0xF3, 7u << 16 | 7u << 19);  // alpha test passes
+    SUBCASE("source alpha blending on an RGB8 EFB: no alpha writes, no destination alpha") {
+        bp(s, 0x41, 1u | 1u << 3 | 1u << 4 | 4u << 8 | 7u << 5);  // src SrcAlpha, dst InvDstAlpha
+        const auto b = gx::draw_state(s).blend;
+        CHECK(b.enable);
+        CHECK(b.src == gx::BlendFactor::SrcAlpha);
+        CHECK(b.dst == gx::BlendFactor::Zero);  // InvDstAlpha without alpha: zero
+        CHECK(b.color_update);
+        CHECK_FALSE(b.alpha_update);
+        CHECK(b.src_alpha == gx::BlendFactor::Zero);  // alpha not written
+        CHECK(b.dst_alpha == gx::BlendFactor::One);
+    }
+    SUBCASE("colour factors become alpha factors for alpha on RGBA6") {
+        bp(s, 0x43, 1);
+        bp(s, 0x41, 1u | 1u << 3 | 1u << 4 | 2u << 8 | 3u << 5);  // src DstClr, dst InvSrcClr
+        const auto b = gx::draw_state(s).blend;
+        CHECK(b.src == gx::BlendFactor::Color);
+        CHECK(b.dst == gx::BlendFactor::InvColor);
+        CHECK(b.src_alpha == gx::BlendFactor::DstAlpha);
+        CHECK(b.dst_alpha == gx::BlendFactor::InvSrcAlpha);
+        CHECK(b.alpha_update);
+        bp(s, 0x42, 1u << 8);  // constant alpha: written as is
+        const auto c = gx::draw_state(s).blend;
+        CHECK(c.src_alpha == gx::BlendFactor::One);
+        CHECK(c.dst_alpha == gx::BlendFactor::Zero);
+    }
+    SUBCASE("subtract") {
+        bp(s, 0x41, 1u | 1u << 3 | 1u << 11);
+        const auto b = gx::draw_state(s).blend;
+        CHECK(b.enable);
+        CHECK(b.subtract);
+        CHECK(b.src == gx::BlendFactor::One);
+        CHECK(b.dst == gx::BlendFactor::One);
+    }
+    SUBCASE("logic ops: no-op only masks, others are logic ops") {
+        bp(s, 0x41, 2u | 1u << 3 | 5u << 12);
+        auto b = gx::draw_state(s).blend;
+        CHECK_FALSE(b.logic_op);
+        CHECK_FALSE(b.color_update);
+        bp(s, 0x41, 2u | 1u << 3 | 6u << 12);
+        b = gx::draw_state(s).blend;
+        CHECK(b.logic_op);
+        CHECK(b.logic_mode == 6);
+        CHECK(b.color_update);
+        CHECK(gx::draw_state(s).pixel.logic_op);
+    }
+    SUBCASE("an alpha test that always fails writes nothing") {
+        bp(s, 0x41, 1u << 3 | 1u << 4);
+        bp(s, 0xF3, 0);
+        const auto b = gx::draw_state(s).blend;
+        CHECK_FALSE(b.color_update);
+        CHECK_FALSE(b.alpha_update);
+    }
+}

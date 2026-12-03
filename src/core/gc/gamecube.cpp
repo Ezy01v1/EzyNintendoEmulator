@@ -3,18 +3,24 @@
 #include <algorithm>
 
 #include "gc/disc.hpp"
+#include "gc/gx/draw_state.hpp"
+#include "gc/gx/primitives.hpp"
+#include "gc/gx/transform.hpp"
 #include "gc/hle_boot.hpp"
 
 namespace ezy::gc {
 
-std::unique_ptr<GameCube> GameCube::create(const std::filesystem::path& path) {
+std::unique_ptr<GameCube> GameCube::create(const std::filesystem::path& path, std::unique_ptr<gx::Backend> backend) {
     auto disc = Disc::open(path);
     if (!disc) return nullptr;
-    return std::unique_ptr<GameCube>(new GameCube(std::move(disc)));
+    if (!backend) backend = gx::make_null_backend();
+    return std::unique_ptr<GameCube>(new GameCube(std::move(disc), std::move(backend)));
 }
 
-GameCube::GameCube(std::unique_ptr<Disc> disc)
-    : disc_(std::move(disc)),
+GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> backend)
+    : backend_(std::move(backend)),
+      texture_cache_(*backend_),
+      disc_(std::move(disc)),
       cpu_(memory_),
       vi_(scheduler_, pi_),
       di_(scheduler_, pi_, memory_.mem1(), *disc_),
@@ -35,6 +41,23 @@ GameCube::GameCube(std::unique_ptr<Disc> disc)
     memory_.map_mmio(MmioBlock::Exi, &exi_);
     memory_.map_mmio(MmioBlock::Ai, &ai_);
     memory_.set_write_gather_pipe(&gx_);
+    // The GX's EFB copies read and clear the backend's EFB, and its primitives draw into it:
+    // XF on the CPU (gx::transform), then the triangles with the console's winding, culled
+    // (gx::assemble), then the backend with the draw state of the registers (viewport,
+    // scissor, depth, blend, the TEV's pixel shader key and constants) and the textures the TEV
+    // stages sample.
+    gx_.set_backend(backend_.get());
+    gx_.set_draw_sink([this](std::uint8_t primitive, std::uint8_t, std::vector<gx::LoadedVertex>&& vertices) {
+        const gx::State& state = gx_.state();
+        const gx::CullMode cull = gx::cull_mode(state);
+        if (cull == gx::CullMode::All && primitive < static_cast<std::uint8_t>(gx::Primitive::Lines)) return;
+        const std::vector<gx::ClipVertex> clip = gx::transform(state, vertices);
+        const std::vector<gx::ClipVertex> triangles = gx::assemble(primitive, clip, cull);
+        if (triangles.empty()) return;
+        auto draw = gx::draw_state(state);
+        texture_cache_.bind_draw_textures(state, draw);
+        backend_->draw(draw, triangles);
+    });
 
     // Interrupt wiring: peripherals -> PI cause bits -> the Gekko's external interrupt line.
     pi_.set_line_sink([this](bool level) { cpu_.set_external_interrupt(level); });
@@ -42,6 +65,7 @@ GameCube::GameCube(std::unique_ptr<Disc> disc)
     pi_.set_fifo_reset_sink([this] { gx_.reset_pipe(); });
 
     hle_boot(cpu_, memory_, *disc_);
+    hle_boot_gx(gx_.state());
 }
 
 GameCube::~GameCube() = default;

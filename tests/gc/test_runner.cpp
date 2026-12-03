@@ -124,6 +124,19 @@ TEST_CASE("the criterion streak counts the longest run of fields with FIFO data 
     CHECK(streak.longest == 3);
 }
 
+TEST_CASE("the runner calls back after every finished field with its number") {
+    DiscBuilder builder;
+    const auto image = builder.write("runner_callback");
+    auto gc = GameCube::create(image);
+    REQUIRE(gc != nullptr);
+    std::ostringstream out;
+    std::vector<int> seen;
+    const ezy::gc_runner::RunReport report =
+        ezy::gc_runner::run_fields(*gc, 3, out, 0, [&](int field) { seen.push_back(field); });
+    CHECK(report.exit_code == 0);
+    CHECK(seen == std::vector<int>{1, 2, 3});
+}
+
 TEST_CASE("the runner prints only the final stats when print_every is 0") {
     DiscBuilder builder;
     const auto image = builder.write("runner_print0");

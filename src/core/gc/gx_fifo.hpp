@@ -3,9 +3,15 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
+#include "gc/gx/backend.hpp"
+#include "gc/gx/gx_state.hpp"
+#include "gc/gx/vertex_loader.hpp"
 #include "gc/gx_vertex.hpp"
 #include "gc/mmio.hpp"
 
@@ -39,7 +45,9 @@ struct GxCounters {
 // The graphics FIFO without drawing (design, "FIFO gráfico (sin dibujar)"): the write-gather
 // pipe, the command processor (CP, 0x0C000000) reading the FIFO and display lists, the command
 // parser, and the pixel engine (PE, 0x0C001000) events the game waits for. Commands are parsed
-// only to know their size, answer what the game waits for and be counted. Sources: Dolphin's
+// to know their size, answer what the game waits for and be counted; register loads go to the
+// GX state and, when sinks are set, primitives and BP side effects to them (see below; sub-project
+// 2, Task 1). Sources: Dolphin's
 // VideoCommon CommandProcessor.cpp/.h, Fifo.cpp, OpcodeDecoding.h, BPStructs.cpp, BPMemory.h,
 // PixelEngine.cpp/.h, CPMemory.cpp/.h and HW/GPFifo.cpp (master, read on 2026-11-23).
 //
@@ -95,28 +103,31 @@ struct GxCounters {
 // Anything else throws BusError naming the opcode and its address (FIFO or list), as does a
 // vertex of a format the hardware does not define.
 //
-// CP registers loaded with LOAD_CP_REG (CPMemory.cpp, by the high nibble): 0x50 VCD_LO, 0x60
-// VCD_HI, 0x70/0x80/0x90 VAT A/B/C (group = low 3 bits) are stored for the vertex size;
-// 0x00/0x10/0x20 (performance metric commands), 0x30/0x40 (matrix indices), 0xA0/0xB0 (array
-// bases and strides) are accepted, no effect: they matter only for drawing. 0xC0-0xFF throw.
-// LOAD_XF_REG and LOAD_INDX_*: accepted, no effect (transform state, for drawing only).
+// LOAD_CP_REG, LOAD_XF_REG, LOAD_INDX_A..D and LOAD_BP_REG go to the GX register state
+// (gx::State, gc/gx/gx_state.hpp, which documents every register): VCD/VAT give the vertex
+// size, the rest is drawing state. A register the state does not model throws gx::GxError
+// (a BusError) naming it, with the command's address added to the message.
 //
-// BP registers: every load is stored in a 256-entry array after the BP mask (register 0xFE)
-// is applied: new = (old & ~mask) | (value & mask), and the mask goes back to 0xFFFFFF after
-// any load but one of 0xFE itself (LoadBPReg). Only these have side effects (BPStructs.cpp):
+// Sinks (a later task wires the drawing to them). With no sink set nothing is decoded and the FIFO
+// behaves as without them.
+//   draw sink: every primitive, after it is sized, with its type (opcode bits 3-6,
+//     gx::Primitive), its VAT group and its vertices decoded by gx::load_vertices (indexed
+//     data from MEM1). A loader error stops at the primitive like any command error.
+//   BP sink: every LOAD_BP_REG of a register with a side effect (gx::State::bp_has_side_effect:
+//     draw done, tokens, EFB copy, bounding box and perf clears, TLUT loads, texture
+//     invalidate, preload), as register << 24 | the stored value, after the FIFO's own effects
+//     below.
+//
+// BP side effects the FIFO itself runs (BPStructs.cpp):
 //   45 draw done: low byte 0x02 raises the PE finish signal; any other value throws.
 //   47 token: the PE token = value bits 0-15.   48 token with interrupt: also raises the PE
 //      token signal.
-//   52 EFB copy (UPE_Copy): with copy_to_xfb (bit 14) and clear (bit 11), the clear color
-//      (0x4F: alpha 8-15, red 0-7; 0x50: green 8-15, blue 0-7) is written as YUV 4:2:2 (Y U Y
-//      V, rgb_to_yuv) over the XFB area the copy targets: from 0x4B << 5, a row every 0x4D << 5
-//      bytes, the width of the rectangle 0x49 (x 0-9, y 10-19) / 0x4A (width - 1, height - 1),
-//      clamped to the 640x528 EFB, and Dolphin's height 1 + (height - 1) * yScale with yScale
-//      = 256 / 0x4E when scale_invert (bit 10), else 0x4E / 256. Nothing is written when the
-//      origin is outside the EFB or the stride is 0 (Dolphin copies nothing then). Every other
-//      copy (to a texture, or to the XFB without clearing) is accepted, no effect: the EFB is
-//      not drawn in this sub-project. The XFB area outside MEM1 throws BusError.
-//   Every other BP register is store-only (drawing state).
+//   52 EFB copy (UPE_Copy): gx::efb_copy (gc/gx/efb_copy.hpp documents it) on the backend: a
+//      copy to the XFB reads the EFB rectangle through the backend and writes it to MEM1 as
+//      YUV 4:2:2, with or without clear; with clear, the rectangle is then cleared through the
+//      backend (also for a copy to a texture, which itself is accepted with no effect until
+//      Task 6). An XFB area outside MEM1 throws BusError (gx::GxError) with its address.
+//   Every other BP register is store-only here (drawing state, in gx::State).
 //
 // PE registers, 16 bits (a 32-bit access throws), offsets from 0x0C001000:
 //   00 ZCONF  02 ALPHACONF  04 DSTALPHACONF  06 ALPHAMODE  08 ALPHAREAD: stored, no effect
@@ -153,8 +164,23 @@ public:
         last_field_ = counters_;
         counters_ = {};
     }
-    [[nodiscard]] const VertexFormat& vertex_format() const { return vertex_; }
-    [[nodiscard]] std::uint32_t bp(std::uint8_t reg) const { return bp_[reg]; }
+    [[nodiscard]] const VertexFormat& vertex_format() const { return state_.vertex_format(); }
+    [[nodiscard]] std::uint32_t bp(std::uint8_t reg) const { return state_.bp(reg); }
+    [[nodiscard]] const gx::State& state() const { return state_; }
+    // For the HLE boot, which sets the XF state the IPL leaves (hle_boot_gx).
+    [[nodiscard]] gx::State& state() { return state_; }
+
+    // The graphics device the EFB copies read and clear (not owned; it must outlive the FIFO or
+    // be replaced first). nullptr, and the default, is a gx::NullBackend of the FIFO's own,
+    // which reads back black.
+    void set_backend(gx::Backend* backend) { backend_ = backend ? backend : own_backend_.get(); }
+    [[nodiscard]] gx::Backend& backend() { return *backend_; }
+
+    using DrawSink = std::function<void(std::uint8_t primitive, std::uint8_t vat, std::vector<gx::LoadedVertex>&&)>;
+    using BpSink = std::function<void(std::uint32_t)>;
+    // See the class comment; an empty function removes the sink.
+    void set_draw_sink(DrawSink sink) { draw_sink_ = std::move(sink); }
+    void set_bp_sink(BpSink sink) { bp_sink_ = std::move(sink); }
 
 private:
     struct CpRegs final : MmioHandler {
@@ -195,8 +221,9 @@ private:
     void run_commands(std::span<const std::uint8_t> data, const Source& source, std::size_t& pos);
     // CALL_DL's two words, as written.
     void call_display_list(std::uint32_t pointer, std::uint32_t raw_size);
-    void load_cp_reg(std::uint8_t reg, std::uint32_t value, std::uint32_t at);
     void load_bp_reg(std::uint8_t reg, std::uint32_t value, std::uint32_t at);
+    // The BP side effects the FIFO runs itself (the class comment), on the stored value.
+    void run_bp_effect(std::uint8_t reg, std::uint32_t stored, std::uint32_t at);
     void efb_copy(std::uint32_t copy, std::uint32_t at);
     [[nodiscard]] std::uint32_t address_of(const Source& source, std::size_t offset) const;
 
@@ -222,10 +249,15 @@ private:
     std::vector<std::uint8_t> pending_;          // FIFO blocks read, whole, oldest first
     std::vector<std::uint32_t> pending_blocks_;  // each block's address
     std::size_t pending_pos_ = 0;                // first byte of pending_ not yet run
-    VertexFormat vertex_;
 
-    // BP and PE
-    std::array<std::uint32_t, 256> bp_{};
+    // The CP/XF/BP register state and the sinks.
+    gx::State state_;
+    std::unique_ptr<gx::Backend> own_backend_ = gx::make_null_backend();
+    gx::Backend* backend_ = own_backend_.get();
+    DrawSink draw_sink_;
+    BpSink bp_sink_;
+
+    // PE
     std::uint16_t pe_ctrl_ = 0;  // the two enables
     std::array<std::uint16_t, 5> pe_config_{};
     std::uint16_t pe_token_ = 0;

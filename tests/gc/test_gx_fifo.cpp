@@ -1,7 +1,11 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
+#include <initializer_list>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -9,6 +13,8 @@
 #include "gc/gamecube.hpp"
 #include "gc/gekko/gekko.hpp"
 #include "gc/gx_fifo.hpp"
+#include "gc/gx/backend.hpp"
+#include "gc/gx/vertex_loader.hpp"
 #include "gc/gx_vertex.hpp"
 #include "gc/memory.hpp"
 #include "gc/pi.hpp"
@@ -57,6 +63,13 @@ struct Cmds {
         for (int i = 0; i < count; ++i) u32(0x18181818);  // junk opcodes: mis-sizing shows
         return *this;
     }
+    // LOAD_XF_REG with real values.
+    Cmds& xf_values(std::uint16_t address, std::initializer_list<std::uint32_t> values) {
+        u8(0x10).u32(std::uint32_t(values.size() - 1) << 16 | address);
+        for (const std::uint32_t v : values) u32(v);
+        return *this;
+    }
+    Cmds& f32(float v) { return u32(std::bit_cast<std::uint32_t>(v)); }
     Cmds& call_dl(std::uint32_t address, std::uint32_t size) { return u8(0x40).u32(address).u32(size); }
     // A primitive whose vertex data is `bytes` junk bytes.
     Cmds& primitive(std::uint8_t opcode, std::uint16_t count, int bytes) { return u8(opcode).u16(count).junk(bytes); }
@@ -462,8 +475,7 @@ TEST_CASE("BP token and finish raise their PE interrupts") {
     CHECK_THROWS_AS(rig.send(Cmds{}.bp(0x45, 0x03).pad()), BusError);
 }
 
-TEST_CASE("EFB copy with clear writes the clear color to the XFB as YUV") {
-    // RGB <-> YUV (BT.601): black and white come back exact.
+TEST_CASE("RGB <-> YUV (BT.601): black and white come back exact") {
     CHECK(rgb_to_yuv(0, 0, 0).y == 16);
     CHECK(rgb_to_yuv(0, 0, 0).u == 128);
     CHECK(rgb_to_yuv(0, 0, 0).v == 128);
@@ -476,54 +488,238 @@ TEST_CASE("EFB copy with clear writes the clear color to the XFB as YUV") {
     CHECK(red.y == 82);
     CHECK(red.u == 90);
     CHECK(red.v == 240);
+}
 
+namespace {
+// A CPU EFB behind the backend interface: what an EFB copy reads and clears, and in what order
+// ('R' read_color, 'C' clear).
+struct FakeEfb final : gx::Backend {
+    struct Clear {
+        gx::Rect rect;
+        std::uint32_t rgba, z;
+        bool color, alpha, depth;
+    };
+    std::vector<std::uint32_t> color = std::vector<std::uint32_t>(gx::kEfbWidth * gx::kEfbHeight, 0xFF000000u);
+    std::vector<std::uint32_t> depth = std::vector<std::uint32_t>(gx::kEfbWidth * gx::kEfbHeight, 0);
+    std::string order;
+    std::vector<gx::Rect> reads;
+    std::vector<Clear> clears;
+
+    std::uint32_t& at(int x, int y) { return color[static_cast<std::size_t>(y * gx::kEfbWidth + x)]; }
+    void draw(const gx::DrawState&, std::span<const gx::ClipVertex>) override { order += 'D'; }
+    void clear(gx::Rect r, std::uint32_t rgba, std::uint32_t z, bool c, bool a, bool d) override {
+        order += 'C';
+        clears.push_back({r, rgba, z, c, a, d});
+        for (int y = r.y; y < r.y + r.height; ++y) {
+            for (int x = r.x; x < r.x + r.width; ++x) {
+                std::uint32_t& p = at(x, y);
+                if (c) p = (p & 0xFF000000u) | (rgba & 0x00FFFFFFu);
+                if (a) p = (p & 0x00FFFFFFu) | (rgba & 0xFF000000u);
+                if (d) depth[static_cast<std::size_t>(y * gx::kEfbWidth + x)] = z;
+            }
+        }
+    }
+    void read_color(gx::Rect r, std::span<std::uint32_t> out) override {
+        order += 'R';
+        reads.push_back(r);
+        REQUIRE(out.size() == static_cast<std::size_t>(r.width * r.height));
+        for (int y = 0; y < r.height; ++y)
+            for (int x = 0; x < r.width; ++x) out[static_cast<std::size_t>(y * r.width + x)] = at(r.x + x, r.y + y);
+    }
+    void read_depth(gx::Rect, std::span<std::uint32_t>) override { order += 'Z'; }
+    gx::TextureHandle texture(const gx::TextureKey&, int, int, std::span<const std::uint32_t>) override { return {}; }
+};
+constexpr std::uint32_t kToXfb = 1u << 14, kClear = 1u << 11, kScaleInvert = 1u << 10;
+constexpr std::uint32_t kRedPixel = 0xFF0000FFu;  // 0xAABBGGRR
+// Dolphin's XFB encoding of a red pair, and of black and white (see test_efb_copy.cpp).
+const Yuv kRedYuv{82, 90, 239}, kBlackYuv{16, 128, 128}, kWhiteYuv{235, 128, 128};
+
+// An 8x3 rectangle at (0, 0) to the XFB at 0x40000, 32 bytes per row, y scale 1, the SDK's
+// non-antialiased copy filter (0, 0, 21, 22, 21, 0, 0: sum 64), clear colour r g b (alpha
+// 0xFF), clear depth 0x123456, colour/alpha/depth updates on, the RGB8_Z24 pixel format.
+Cmds copy_setup(std::uint32_t r, std::uint32_t g, std::uint32_t b) {
+    Cmds c;
+    c.bp(0x4F, 0xFF00 | r).bp(0x50, g << 8 | b).bp(0x51, 0x123456).bp(0x49, 0).bp(0x4A, 7 | 2u << 10);
+    c.bp(0x4B, 0x40000 >> 5).bp(0x4D, 1).bp(0x4E, 0x100).bp(0x53, 21u << 12 | 22u << 18).bp(0x54, 21);
+    c.bp(0x41, 0x18).bp(0x40, 0x10).bp(0x43, 0);
+    return c;
+}
+}  // namespace
+
+TEST_CASE("an EFB copy reads the EFB through the backend, writes the XFB, then clears the EFB") {
     GxRig rig;
+    FakeEfb efb;
+    rig.gx.set_backend(&efb);
     rig.linked_fifo(0x20000, 0x20FE0);
     std::fill(rig.ram.begin() + 0x40000, rig.ram.begin() + 0x40200, std::uint8_t{0xAA});
-    constexpr std::uint32_t kToXfb = 1u << 14, kClear = 1u << 11, kScaleInvert = 1u << 10;
-    // An 8x3 rectangle at (0, 0) to the XFB at 0x40000, 32 bytes per row, y scale 1.
-    auto setup = [](std::uint32_t r, std::uint32_t g, std::uint32_t b) {
-        Cmds c;
-        c.bp(0x4F, 0xFF00 | r).bp(0x50, g << 8 | b).bp(0x49, 0).bp(0x4A, 7 | 2u << 10).bp(0x4B, 0x40000 >> 5).bp(0x4D, 1).bp(0x4E, 0x100);
-        return c;
-    };
+    for (int y = 0; y < 3; ++y)
+        for (int x = 0; x < 8; ++x) efb.at(x, y) = kRedPixel;
+    const gx::Rect rect{0, 0, 8, 3};
 
-    SUBCASE("white") {
-        rig.send(setup(255, 255, 255).bp(0x52, kToXfb | kClear).pad());
+    SUBCASE("with clear: the XFB gets the EFB, then the rectangle is cleared") {
+        rig.send(copy_setup(255, 255, 255).bp(0x52, kToXfb | kClear).pad());
+        CHECK(efb.order == "RC");
+        REQUIRE(efb.reads.size() == 1);
+        CHECK(efb.reads[0] == rect);
         for (std::uint32_t row = 0; row < 3; ++row) {
-            CHECK(row_is(rig.ram, 0x40000 + row * 32, yuv_row(Yuv{235, 128, 128}, 8)));
+            CHECK(row_is(rig.ram, 0x40000 + row * 32, yuv_row(kRedYuv, 8)));
             CHECK(all_bytes(rig.ram, 0x40000 + row * 32 + 16, 16, 0xAA));  // past the width
         }
         CHECK(all_bytes(rig.ram, 0x40060, 32, 0xAA));  // past the height
-        CHECK(yuv_to_argb(rig.ram[0x40000], rig.ram[0x40001], rig.ram[0x40003]) == 0xFFFFFFFFu);
+        REQUIRE(efb.clears.size() == 1);
+        const FakeEfb::Clear& c = efb.clears[0];
+        CHECK(c.rect == rect);
+        CHECK(c.rgba == 0xFFFFFFFFu);
+        CHECK(c.z == 0x123456u);
+        CHECK(c.color);
+        CHECK_FALSE(c.alpha);  // RGB8_Z24 has no alpha
+        CHECK(c.depth);
+        CHECK(efb.at(7, 2) == 0xFFFFFFFFu);
+        CHECK(efb.at(8, 0) == 0xFF000000u);  // outside the rectangle
+
+        // A second copy now shows the clear colour.
+        rig.send(Cmds{}.bp(0x52, kToXfb).pad());
+        CHECK(row_is(rig.ram, 0x40000, yuv_row(kWhiteYuv, 8)));
+        CHECK(efb.order == "RCR");
     }
-    SUBCASE("red, at an offset in the EFB") {
-        Cmds c = setup(255, 0, 0);
-        c.bp(0x49, 600 | 10u << 10).bp(0x4A, 63 | 0u << 10);  // x 600 + 64 wide: clamped to 40
-        rig.send(c.bp(0x52, kToXfb | kClear).pad());
-        CHECK(row_is(rig.ram, 0x40000, yuv_row(red, 40)));
+    SUBCASE("without clear: the XFB gets the EFB, the EFB stays") {
+        rig.send(copy_setup(255, 255, 255).bp(0x52, kToXfb).pad());
+        CHECK(efb.order == "R");
+        CHECK(row_is(rig.ram, 0x40040, yuv_row(kRedYuv, 8)));
+        CHECK(efb.at(0, 0) == kRedPixel);
+    }
+    SUBCASE("a copy to a texture encodes the EFB at the destination, then clears") {
+        // Format field 1: R8 (I8, 8x4 blocks of 32 bytes). The 8x3 rectangle pads to 4 rows,
+        // read with the rows around them for the copy filter: EFB rows 0..4.
+        rig.send(copy_setup(255, 255, 255).bp(0x52, 1u << 3 | kClear).pad());
+        CHECK(efb.order == "RC");
+        REQUIRE(efb.reads.size() == 1);
+        CHECK(efb.reads[0] == gx::Rect{0, 0, 8, 5});
+        // The SDK's filter weighs only the row itself (21 + 22 + 21 = 64): rows 0..2 red, 255;
+        // row 3, the padding, the black EFB below the rectangle.
+        CHECK(all_bytes(rig.ram, 0x40000, 24, 255));
+        CHECK(all_bytes(rig.ram, 0x40018, 8, 0));
+        CHECK(all_bytes(rig.ram, 0x40020, 0x1E0, 0xAA));
+
+        // With the deflicker filter (8, 8, 10, 12, 10, 8, 8): above 16, row 32, below 16. Row 2
+        // has black below: (48 * 255) >> 6 = 191; row 3 red above: (16 * 255) >> 6 = 63.
+        rig.send(Cmds{}.bp(0x53, 8u | 8u << 6 | 10u << 12 | 12u << 18).bp(0x54, 10u | 8u << 6 | 8u << 12)
+                     .bp(0x52, 1u << 3).pad());
+        CHECK(all_bytes(rig.ram, 0x40000, 16, 255));
+        CHECK(all_bytes(rig.ram, 0x40010, 8, 191));
+        CHECK(all_bytes(rig.ram, 0x40018, 8, 63));
+        rig.send(copy_setup(255, 255, 255).pad());
+        REQUIRE(efb.clears.size() == 1);
+        CHECK(efb.clears[0].rect == rect);
+
+        // No stride: nothing is copied (Dolphin's destStride != 0); the clear still runs.
+        rig.send(Cmds{}.bp(0x4D, 0).bp(0x52, 1u << 3 | kClear).pad());
+        CHECK(efb.order == "RCRC");
+        // A copy format without a texture format stops the GX.
+        CHECK_THROWS_AS(rig.send(Cmds{}.bp(0x4D, 1).bp(0x52, 13u << 3).pad()), BusError);
+    }
+    SUBCASE("at an offset, the rectangle is clamped to the EFB") {
+        rig.send(copy_setup(0, 0, 0).bp(0x49, 600 | 10u << 10).bp(0x4A, 63 | 0u << 10).bp(0x52, kToXfb | kClear).pad());
+        REQUIRE(efb.reads.size() == 1);
+        CHECK(efb.reads[0] == gx::Rect{600, 10, 40, 1});
+        CHECK(efb.clears[0].rect == gx::Rect{600, 10, 40, 1});
+        CHECK(row_is(rig.ram, 0x40000, yuv_row(kBlackYuv, 40)));
         CHECK(all_bytes(rig.ram, 0x40000 + 80, 16, 0xAA));  // one row (height 1), 40 pixels
+    }
+    SUBCASE("an origin outside the EFB does nothing at all") {
+        rig.send(copy_setup(0, 0, 0).bp(0x49, 640).bp(0x52, kToXfb | kClear).pad());
+        rig.send(Cmds{}.bp(0x49, 528u << 10).bp(0x52, kToXfb | kClear).pad());
+        CHECK(efb.order.empty());
+        CHECK(all_bytes(rig.ram, 0x40000, 0x200, 0xAA));
     }
     SUBCASE("the y scale stretches the rows") {
         // GXSetDispCopyYScale(2.0): 0x4E = 256 / 2 with scale_invert, so 1 + 2 * 2 rows.
-        rig.send(setup(0, 0, 0).bp(0x4E, 0x80).bp(0x52, kToXfb | kClear | kScaleInvert).pad());
-        for (std::uint32_t row = 0; row < 5; ++row) CHECK(row_is(rig.ram, 0x40000 + row * 32, yuv_row(Yuv{16, 128, 128}, 8)));
+        rig.send(copy_setup(0, 0, 0).bp(0x4E, 0x80).bp(0x52, kToXfb | kScaleInvert).pad());
+        for (std::uint32_t row = 0; row < 5; ++row) CHECK(row_is(rig.ram, 0x40000 + row * 32, yuv_row(kRedYuv, 8)));
         CHECK(all_bytes(rig.ram, 0x400A0, 32, 0xAA));
+        CHECK_THROWS_AS(rig.send(Cmds{}.bp(0x4E, 0).bp(0x52, kToXfb | kScaleInvert).pad()), BusError);
     }
-    SUBCASE("copies that do not clear, to a texture, or with no stride write nothing") {
-        rig.send(setup(255, 255, 255).bp(0x52, kToXfb).bp(0x52, kClear).bp(0x4D, 0).bp(0x52, kToXfb | kClear).pad());
+    SUBCASE("a stride of 0 writes no XFB, but the clear still runs") {
+        rig.send(copy_setup(0, 0, 0).bp(0x4D, 0).bp(0x52, kToXfb | kClear).pad());
+        CHECK(efb.order == "C");
         CHECK(all_bytes(rig.ram, 0x40000, 0x200, 0xAA));
-        CHECK(count(rig.gx, GxCommand::LoadBpReg) == 11);
     }
-    SUBCASE("an XFB area past MEM1 stops with its address") {
+    SUBCASE("copy filter coefficients of 0 (never set) give black, as the hardware") {
+        rig.send(copy_setup(0, 0, 0).bp(0x53, 0).bp(0x54, 0).bp(0x52, kToXfb).pad());
+        CHECK(row_is(rig.ram, 0x40000, yuv_row(kBlackYuv, 8)));
+    }
+    SUBCASE("the clear follows the update bits and the pixel format") {
+        // RGBA6_Z24: alpha too, each channel to 6 bits; depth update off.
+        rig.send(copy_setup(0x13, 0x57, 0x9B).bp(0x4F, 0x7F13).bp(0x43, 1).bp(0x40, 0).bp(0x52, kClear).pad());
+        REQUIRE(efb.clears.size() == 1);
+        CHECK(efb.clears[0].rgba == 0x7D9A5510u);
+        CHECK(efb.clears[0].color);
+        CHECK(efb.clears[0].alpha);
+        CHECK_FALSE(efb.clears[0].depth);
+        // RGB565_Z16: 5-6-5 colour, opaque, 16-bit depth; alpha update off by the format.
+        rig.send(Cmds{}.bp(0x43, 2).bp(0x40, 0x10).bp(0x41, 0x08).bp(0x52, kClear).pad());
+        REQUIRE(efb.clears.size() == 2);
+        CHECK(efb.clears[1].rgba == 0xFF9C5510u);
+        CHECK(efb.clears[1].z == 0x123412u);
+        CHECK(efb.clears[1].color);
+        CHECK_FALSE(efb.clears[1].alpha);
+        CHECK(efb.clears[1].depth);
+        // Nothing to update: no clear.
+        rig.send(Cmds{}.bp(0x41, 0).bp(0x40, 0).bp(0x52, kClear).pad());
+        CHECK(efb.clears.size() == 2);
+    }
+    SUBCASE("an XFB area past MEM1 stops with its address, before reading or writing") {
         try {
-            rig.send(setup(255, 255, 255).bp(0x4B, 0x017FFFC0 >> 5).bp(0x52, kToXfb | kClear).pad());
+            rig.send(copy_setup(255, 255, 255).bp(0x4B, 0x017FFFC0 >> 5).bp(0x52, kToXfb | kClear).pad());
             FAIL("no error");
         } catch (const BusError& e) {
             CHECK(e.word_or_address == 0x017FFFC0);
         }
         CHECK(all_bytes(rig.ram, 0x017FFFC0, 0x40, 0x00));  // nothing written
+        CHECK(efb.order.empty());
     }
+    SUBCASE("an XFB copy of the depth (pixel format Z24) is not modelled") {
+        CHECK_THROWS_AS(rig.send(copy_setup(0, 0, 0).bp(0x43, 3).bp(0x52, kToXfb).pad()), BusError);
+    }
+}
+
+TEST_CASE("without a backend the FIFO copies the null backend's black") {
+    GxRig rig;
+    rig.linked_fifo(0x20000, 0x20FE0);
+    std::fill(rig.ram.begin() + 0x40000, rig.ram.begin() + 0x40200, std::uint8_t{0xAA});
+    rig.send(copy_setup(255, 255, 255).bp(0x52, kToXfb | kClear).pad());
+    for (std::uint32_t row = 0; row < 3; ++row) CHECK(row_is(rig.ram, 0x40000 + row * 32, yuv_row(kBlackYuv, 8)));
+    CHECK(all_bytes(rig.ram, 0x40060, 32, 0xAA));
+}
+
+TEST_CASE("multi-word LOAD_XF and LOAD_INDX reach the GX state") {
+    GxRig rig;
+    rig.linked_fifo(0x20000, 0x20FE0);
+    // Three words to position matrix 0, row 0.
+    Cmds c;
+    c.u8(0x10).u32(2u << 16 | 0x0000).u32(0x3F800000).u32(0x40000000).u32(0x40400000);
+    // Array 12 (LOAD_INDX_A): base 0x30000, stride 0x30. Index 2, four words, to XF 0x0010.
+    c.cp(0xAC, 0x30000).cp(0xBC, 0x30);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        const std::uint32_t v = 0x11223300u + i, at = 0x30060 + 4 * i;
+        rig.ram[at] = static_cast<std::uint8_t>(v >> 24);
+        rig.ram[at + 1] = static_cast<std::uint8_t>(v >> 16);
+        rig.ram[at + 2] = static_cast<std::uint8_t>(v >> 8);
+        rig.ram[at + 3] = static_cast<std::uint8_t>(v);
+    }
+    c.u8(0x20).u32(2u << 16 | 3u << 12 | 0x0010);
+    rig.send(c.pad());
+    const gx::State& s = rig.gx.state();
+    CHECK(s.xf(0x0000) == 0x3F800000u);
+    CHECK(s.xf(0x0001) == 0x40000000u);
+    CHECK(s.xf(0x0002) == 0x40400000u);
+    CHECK(s.xf(0x0003) == 0);
+    CHECK(s.xf_float(0x0002) == 3.0f);
+    for (std::uint16_t i = 0; i < 4; ++i) CHECK(s.xf(static_cast<std::uint16_t>(0x0010 + i)) == 0x11223300u + i);
+    CHECK(s.xf(0x000F) == 0);
+    CHECK(s.xf(0x0014) == 0);
+    CHECK(count(rig.gx, GxCommand::LoadXfReg) == 1);
+    CHECK(count(rig.gx, GxCommand::LoadIndexed) == 1);
 }
 
 TEST_CASE("an unknown command opcode stops with its address") {
@@ -707,4 +903,124 @@ TEST_CASE("the machine maps CP, PE and the pipe, and counts the FIFO per field")
     CHECK(s.gx_primitives_last_field == 0);
     CHECK(s.gx_commands_last_field[static_cast<std::size_t>(GxCommand::Nop)] == 0);
     CHECK(mem.read16(kPe + kPeToken) == 0x0042);
+}
+
+TEST_CASE("the machine draws the FIFO's primitives through transform and assembly") {
+    DiscBuilder builder;
+    const auto image = builder.write("gx_draw");
+    auto gc = GameCube::create(image);
+    REQUIRE(gc != nullptr);
+    // The HLE boot leaves the IPL's identity post matrix in rows 61-63 (Dolphin's EmulatedBS2).
+    CHECK(gc->gx().state().post_matrix(61) == std::array<float, 12>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0});
+    auto& mem = gc->memory();
+    constexpr std::uint32_t kCp = 0x0C000000, kPi = 0x0C003000;
+    mem.write32(kPi + kPiFifoBase, 0x00100000);
+    mem.write32(kPi + kPiFifoEnd, 0x00107FE0);
+    mem.write32(kPi + kPiFifoWptr, 0x00100000);
+    for (const std::uint32_t reg : {kCpBase, kCpWptr, kCpRptr}) {
+        mem.write16(kCp + reg, 0x0000);
+        mem.write16(kCp + reg + 2, 0x0010);
+    }
+    mem.write16(kCp + kCpEnd, 0x7FE0);
+    mem.write16(kCp + kCpEnd + 2, 0x0010);
+    mem.write16(kCp + kCpHiMark, 0x4000);
+    mem.write16(kCp + kCpCtrl, kGpRead | kGpLink);
+    const auto f = [](float v) { return std::bit_cast<std::uint32_t>(v); };
+    // Position xyz f32 direct (VAT 0), identity matrix 0, the EFB viewport, orthographic
+    // pass-through projection.
+    Cmds setup;
+    setup.cp(0x50, 1u << 9).cp(0x60, 0).cp(0x70, 1u | 4u << 1);
+    setup.xf_values(0, {f(1), 0, 0, 0, 0, f(1), 0, 0, 0, 0, f(1), 0});
+    setup.xf_values(0x101A, {f(320), f(-264), f(16777215), f(662), f(606), f(16777215)});
+    setup.xf_values(0x1020, {f(1), 0, f(1), 0, f(1), 0, 1});
+    const auto triangle = [](Cmds& c) {
+        c.u8(0x90).u16(3);  // triangles, VAT 0
+        c.f32(-0.5f).f32(-0.5f).f32(-0.5f).f32(0).f32(0.5f).f32(-0.5f).f32(0.5f).f32(-0.5f).f32(-0.5f);
+    };
+    triangle(setup);
+    gc->gx().write(setup.pad().b);
+    auto& backend = static_cast<gx::NullBackend&>(gc->backend());
+    CHECK(backend.draws() == 1);
+    CHECK(backend.triangles() == 1);
+    // Cull all: nothing reaches the backend.
+    Cmds culled;
+    culled.bp(0x00, 3u << 14);
+    triangle(culled);
+    gc->gx().write(culled.pad().b);
+    CHECK(backend.draws() == 1);
+    // Lines are not implemented yet: the draw stops with a GX error.
+    Cmds lines;
+    lines.bp(0x00, 0).u8(0xA8).u16(2).f32(0).f32(0).f32(0).f32(1).f32(1).f32(0);
+    CHECK_THROWS_AS(gc->gx().write(lines.pad().b), gx::GxError);
+}
+
+TEST_CASE("the FIFO hands primitives to the draw sink") {
+    GxRig rig;
+    rig.linked_fifo(0x20000, 0x20FE0);
+    struct Draw {
+        std::uint8_t primitive, vat;
+        std::vector<gx::LoadedVertex> vertices;
+    };
+    std::vector<Draw> draws;
+    std::vector<std::uint32_t> bps;
+    rig.gx.set_draw_sink([&](std::uint8_t primitive, std::uint8_t vat, std::vector<gx::LoadedVertex>&& v) {
+        draws.push_back({primitive, vat, std::move(v)});
+    });
+    rig.gx.set_bp_sink([&](std::uint32_t word) { bps.push_back(word); });
+
+    // Position xy u8 (fraction 1) and an RGBA8 color in VAT group 2: 6 bytes a vertex.
+    Cmds cmds;
+    cmds.cp(0x50, 1u << 9 | 1u << 13).cp(0x60, 0).cp(0x72, 1u << 4 | 5u << 14);
+    cmds.u8(0x92).u16(3);  // triangles, VAT 2
+    for (std::uint32_t i = 0; i < 3; ++i) cmds.u8(2 * i).u8(4).u8(0x10 + i).u8(0x20).u8(0x30).u8(0x40);
+    cmds.bp(0x40, 0x17).bp(0x47, 0x1234).bp(0x45, 0x02).pad();
+    rig.send(cmds);
+    REQUIRE(draws.size() == 1);
+    CHECK(draws[0].primitive == 2);  // GX_DRAW_TRIANGLES: opcode bits 3-6
+    CHECK(draws[0].vat == 2);
+    REQUIRE(draws[0].vertices.size() == 3);
+    CHECK(draws[0].vertices[2].pos[0] == 2.0f);
+    CHECK(draws[0].vertices[2].pos[1] == 2.0f);
+    CHECK(draws[0].vertices[2].color[0] == 0x40302012u);
+    CHECK(draws[0].vertices[2].color_count == 1);
+    // The counters and the PE are as without a sink.
+    CHECK(rig.gx.counters().primitives == 1);
+    CHECK(rig.gx.counters().vertices == 3);
+    CHECK(rig.gx.pe().read16(kPeToken) == 0x1234);
+    // Only BP registers with side effects reach the BP sink, with their stored value.
+    CHECK(bps == std::vector<std::uint32_t>{0x47001234u, 0x45000002u});
+
+    // A display list's primitives (a strip, VAT 2) and an EFB copy.
+    Cmds list;
+    list.u8(0x9A).u16(1).u8(6).u8(8).u8(1).u8(2).u8(3).u8(4).pad();
+    rig.put(0x30000, list);
+    rig.send(Cmds{}.call_dl(0x30000, 32).bp(0x52, 0).pad());
+    REQUIRE(draws.size() == 2);
+    CHECK(draws[1].primitive == 3);  // GX_DRAW_TRIANGLE_STRIP
+    CHECK(draws[1].vertices[0].pos[0] == 3.0f);
+    CHECK(bps.back() == 0x52000000u);
+
+    // A loader error stops at the primitive: an indexed position outside MEM1.
+    rig.send(Cmds{}.cp(0x50, 2u << 9).cp(0x72, 0).cp(0xA0, 0x017FFFFF).pad());
+    CHECK_THROWS_AS(rig.send(Cmds{}.u8(0x92).u16(1).u8(0).pad()), gx::GxError);
+}
+
+TEST_CASE("an unmodelled GX register through the FIFO stops naming it and the command's address") {
+    GxRig rig;
+    rig.linked_fifo(0x20000, 0x20FE0);
+    try {
+        rig.send(Cmds{}.nop(3).bp(0x4C, 0).pad());
+        FAIL("no error");
+    } catch (const gx::GxError& e) {
+        CHECK(e.word_or_address == 0x4C);
+        CHECK(std::string(e.what()).find("0x00020003") != std::string::npos);
+    }
+    GxRig rig2;
+    rig2.linked_fifo(0x20000, 0x20FE0);
+    try {
+        rig2.send(Cmds{}.xf(0x1013, 1).pad());
+        FAIL("no error");
+    } catch (const gx::GxError& e) {
+        CHECK(e.word_or_address == 0x1013);
+    }
 }

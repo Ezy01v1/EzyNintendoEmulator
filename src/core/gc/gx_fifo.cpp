@@ -5,9 +5,9 @@
 #include <string>
 
 #include "gc/gekko/gekko.hpp"
+#include "gc/gx/efb_copy.hpp"
 #include "gc/memory.hpp"
 #include "gc/pi.hpp"
-#include "gc/vi.hpp"
 
 namespace ezy::gc {
 
@@ -33,14 +33,8 @@ constexpr std::uint16_t kPeTokenEnable = 1u << 0, kPeFinishEnable = 1u << 1, kPe
                         kPeFinishAck = 1u << 3;
 constexpr std::uint32_t kPeConfigLast = 0x08, kPeCtrl = 0x0A, kPeToken = 0x0E;
 
-// BP registers with side effects or that the EFB copy reads (BPMemory.h).
-constexpr std::uint8_t kBpDrawDone = 0x45, kBpToken = 0x47, kBpTokenInt = 0x48, kBpEfbTopLeft = 0x49,
-                       kBpEfbSize = 0x4A, kBpCopyDest = 0x4B, kBpCopyStride = 0x4D, kBpCopyYScale = 0x4E,
-                       kBpClearAr = 0x4F, kBpClearGb = 0x50, kBpCopy = 0x52, kBpMask = 0xFE;
-constexpr std::uint32_t kBpValueMask = 0xFFFFFF;
-// UPE_Copy bits.
-constexpr std::uint32_t kCopyScaleInvert = 1u << 10, kCopyClear = 1u << 11, kCopyToXfb = 1u << 14;
-constexpr std::uint32_t kEfbWidth = 640, kEfbHeight = 528;
+// BP registers with side effects (BPMemory.h).
+constexpr std::uint8_t kBpDrawDone = 0x45, kBpToken = 0x47, kBpTokenInt = 0x48, kBpCopy = 0x52;
 
 std::string hex32(std::uint32_t value) {
     char b[11];
@@ -59,6 +53,16 @@ std::string hex8(unsigned value) {
     throw BusError(std::string(what) + " of the unmodeled " + block + " register at offset 0x" + b, base + offset);
 }
 
+// Runs a state or loader call; a GxError gets the command's address in its message.
+template <typename Fn>
+void with_address(std::uint32_t at, Fn&& fn) {
+    try {
+        fn();
+    } catch (const gx::GxError& e) {
+        throw gx::GxError(e.detail + " (the command at " + hex32(at) + ")", e.word_or_address);
+    }
+}
+
 std::uint32_t be16(const std::uint8_t* p) { return std::uint32_t{p[0]} << 8 | p[1]; }
 std::uint32_t be24(const std::uint8_t* p) { return std::uint32_t{p[0]} << 16 | std::uint32_t{p[1]} << 8 | p[2]; }
 std::uint32_t be32(const std::uint8_t* p) { return be16(p) << 16 | be16(p + 2); }
@@ -69,9 +73,7 @@ std::uint32_t next_block(std::uint32_t at, std::uint32_t base, std::uint32_t end
 }
 }  // namespace
 
-GxFifo::GxFifo(Pi& pi, std::span<std::uint8_t> mem1) : pi_(pi), mem1_(mem1) {
-    bp_[kBpMask] = kBpValueMask;  // Dolphin's BPInit
-}
+GxFifo::GxFifo(Pi& pi, std::span<std::uint8_t> mem1) : pi_(pi), mem1_(mem1), state_(mem1) {}
 
 // --- The write-gather pipe ---
 
@@ -178,11 +180,11 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
                 break;
             case 0x08:  // LOAD_CP_REG: register, value
                 if (left < 6) return;
-                load_cp_reg(p[1], be32(p + 2), here());
+                with_address(here(), [&] { state_.load_cp(p[1], be32(p + 2)); });
                 bytes = 6;
                 counted(GxCommand::LoadCpReg);
                 break;
-            case 0x10: {  // LOAD_XF_REG: count - 1 and address, then the words. Accepted, no effect.
+            case 0x10: {  // LOAD_XF_REG: count - 1 and address, then the words
                 if (left < 5) return;
                 const std::uint32_t word = be32(p + 1);
                 if ((word >> 16) >= 16) {
@@ -190,16 +192,23 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
                                        " (over 16 words) is not modeled",
                                    here());
                 }
-                bytes = 5 + 4 * std::size_t{(word >> 16) + 1};
+                const std::uint32_t words = (word >> 16) + 1;
+                bytes = 5 + 4 * std::size_t{words};
                 if (left < bytes) return;
+                std::array<std::uint32_t, 16> values{};
+                for (std::uint32_t i = 0; i < words; ++i) values[i] = be32(p + 5 + 4 * i);
+                with_address(here(), [&] {
+                    state_.load_xf(static_cast<std::uint16_t>(word), std::span(values).first(words));
+                });
                 counted(GxCommand::LoadXfReg);
                 break;
             }
             case 0x20:
             case 0x28:
             case 0x30:
-            case 0x38:  // LOAD_INDX_A..D: index, size, address. Accepted, no effect (XF matrices).
+            case 0x38:  // LOAD_INDX_A..D: index, size - 1 and XF address (from the XF arrays in MEM1)
                 if (left < 5) return;
+                with_address(here(), [&] { state_.load_indexed((op >> 3) & 3, be32(p + 1)); });
                 bytes = 5;
                 counted(GxCommand::LoadIndexed);
                 break;
@@ -232,7 +241,7 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
                 }
                 // A primitive: type in bits 3-6, VAT group in bits 0-2, then the vertex count.
                 if (left < 3) return;
-                const auto vertex_bytes = vertex_.vertex_size(op & 7u);
+                const auto vertex_bytes = state_.vertex_format().vertex_size(op & 7u);
                 if (!vertex_bytes) {
                     throw BusError("primitive " + hex8(op) + " at " + hex32(here()) + ": VAT group " +
                                        std::to_string(op & 7u) + " has a color format the hardware does not define",
@@ -241,6 +250,15 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
                 const std::uint32_t vertices = be16(p + 1);
                 bytes = 3 + std::size_t{vertices} * *vertex_bytes;
                 if (left < bytes) return;
+                if (draw_sink_) {
+                    std::vector<gx::LoadedVertex> loaded;
+                    with_address(here(), [&] {
+                        loaded = gx::load_vertices(state_, op & 7u, std::span(p + 3, bytes - 3),
+                                                   static_cast<std::uint16_t>(vertices), mem1_);
+                    });
+                    draw_sink_(static_cast<std::uint8_t>((op & 0x78) >> 3), static_cast<std::uint8_t>(op & 7u),
+                               std::move(loaded));
+                }
                 counted(GxCommand::Primitive);
                 ++counters_.primitives;
                 counters_.vertices += vertices;
@@ -271,32 +289,15 @@ void GxFifo::call_display_list(std::uint32_t pointer, std::uint32_t raw_size) {
     }
 }
 
-void GxFifo::load_cp_reg(std::uint8_t reg, std::uint32_t value, std::uint32_t at) {
-    // By the high nibble, as Dolphin's CPState::LoadCPReg (which also takes 0x51-0x5F as VCD_LO
-    // and 0x78-0x7F as VAT group reg & 7).
-    switch (reg & 0xF0) {
-        case 0x00:
-        case 0x10:
-        case 0x20: return;  // performance-metric commands (Dolphin's UNKNOWN_00/10/20): accepted, no effect
-        case 0x30:
-        case 0x40: return;  // MATINDEX_A/B: accepted, no effect (drawing only)
-        case 0x50: vertex_.vcd_lo = value; return;
-        case 0x60: vertex_.vcd_hi = value; return;
-        case 0x70: vertex_.vat_a[reg & 7u] = value; return;
-        case 0x80: vertex_.vat_b[reg & 7u] = value; return;
-        case 0x90: vertex_.vat_c[reg & 7u] = value; return;
-        case 0xA0:
-        case 0xB0: return;  // ARRAY_BASE/ARRAY_STRIDE: accepted, no effect (drawing only)
-        default: throw BusError("LOAD_CP_REG of the unknown CP register " + hex8(reg) + " at " + hex32(at), at);
-    }
+void GxFifo::load_bp_reg(std::uint8_t reg, std::uint32_t value, std::uint32_t at) {
+    // The state applies the BP mask (Dolphin's LoadBPReg) and stops on an unknown register.
+    with_address(at, [&] { state_.load_bp(std::uint32_t{reg} << 24 | value); });
+    const std::uint32_t stored = state_.bp(reg);
+    run_bp_effect(reg, stored, at);
+    if (bp_sink_ && gx::State::bp_has_side_effect(reg)) bp_sink_(std::uint32_t{reg} << 24 | stored);
 }
 
-void GxFifo::load_bp_reg(std::uint8_t reg, std::uint32_t value, std::uint32_t at) {
-    // Dolphin's LoadBPReg: the mask applies to this load, then goes back to all ones.
-    const std::uint32_t mask = bp_[kBpMask];
-    const std::uint32_t stored = (bp_[reg] & ~mask) | (value & mask);
-    if (reg != kBpMask) bp_[kBpMask] = kBpValueMask;
-    bp_[reg] = stored;
+void GxFifo::run_bp_effect(std::uint8_t reg, std::uint32_t stored, std::uint32_t at) {
     switch (reg) {
         case kBpDrawDone:
             if ((stored & 0xFF) != 0x02) {
@@ -321,42 +322,7 @@ void GxFifo::load_bp_reg(std::uint8_t reg, std::uint32_t value, std::uint32_t at
 }
 
 void GxFifo::efb_copy(std::uint32_t copy, std::uint32_t at) {
-    // Only a clearing copy to the XFB writes anything: the EFB is not drawn, so a copy that does
-    // not clear (or one to a texture) is accepted with no effect.
-    if (!(copy & kCopyToXfb) || !(copy & kCopyClear)) return;
-    const std::uint32_t top_left = bp_[kBpEfbTopLeft], size = bp_[kBpEfbSize];
-    const std::uint32_t x = top_left & 0x3FF, y = (top_left >> 10) & 0x3FF;
-    if (x >= kEfbWidth || y >= kEfbHeight) return;  // Dolphin copies nothing from outside the EFB
-    const std::uint32_t width = std::min(x + (size & 0x3FF) + 1, kEfbWidth) - x;
-    const std::uint32_t stride = bp_[kBpCopyStride] << 5;
-    if (stride == 0) return;  // Dolphin copies only with a stride
-    // Dolphin's XFB height: 1 + (height - 1) * yScale, in float, truncated.
-    const std::uint32_t y_scale_reg = bp_[kBpCopyYScale];
-    float y_scale;
-    if (copy & kCopyScaleInvert) {
-        if (y_scale_reg == 0) {
-            throw BusError("EFB copy at " + hex32(at) + " with scale_invert and a y scale of 0 is not modeled", at);
-        }
-        y_scale = 256.0f / static_cast<float>(y_scale_reg);
-    } else {
-        y_scale = static_cast<float>(y_scale_reg) / 256.0f;
-    }
-    const auto rows = static_cast<std::uint32_t>(1.0f + static_cast<float>((size >> 10) & 0x3FF) * y_scale);
-    const std::uint32_t dest = bp_[kBpCopyDest] << 5;
-    const std::uint32_t row_bytes = 2 * width;
-    if (std::uint64_t{dest} + std::uint64_t{rows - 1} * stride + row_bytes > mem1_.size()) {
-        throw BusError("EFB copy at " + hex32(at) + " to the XFB at " + hex32(dest) + " (" + std::to_string(rows) +
-                           " rows of " + std::to_string(row_bytes) + " bytes, stride " + std::to_string(stride) +
-                           ") runs past MEM1",
-                       dest);
-    }
-    const std::uint32_t ar = bp_[kBpClearAr], gb = bp_[kBpClearGb];
-    const Yuv c = rgb_to_yuv(static_cast<int>(ar & 0xFF), static_cast<int>((gb >> 8) & 0xFF), static_cast<int>(gb & 0xFF));
-    const std::uint8_t pattern[4] = {c.y, c.u, c.y, c.v};  // two pixels, 4:2:2
-    for (std::uint32_t row = 0; row < rows; ++row) {
-        std::uint8_t* out = mem1_.data() + dest + std::size_t{row} * stride;
-        for (std::uint32_t i = 0; i < row_bytes; ++i) out[i] = pattern[i & 3];
-    }
+    with_address(at, [&] { gx::efb_copy(state_, *backend_, mem1_, copy, at); });
 }
 
 // --- CP registers ---

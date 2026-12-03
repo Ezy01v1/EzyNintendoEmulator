@@ -8,6 +8,7 @@
 #include "gc/disc.hpp"
 #include "gc/dol.hpp"
 #include "gc/gekko/gekko.hpp"
+#include "gc/gx/gx_state.hpp"
 #include "gc/memory.hpp"
 
 // Sources for every value below (read on the web, nothing copied):
@@ -156,6 +157,13 @@ void hle_boot(Gekko& cpu, Memory& memory, Disc& disc, const HleBootOptions& opti
     // before it calls anything). Dolphin leaves the apploader's r1/r2/r13 here instead.
     cpu.set_gpr(1, 0x816FFFFC);
     cpu.set_pc(entry);
+}
+
+void hle_boot_gx(gx::State& state) {
+    // Post matrix rows 0x3D-0x3F (XF 0x5F4-0x5FF): 1.0 at columns 0, 1 and 2.
+    constexpr std::uint32_t kOne = 0x3F800000;  // 1.0f
+    const std::uint32_t rows[12] = {kOne, 0, 0, 0, 0, kOne, 0, 0, 0, 0, kOne, 0};
+    state.load_xf(0x5F4, rows);
 }
 
 }  // namespace ezy::gc

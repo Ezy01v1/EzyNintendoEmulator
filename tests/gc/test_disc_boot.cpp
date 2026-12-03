@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -12,10 +13,12 @@
 #include "gc/disc.hpp"
 #include "gc/dol.hpp"
 #include "gc/gekko/gekko.hpp"
+#include "gc/gx/gx_state.hpp"
 #include "gc/hle_boot.hpp"
 #include "gc/memory.hpp"
 
 using ezy::gc::BusError;
+namespace gx = ezy::gc::gx;
 using ezy::gc::Disc;
 using ezy::gc::Dol;
 using ezy::gc::Gekko;
@@ -286,6 +289,19 @@ TEST_CASE("hle_boot writes the boot time and refuses a PAL disc") {
         FAIL("expected the PAL disc to be refused");
     } catch (const std::runtime_error& e) {
         CHECK(std::string(e.what()).find("PAL") != std::string::npos);
+    }
+}
+
+TEST_CASE("hle_boot_gx sets the post-transform matrix the IPL leaves, rows 61-63 identity") {
+    // Dolphin's EmulatedBS2_GC: postMatrices[0x3d * 4 + 0] = [0x3e * 4 + 1] = [0x3f * 4 + 2] = 1.
+    gx::State s;
+    ezy::gc::hle_boot_gx(s);
+    CHECK(s.post_matrix(61) == std::array<float, 12>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0});
+    CHECK(s.xf(0x5F4) == 0x3F800000u);
+    CHECK(s.xf(0x5F9) == 0x3F800000u);
+    CHECK(s.xf(0x5FE) == 0x3F800000u);
+    for (std::uint16_t a = 0x500; a < 0x600; ++a) {
+        if (a != 0x5F4 && a != 0x5F9 && a != 0x5FE) CHECK(s.xf(a) == 0u);
     }
 }
 

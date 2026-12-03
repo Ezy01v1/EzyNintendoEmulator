@@ -4,7 +4,7 @@ Este archivo es la memoria compartida del proyecto entre PCs y cuentas de Claude
 **Claude: léelo al empezar cada sesión y actualízalo al terminar** (qué se hizo, qué quedó pendiente).
 Responder siempre en español; código, commits y PRs en inglés.
 
-_Última actualización: 2026-11-23_
+_Última actualización: 2026-12-02_
 
 > **Perfil actualizado y SHADE (2026-11-15): nuevo atajo descartado.**
 > Con rectángulos constantes ya activos: 8258 muestras, 0 errores de captura;
@@ -346,7 +346,7 @@ eferenciares-v148` (fuera del repo).
 - [ ] Más adelante: RDP en la GPU (estilo parallel-RDP con compute shaders).
 - Nota GameCube/Wii: necesitarán JIT y gráficos en la GPU desde el principio (diseñarlo así).
 
-## GameCube (en curso, rama `gc/base`)
+## GameCube (en curso, rama `gc/gx`)
 
 Diseño: `docs/superpowers/specs/2026-11-21-gamecube-base-design.md`. Subproyectos: 1 base y arranque →
 2 GX en la GPU del host → 3 audio (DSP y AI) → 4 JIT de Gekko → 5 tarjeta de memoria, más juegos, Wii.
@@ -357,10 +357,26 @@ Diseño: `docs/superpowers/specs/2026-11-21-gamecube-base-design.md`. Subproyect
   analógicos, sticks = stick y stick C; teclado como en N64 más C/V = X/Y). **MKDD llega a su bucle
   principal**: 600+ campos seguidos con datos en el FIFO y la interrupción del VI, sin paradas (registro:
   `docs/progress/2026-11-21-gamecube-mkdd-boot.md`). El DSP es un HLE del protocolo de correos del
-  microcódigo "Zelda" de JAudio (CRC 0x2FCDF1EC), sin mezclar audio. Falta la revisión final del subproyecto
-  y el PR a `main`.
-- [ ] **Subproyecto 2 (siguiente): GX en la GPU del host.** Hito: la pantalla de título de MKDD se ve. Hoy el
-  XFB es negro (la copia del EFB solo escribe el color de borrado). Necesita su propio diseño y plan.
+  microcódigo "Zelda" de JAudio (CRC 0x2FCDF1EC), sin mezclar audio. Fusionado en `main` mediante el PR #20.
+- [ ] **Subproyecto 2: GX en Direct3D 11.** Hito: la pantalla de título de MKDD se ve. Diseño y plan del
+  2026-11-24 en `docs/superpowers/`. Las tareas 1 y 2 completaron el estado GX, la carga de vértices,
+  el backend D3D11 y la copia del EFB al XFB. La tarea 3 incorpora transformación, iluminación,
+  texgen, primitivas, recorte y profundidad. En el campo 400 de MKDD se ven Lakitu y el
+  semáforo. La tarea 4 añadió texturas, paletas, caché y mipmaps. La tarea 5 añadió TEV,
+  prueba alfa, mezcla, niebla y formatos del EFB. La tarea 6 añadió las copias del EFB a
+  textura. **Tarea 7 hecha: MKDD llega a su pantalla de título en WARP** (campo ~3450, "PRESS
+  START" desde el ~3600), tras los logos, la pantalla de carga y la intro. Revisión final de la
+  rama hecha y corregida. Falta: **que el usuario confirme el título en `ezyemu` con la GPU
+  real** y fusionar `gc/gx` en `main`. Ver `docs/progress/2026-11-24-gamecube-mkdd-title.md`.
+- [ ] **Siguiente en GX: texturas indirectas** (BP 0x10 y las matrices indirectas). Si se deja el
+  título sin pulsar Start, la demo de carrera se detiene en el campo 4291 con `GxError` por ellas;
+  las carreras también las usan.
+- [ ] GX, rendimiento (junto con el JIT): la caché de texturas calcula el hash de toda la textura en
+  cada draw (invalidar por escrituras en MEM1), compilación síncrona de shaders, un draw por
+  primitiva, y las copias del EFB leen el área completa desde la GPU (codificar en la GPU).
+- [ ] GX, menores de la revisión final (en el registro del plan): CMPR de 3 colores con `(a + b) / 2`,
+  filtro de 3 filas también en la copia al XFB, cuantizar RGB565 en la copia al XFB, prioridad de
+  subtract en la mezcla, detalles de la Z-texture, comentarios viejos.
 - [ ] Subproyecto 3 (audio): mezclar de verdad en el HLE Zelda (VPB, AFC, reverberación) y reproducir el AI.
 - Ojo: `ezy_gc_tests` en Debug tarda ~75 s de su límite de 120 s en ctest (la prueba de tiempos del VI
   sola ~56 s); poco margen para más pruebas largas de MKDD.
@@ -972,3 +988,23 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
   post-transformación de XF en identidad; el modo 480p de MKDD hoy se detiene a propósito.
 - 2026-11-24 (3) — El usuario abrió MKDD en ezyemu: la ventana corre (~4 fps, pantalla negra, esperado) y no se cae. PR #20 abierto: `gc/base` → `main`. Siguiente: fusionar #20 y empezar el subproyecto 2 (GX en la GPU).
 - 2026-11-24 (4) — PR #20 fusionado en `main` (GameCube subproyecto 1). Rama `gc/base` borrada. Siguiente: subproyecto 2 (GX en la GPU → pantalla de título de MKDD), con diseño nuevo.
+- 2026-12-02 — En la tarea 3 de GameCube GX (`gc/gx`), el reemplazo Z-texture U24 con RGB uniforme permite que
+  el cuadrilátero inicial escriba la profundidad correcta. MKDD completó 400 campos en WARP y mostró
+  a Lakitu y el semáforo sin texturas. Sigue la decodificación, la caché y el muestreo de texturas (tarea 4).
+- 2026-12-02 — La tarea 4 de GameCube GX añade formatos de textura, TLUT, caché por contenido y muestreo
+  con mipmaps. MKDD completó 400 campos en WARP y ya muestra detalles de textura en Lakitu y el semáforo.
+  Sigue el combinador TEV de la tarea 5 para el color final.
+- 2026-12-02 — La tarea 5 de GameCube GX genera el pixel shader HLSL desde el TEV (aritmética entera
+  de Dolphin), con prueba alfa, mezcla de doble fuente, operaciones lógicas D3D11.1, RGBA6 con dither
+  y niebla. 13/13 suites Debug; Release limpio con /W4. MKDD completó 400 campos en WARP y ya muestra
+  a Lakitu, la nube y el semáforo con su color final. Sigue la tarea 6 (copias del EFB a textura).
+- 2026-12-02 (2) — La tarea 6 de GameCube GX porta a la CPU el codificador EFB-a-RAM de Dolphin: los 13
+  formatos de copia, filtro de copia, gamma, intensidad, media escala y copias de profundidad. 13/13
+  suites Debug; Release limpio con /W4. MKDD completó 400 campos en WARP sin errores. Sigue la tarea 7
+  (MKDD hasta la pantalla de título) y la revisión final de la rama.
+- 2026-12-02 (3) — GameCube GX, tarea 7: MKDD llega a su pantalla de título en WARP sin correcciones
+  nuevas (logos de Nintendo y Dolby, carga, intro en tiempo real, título con "PRESS START"). El runner
+  tiene `--screenshot-every N`. Revisión final de la rama: sin críticos; se añadió el motivo de un
+  dispositivo perdido en los errores de D3D11 y una prueba de culling con viewports reflejados; el
+  culling y `frame_to_field` siguen a Dolphin. 13/13 suites Debug; Release limpio con /W4. Sigue:
+  confirmar el título en ezyemu con la GPU real, fusionar en main, y texturas indirectas.
