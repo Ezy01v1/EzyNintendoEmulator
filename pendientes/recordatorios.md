@@ -4,7 +4,7 @@ Este archivo es la memoria compartida del proyecto entre PCs y cuentas de Claude
 **Claude: léelo al empezar cada sesión y actualízalo al terminar** (qué se hizo, qué quedó pendiente).
 Responder siempre en español; código, commits y PRs en inglés.
 
-_Última actualización: 2026-12-02_
+_Última actualización: 2026-12-06_
 
 > **Perfil actualizado y SHADE (2026-11-15): nuevo atajo descartado.**
 > Con rectángulos constantes ya activos: 8258 muestras, 0 errores de captura;
@@ -368,13 +368,13 @@ Diseño: `docs/superpowers/specs/2026-11-21-gamecube-base-design.md`. Subproyect
   START" desde el ~3600), tras los logos, la pantalla de carga y la intro. Revisión final de la
   rama hecha y corregida. Fusionado en `main` mediante el PR #21 (2026-12-02). Ver
   `docs/progress/2026-11-24-gamecube-mkdd-title.md`.
-- [ ] Confirmar la pantalla de título de MKDD en `ezyemu` con la GPU real (todo lo verificado fue en
-  WARP).
+- [x] Confirmar la pantalla de título de MKDD en `ezyemu` con la GPU real. La compilación Release
+  dibujó la intro y llegó a «PRESS START» con Direct3D 11 por hardware, a unos 3–4 campos/s.
 - [x] **GX: texturas indirectas** (rama `gc/indirect`, diseño y plan del 2026-12-02 en
   `docs/superpowers/`). BP 0x10-0x1F, matrices (0x06-0x0E), escalas (0x25/0x26), IREF (0x27), wrap,
   suma con la etapa anterior y bump alpha, como `WriteStage` de Dolphin, con pruebas WARP exactas. La
   demo de carrera de MKDD (Waluigi Stadium) corre y se dibuja hasta el campo 5400 sin paradas. Ver
-  `docs/progress/2026-12-02-gamecube-mkdd-indirect.md`. Falta: abrir el PR (el usuario) y fusionar.
+  `docs/progress/2026-12-02-gamecube-mkdd-indirect.md`. Falta integrar la rama en `main`.
 - [ ] Siguiente en GX: lo que pida MKDD más allá de la demo (pulsar Start: menús, selección y
   carreras de otras pistas). Probarlo en `ezyemu` con el mando o con una entrada grabada en el runner.
 - [ ] GX, rendimiento (junto con el JIT): la caché de texturas calcula el hash de toda la textura en
@@ -1026,3 +1026,6 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
   `docs/progress/2026-12-02-gamecube-mkdd-indirect.md`). 13/13 suites Debug; Release limpio con /W4 (hubo que borrar
   datos LTCG incrementales viejos de `ezy_gc_tests`). Commit local por pedido del usuario, sin push. Sigue: push y PR,
   menores de la revisión, y lo que pida MKDD después de pulsar Start.
+- 2026-12-06 — `ezyemu` Release en `gc/indirect` mostró la intro y «PRESS START» en la GPU real,
+  con unos 3–4 campos/s en la ventana. Las pulsaciones breves de Enter dejaron el título en pantalla.
+  Queda comprobar la transición con Start mantenido en el mando o Enter mantenido en el teclado.
