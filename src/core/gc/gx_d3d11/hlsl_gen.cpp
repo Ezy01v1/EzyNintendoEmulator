@@ -74,6 +74,55 @@ std::string compare(bool alpha, std::uint32_t combiner) {
     return (alpha ? "tevin_d.a + ((" : "tevin_d.rgb + ((") + test + ") ? " + result + " : " + zero + ")";
 }
 
+// WriteStage's indirect operation for TEV stage `n` (BP 0x10 + n in `cmd`): bump alpha, the
+// matrix offset, the wrap, add-previous and the s24 overflow, leaving the stage's coordinate in
+// tevcoord. `tc` is the stage's coordinate, already 0 when not below numtexgens.
+std::string indirect_stage(unsigned n, std::uint32_t cmd, unsigned tc, unsigned ind_stages) {
+    const std::string uv = "fixpoint_uv" + std::to_string(tc);
+    if (cmd == 0) return "    tevcoord = (" + uv + " << 8) >> 8;\n";  // no wrap, no offset
+    const unsigned bt = cmd & 3, fmt = cmd >> 2 & 3, bias = cmd >> 4 & 7, bs = cmd >> 7 & 3;
+    const unsigned matrix_index = cmd >> 9 & 3, matrix_id = cmd >> 11 & 3, sw = cmd >> 13 & 7, tw = cmd >> 16 & 7;
+    const bool add_prev = (cmd >> 20 & 1) != 0;
+    // A stage naming an indirect stage that does not exist gets no offset and no bump alpha
+    // (Dolphin's has_ind_stage); its wrap and add-previous still apply.
+    const bool has_ind_stage = bt < ind_stages;
+    const std::string ind = "iindtex" + std::to_string(bt), crd = "iindtevcrd" + std::to_string(n);
+    std::string o;
+    if (has_ind_stage && bs != 0) {
+        // The alpha bits above the format's offset bits; alphabump keeps its value otherwise
+        // (Dolphin's TODO: it is not reset).
+        static constexpr const char* kBumpShift[4] = {"0", "5", "4", "3"};
+        static constexpr char kField[3] = {'x', 'y', 'z'};
+        o += "    alphabump = (" + ind + "." + kField[bs - 1] + " << " + kBumpShift[fmt] + ") & 248;\n";
+    }
+    // matrix_id 3 is invalid (make_pixel_key throws); Dolphin then applies no offset.
+    if (has_ind_stage && matrix_index != 0 && matrix_id != 3) {
+        static constexpr const char* kFmtShift[4] = {"0", "3", "4", "5"};
+        static constexpr const char* kBiasField[8] = {"", "x", "y", "xy", "z", "xz", "yz", "xyz"};
+        o += "    int3 " + crd + " = " + ind + " >> " + kFmtShift[fmt] + ";\n";
+        if (bias != 0) o += "    " + crd + "." + kBiasField[bias] + " += " + (fmt == 0 ? "-128" : "1") + ";\n";
+        const std::string m0 = "ind_matrix[" + std::to_string(2 * (matrix_index - 1)) + "]";
+        const std::string m1 = "ind_matrix[" + std::to_string(2 * (matrix_index - 1) + 1) + "]";
+        if (matrix_id == 0) {
+            o += "    indtevtrans = int2(idot(" + m0 + ".xyz, " + crd + "), idot(" + m1 + ".xyz, " + crd + ")) >> 3;\n";
+        } else {
+            o += "    indtevtrans = int2(" + uv + " * " + crd + (matrix_id == 1 ? ".xx" : ".yy") + ") >> 8;\n";
+        }
+        o += "    if (" + m0 + ".w >= 0) indtevtrans >>= " + m0 + ".w; else indtevtrans <<= -" + m0 + ".w;\n";
+    } else {
+        o += "    indtevtrans = int2(0, 0);\n";
+    }
+    const auto wrap = [&](unsigned w, const char* c) -> std::string {
+        if (w == 0) return uv + "." + c;
+        if (w >= 6) return "0";  // ITW_0; 7 (invalid) behaves the same
+        return uv + "." + c + " & " + std::to_string(((256 >> (w - 1)) << 7) - 1);
+    };
+    o += "    wrappedcoord = int2(" + wrap(sw, "x") + ", " + wrap(tw, "y") + ");\n";
+    o += std::string("    tevcoord ") + (add_prev ? "+=" : "=") + " wrappedcoord + indtevtrans;\n";
+    o += "    tevcoord = (tevcoord << 8) >> 8;\n";
+    return o;
+}
+
 std::string alpha_compare(unsigned func, const char* ref) {
     static constexpr const char* kOps[8] = {"", " < ", " == ", " <= ", " > ", " != ", " >= ", ""};
     if (func == 0) return "false";
@@ -96,6 +145,8 @@ std::string generate_pixel_shader(const PixelShaderKey& key) {
     int4 fog_color;
     float4 fog_f;
     int4 fog_i;
+    int4 ind_scale[2];
+    int4 ind_matrix[6];
 };
 )";
     for (int i = 0; i < 8; ++i) {
@@ -105,6 +156,10 @@ std::string generate_pixel_shader(const PixelShaderKey& key) {
     o += R"(int4 sample_texture(Texture2D t, SamplerState s, int texmap, int2 uv) {
     float2 coords = float2(uv) / float2(texdims[texmap].xy * 128);
     return int4(round(255.0 * t.Sample(s, coords)));
+}
+int idot(int3 x, int3 y) {
+    int3 t = x * y;
+    return t.x + t.y + t.z;
 }
 struct PsIn {
     float4 pos : SV_Position;
@@ -122,12 +177,26 @@ struct PsIn {
     int4 rastemp = int4(0, 0, 0, 0), textemp = int4(0, 0, 0, 0), konsttemp = int4(0, 0, 0, 0);
     int3 comp16 = int3(1, 256, 0), comp24 = int3(1, 256, 65536);
     int4 tevin_a, tevin_b, tevin_c, tevin_d;
-    int2 tevcoord;
+    int2 tevcoord = int2(0, 0), wrappedcoord, tempcoord, indtevtrans;
+    int alphabump = 0;
 )";
     for (unsigned t = 0; t < key.texgens && t < 8; ++t) {
         const std::string n = std::to_string(t);
         o += "    int2 fixpoint_uv" + n + " = int2((i.tex" + n + ".z == 0.0 ? i.tex" + n + ".xy : i.tex" + n +
              ".xy / i.tex" + n + ".z) * float2(texdims[" + n + "].zw * 128));\n";
+    }
+    if (key.texgens == 0) o += "    int2 fixpoint_uv0 = int2(0, 0);\n";
+
+    // The indirect lookups (GeneratePixelShaderCode): each indirect stage in use reads its map
+    // at its coordinate scaled down by RAS1_SS0/1, as {alpha, blue, green}.
+    for (unsigned i = 0; i < key.ind_stages && i < key.indirect.size(); ++i) {
+        const IndirectStageKey& ind = key.indirect[i];
+        if (!ind.used) continue;
+        const std::string m = std::to_string(ind.texmap & 7);
+        o += "    tempcoord = fixpoint_uv" + std::to_string(ind.texcoord < key.texgens ? ind.texcoord : 0) +
+             " >> ind_scale[" + std::to_string(i / 2) + "]." + ((i & 1) != 0 ? "zw" : "xy") + ";\n";
+        o += "    int3 iindtex" + std::to_string(i) + " = sample_texture(tex" + m + ", samp" + m + ", " + m +
+             ", tempcoord).abg;\n";
     }
 
     for (unsigned n = 0; n < key.stages && n < key.stage.size(); ++n) {
@@ -138,16 +207,17 @@ struct PsIn {
         o += "\n    // TEV stage " + std::to_string(n) + "\n";
         const auto color_uses = [&](unsigned arg) { return ca == arg || cb == arg || cc_c == arg || cd == arg; };
         const auto alpha_uses = [&](unsigned arg) { return aa == arg || ab == arg || a_c == arg || ad == arg; };
+        o += indirect_stage(n, s.indirect, s.texcoord < key.texgens ? s.texcoord : 0, key.ind_stages);
         if (color_uses(10) || color_uses(11) || alpha_uses(5)) {
-            const char* ras = s.ras == 0 ? "int4(round(i.col0 * 255.0))" : s.ras == 1 ? "int4(round(i.col1 * 255.0))"
-                                                                                         : "int4(0, 0, 0, 0)";
+            const char* ras = s.ras == 0   ? "int4(round(i.col0 * 255.0))"
+                              : s.ras == 1 ? "int4(round(i.col1 * 255.0))"
+                              : s.ras == 5 ? "int4(alphabump, alphabump, alphabump, alphabump)"
+                              : s.ras == 6 ? "(int4(1, 1, 1, 1) * (alphabump | (alphabump >> 5)))"
+                                           : "int4(0, 0, 0, 0)";
             o += std::string("    rastemp = ") + ras + "." + swizzle(s.ras_swap) + ";\n";
         }
         if (s.texture && key.texgens != 0) {
             const std::string m = std::to_string(s.texmap & 7);
-            // No indirect stage: the coordinate unwrapped, then s24 overflow (WriteStage).
-            o += "    tevcoord = (fixpoint_uv" + std::to_string(s.texcoord < key.texgens ? s.texcoord : 0) +
-                 " << 8) >> 8;\n";
             o += "    textemp = sample_texture(tex" + m + ", samp" + m + ", " + m + ", tevcoord)." + swizzle(s.tex_swap) +
                  ";\n";
         } else if (key.texgens == 0) {

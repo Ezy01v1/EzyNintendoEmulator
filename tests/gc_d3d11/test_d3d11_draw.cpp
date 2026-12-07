@@ -155,6 +155,25 @@ TEST_CASE("WARP: a uniform Z texture writes the replacement depth") {
     CHECK(depth(*backend, 320, 264) == 0xBFFFFF);
 }
 
+TEST_CASE("WARP: an indirect map is bound and read at (0, 0) without texgens") {
+    auto backend = gx::make_d3d11_backend(true);
+    backend->clear(kAll, kGrey, 0xFFFFFF, true, true, true);
+    // An 8x4 I8 texture (one tile) at 0x200: texel (0, 0) is 0x9C, the others 0x11.
+    std::vector<std::uint8_t> mem(0x400, 0x11);
+    mem[0x200] = 0x9C;
+    gx::State s = setup(mem);
+    bp(s, 0x00, 1u << 16);                    // no texgens, one TEV stage, one indirect stage
+    bp(s, 0x89, 1u << 20 | 3u << 10 | 7u);    // map 1: 8x4 I8
+    bp(s, 0x95, 0x200 >> 5);
+    bp(s, 0x27, 1);                           // indirect stage 0: map 1, coordinate 0
+    bp(s, 0x10, 1u << 7);                     // TEV stage 0: bump alpha from S (alpha), ITF_8
+    bp(s, 0x28, 5u << 7);                     // raster channel 5: bump alpha, no texture
+    quad(*backend, s, -0.5f, kRed);
+    // Dolphin reads indirect stages at fixpoint_uv0 = (0, 0) with no texgens: 0x9C & 248.
+    CHECK((pixel(*backend, 320, 264) & 0xFFFFFF) == 0x989898u);
+    CHECK((pixel(*backend, 3, 500) & 0xFFFFFF) == 0x989898u);
+}
+
 TEST_CASE("WARP: scissor clips") {
     auto backend = gx::make_d3d11_backend(true);
     backend->clear(kAll, kGrey, 0xFFFFFF, true, true, true);

@@ -10,7 +10,7 @@ namespace ezy::gc::gx {
 
 namespace {
 
-constexpr std::uint8_t kBpGenMode = 0x00, kBpIndCmd = 0x10, kBpZMode = 0x40, kBpBlendMode = 0x41,
+constexpr std::uint8_t kBpGenMode = 0x00, kBpIndMtx = 0x06, kBpIndCmd = 0x10, kBpRas1Ss0 = 0x25, kBpIref = 0x27, kBpZMode = 0x40, kBpBlendMode = 0x41,
                        kBpConstantAlpha = 0x42, kBpZControl = 0x43, kBpTevColorEnv = 0xC0, kBpFogRange = 0xE8,
                        kBpFogA = 0xEE, kBpFogBMagnitude = 0xEF, kBpFogBShift = 0xF0, kBpFogC = 0xF1,
                        kBpFogColor = 0xF2, kBpAlphaCompare = 0xF3, kBpTevKSel = 0xF6;
@@ -76,6 +76,12 @@ std::size_t PixelShaderKey::hash() const noexcept {
         mix(std::uint64_t{s.texmap} | std::uint64_t{s.texcoord} << 8 | std::uint64_t{s.texture} << 16 |
             std::uint64_t{s.ras} << 24 | std::uint64_t{s.konst_color} << 32 | std::uint64_t{s.konst_alpha} << 40);
         mix(std::bit_cast<std::uint32_t>(s.ras_swap) | std::uint64_t{std::bit_cast<std::uint32_t>(s.tex_swap)} << 32);
+        mix(s.indirect);
+    }
+    mix(ind_stages);
+    for (unsigned i = 0; i < ind_stages && i < indirect.size(); ++i) {
+        mix(std::uint64_t{indirect[i].used} | std::uint64_t{indirect[i].texmap} << 8 |
+            std::uint64_t{indirect[i].texcoord} << 16);
     }
     mix(std::uint64_t{alpha_test} | std::uint64_t{alpha_comp0} << 8 | std::uint64_t{alpha_comp1} << 16 |
         std::uint64_t{alpha_logic} << 24 | std::uint64_t{early_z} << 32 | std::uint64_t{rgba6} << 40 |
@@ -90,20 +96,38 @@ PixelShaderKey make_pixel_key(const State& state) {
     if ((genmode >> 19 & 1) != 0) throw GxError("BP 0x00: z freeze is not implemented", kBpGenMode);
     key.texgens = static_cast<std::uint8_t>(genmode & 15);
     key.stages = static_cast<std::uint8_t>((genmode >> 10 & 15) + 1);
+    key.ind_stages = static_cast<std::uint8_t>(genmode >> 16 & 7);
 
+    unsigned indirect_used = 0;  // GetPixelShaderUid's nIndirectStagesUsed
     for (unsigned n = 0; n < key.stages; ++n) {
-        const auto ind = static_cast<std::uint8_t>(kBpIndCmd + n);
-        if ((state.bp(ind) & 0x1FFFFF) != 0) {
-            throw GxError("BP " + hex(ind) + ": indirect texturing (TEV stage " + std::to_string(n) + ") is not implemented",
-                          ind);
-        }
         TevStageKey& s = key.stage[n];
         s = TevStageKey{};
+        const auto ind = static_cast<std::uint8_t>(kBpIndCmd + n);
+        s.indirect = state.bp(ind) & 0x1FFFFF;
+        const unsigned bt = s.indirect & 3, bs = s.indirect >> 7 & 3;
+        const unsigned matrix_index = s.indirect >> 9 & 3, matrix_id = s.indirect >> 11 & 3;
+        const std::uint32_t order = state.tev_order(n);
+        // WriteStage's ASSERTs: matrix_id must be Indirect (0) with matrix_index Off, S, T or
+        // Indirect (0-2) when an existing indirect stage applies a matrix, and the dynamic S/T
+        // matrices need the stage's texture coordinate (has_tex_coord).
+        if (matrix_index == 0 && matrix_id != 0) {
+            throw GxError("BP " + hex(ind) + ": indirect matrix id " + std::to_string(matrix_id) +
+                              " without a matrix (TEV stage " + std::to_string(n) + ") is invalid",
+                          ind);
+        }
+        if (bt < key.ind_stages && matrix_index != 0 && matrix_id == 3) {
+            throw GxError("BP " + hex(ind) + ": indirect matrix id 3 (TEV stage " + std::to_string(n) + ") is invalid", ind);
+        }
+        if (bt < key.ind_stages && matrix_index != 0 && matrix_id != 0 && (order >> 3 & 7) >= key.texgens) {
+            throw GxError("BP " + hex(ind) + ": dynamic indirect matrix (TEV stage " + std::to_string(n) +
+                              ") without a texture coordinate is invalid",
+                          ind);
+        }
+        if (bs != 0 || matrix_index != 0) indirect_used |= 1u << bt;  // TevStageIndirect::IsActive
         const std::uint32_t cc = state.bp(static_cast<std::uint8_t>(kBpTevColorEnv + 2 * n)) & 0xFFFFFF;
         const std::uint32_t ac = state.bp(static_cast<std::uint8_t>(kBpTevColorEnv + 2 * n + 1)) & 0xFFFFFF;
         s.color = cc;
         s.alpha = ac & 0xFFFFF0;
-        const std::uint32_t order = state.tev_order(n);
 
         const auto color_uses = [cc](unsigned arg) {
             return (cc >> 12 & 15) == arg || (cc >> 8 & 15) == arg || (cc >> 4 & 15) == arg || (cc & 15) == arg;
@@ -113,19 +137,19 @@ PixelShaderKey make_pixel_key(const State& state) {
         };
         if (color_uses(kCRasColor) || color_uses(kCRasAlpha) || alpha_uses(kARasAlpha)) {
             const unsigned channel = order >> 7 & 7;
-            if (channel >= 2 && channel <= 6) {
+            if (channel >= 2 && channel <= 4) {
                 throw GxError("TEV stage " + std::to_string(n) + " reads raster channel " + std::to_string(channel) +
-                                  (channel >= 5 ? " (bump alpha, indirect texturing): not implemented" : ", which is invalid"),
+                                  ", which is invalid",
                               static_cast<std::uint32_t>(0x28 + n / 2));
             }
             s.ras = static_cast<std::uint8_t>(channel);
             s.ras_swap = swap_table(state, ac & 3);
         }
+        const unsigned coordinate = order >> 3 & 7;
+        s.texcoord = static_cast<std::uint8_t>(coordinate < key.texgens ? coordinate : 0);
         if ((order & 0x40) != 0 && key.texgens != 0) {
             s.texture = true;
             s.texmap = static_cast<std::uint8_t>(order & 7);
-            const unsigned coordinate = order >> 3 & 7;
-            s.texcoord = static_cast<std::uint8_t>(coordinate < key.texgens ? coordinate : 0);
             s.tex_swap = swap_table(state, ac >> 2 & 3);
         }
         if (color_uses(kCKonst) || alpha_uses(kAKonst)) {
@@ -133,6 +157,13 @@ PixelShaderKey make_pixel_key(const State& state) {
             s.konst_color = static_cast<std::uint8_t>(ksel >> ((n & 1) != 0 ? 14 : 4) & 31);
             s.konst_alpha = static_cast<std::uint8_t>(ksel >> ((n & 1) != 0 ? 19 : 9) & 31);
         }
+    }
+    const std::uint32_t iref = state.bp(kBpIref);
+    for (unsigned i = 0; i < key.ind_stages && i < key.indirect.size(); ++i) {
+        if ((indirect_used >> i & 1) == 0) continue;
+        const unsigned coordinate = iref >> (6 * i + 3) & 7;
+        key.indirect[i] = {true, static_cast<std::uint8_t>(iref >> (6 * i) & 7),
+                           static_cast<std::uint8_t>(coordinate < key.texgens ? coordinate : 0)};
     }
 
     const std::uint32_t zcontrol = state.bp(kBpZControl);
@@ -204,6 +235,21 @@ PixelConstants pixel_constants(const State& state) {
     }
     k.fog_int = {0, static_cast<std::int32_t>(state.bp(kBpFogBMagnitude) & 0xFFFFFF), 0,
                  static_cast<std::int32_t>(state.bp(kBpFogBShift) & 0xFFFFFF)};
+    for (unsigned i = 0; i < 2; ++i) {
+        const std::uint32_t ss = state.bp(static_cast<std::uint8_t>(kBpRas1Ss0 + i));
+        k.ind_scale[i] = {static_cast<std::int32_t>(ss & 15), static_cast<std::int32_t>(ss >> 4 & 15),
+                          static_cast<std::int32_t>(ss >> 8 & 15), static_cast<std::int32_t>(ss >> 12 & 15)};
+    }
+    const auto s11 = [](std::uint32_t v) { return static_cast<std::int32_t>(v << 21) >> 21; };
+    for (unsigned m = 0; m < 3; ++m) {
+        const std::uint32_t col_a = state.bp(static_cast<std::uint8_t>(kBpIndMtx + 3 * m));
+        const std::uint32_t col_b = state.bp(static_cast<std::uint8_t>(kBpIndMtx + 3 * m + 1));
+        const std::uint32_t col_c = state.bp(static_cast<std::uint8_t>(kBpIndMtx + 3 * m + 2));
+        // IND_MTXC keeps only bit 22 of the scale: the SDK writes bit 23, which the hardware ignores.
+        const auto shift = static_cast<std::int32_t>(17 - ((col_a >> 22 & 3) | (col_b >> 22 & 3) << 2 | (col_c >> 22 & 1) << 4));
+        k.ind_matrix[2 * m] = {s11(col_a & 0x7FF), s11(col_b & 0x7FF), s11(col_c & 0x7FF), shift};
+        k.ind_matrix[2 * m + 1] = {s11(col_a >> 11 & 0x7FF), s11(col_b >> 11 & 0x7FF), s11(col_c >> 11 & 0x7FF), shift};
+    }
     return k;
 }
 

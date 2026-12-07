@@ -98,7 +98,7 @@ struct ClearConstants {
     float pad[3];
 };
 
-static_assert(sizeof(PixelConstants) == 320, "PixelConstants must match the pixel shader's constant buffer");
+static_assert(sizeof(PixelConstants) == 448, "PixelConstants must match the pixel shader's constant buffer");
 
 D3D11_TEXTURE_ADDRESS_MODE address_mode(TextureWrap wrap) {
     switch (wrap) {
@@ -424,21 +424,26 @@ void D3d11Backend::draw(const DrawState& state, std::span<const ClipVertex> tria
         throw BackendError("draw: the pixel shader's logic-op output and the blend state's logic op disagree");
     }
 
-    // The textures the stages sample, by texture map.
+    // The textures the shader reads, by texture map: those the stages sample and those the
+    // indirect stages in use read.
     std::array<ID3D11ShaderResourceView*, 8> views{};
     std::array<ID3D11SamplerState*, 8> samplers{};
-    for (unsigned n = 0; n < state.pixel.stages && n < state.pixel.stage.size(); ++n) {
-        const TevStageKey& stage = state.pixel.stage[n];
-        if (!stage.texture || state.pixel.texgens == 0) continue;
-        const unsigned map = stage.texmap & 7u;
-        if (views[map]) continue;
+    const auto bind = [&](unsigned map, const std::string& reader) {
+        map &= 7u;
+        if (views[map]) return;
         const auto id = state.textures[map].id;
         if (id == 0 || id > textures_.size() || !textures_[id - 1]) {
-            throw BackendError("draw: TEV stage " + std::to_string(n) + " samples texture map " + std::to_string(map) +
-                               ", which has no texture");
+            throw BackendError("draw: " + reader + " samples texture map " + std::to_string(map) + ", which has no texture");
         }
         views[map] = textures_[id - 1].Get();
         samplers[map] = sampler_state(state.samplers[map]);
+    };
+    for (unsigned n = 0; n < state.pixel.stages && n < state.pixel.stage.size(); ++n) {
+        const TevStageKey& stage = state.pixel.stage[n];
+        if (stage.texture && state.pixel.texgens != 0) bind(stage.texmap, "TEV stage " + std::to_string(n));
+    }
+    for (unsigned i = 0; i < state.pixel.ind_stages && i < state.pixel.indirect.size(); ++i) {
+        if (state.pixel.indirect[i].used) bind(state.pixel.indirect[i].texmap, "indirect stage " + std::to_string(i));
     }
     ID3D11PixelShader* const ps = pixel_shader(state.pixel);
     ID3D11BlendState* const blend = blend_state(state.blend);

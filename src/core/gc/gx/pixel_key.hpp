@@ -27,11 +27,16 @@ class State;
 //     op 18 (or the comparison, GT/EQ), clamp 19, scale 20-21 (or the compare mode), dest 22-23.
 //   alpha: BP 0xC1 + 2n with the swap selections (bits 0-3) cleared: d 4-6, c 7-9, b 10-12,
 //     a 13-15, then as `color`.
-//   texture: the TEV order's enable bit and at least one texgen; texmap and texcoord then name
-//     the sampler and coordinate (a coordinate not below numtexgens reads coordinate 0, Dolphin's
-//     quirk).
-//   ras: the TEV order's colour channel, 0 = colour 0, 1 = colour 1, 7 = zero. Bump alpha (5,
-//     6) needs indirect texturing and 2-4 are invalid: make_pixel_key throws for them.
+//   texture: the TEV order's enable bit and at least one texgen; texmap then names the sampler.
+//   texcoord: the TEV order's coordinate, always recorded, because the indirect wrap and
+//     add-previous use it whether or not the stage samples (a coordinate not below numtexgens
+//     reads coordinate 0, Dolphin's quirk).
+//   ras: the TEV order's colour channel, 0 = colour 0, 1 = colour 1, 5 = bump alpha, 6 = bump
+//     alpha normalized, 7 = zero. 2-4 are invalid: make_pixel_key throws for them.
+//   indirect: BP 0x10 + n (21 bits, BPMemory.h TevStageIndirect): bt 0-1 (indirect stage), fmt
+//     2-3, bias 4-6, bs 7-8 (bump alpha), matrix_index 9-10, matrix_id 11-12, sw 13-15,
+//     tw 16-18, lb_utclod 19, fb_addprev 20. lb_utclod is accepted with no effect: as in
+//     Dolphin, the LOD comes from the final coordinates.
 //   konst_color/konst_alpha: KSEL selections (0-7 fractions of 255, 12-31 konst registers).
 //   ras_swap/tex_swap: the swap table (KSEL pairs) as source channel per output r, g, b, a.
 struct TevStageKey {
@@ -42,7 +47,16 @@ struct TevStageKey {
     std::uint8_t ras = 0;
     std::uint8_t konst_color = 0, konst_alpha = 0;
     std::array<std::uint8_t, 4> ras_swap{0, 1, 2, 3}, tex_swap{0, 1, 2, 3};
+    std::uint32_t indirect = 0;
     bool operator==(const TevStageKey&) const = default;
+};
+
+// An indirect stage some TEV stage in use reads (Dolphin's nIndirectStagesUsed): the texture
+// map and coordinate BP 0x27 (IREF) gives it.
+struct IndirectStageKey {
+    bool used = false;
+    std::uint8_t texmap = 0, texcoord = 0;
+    bool operator==(const IndirectStageKey&) const = default;
 };
 
 // Dolphin's AlphaTest::TestResult: the alpha test's outcome when it does not depend on alpha.
@@ -55,6 +69,10 @@ struct PixelShaderKey {
     std::uint8_t stages = 1;   // BP 0x00 bits 10-13, plus one
     std::uint8_t texgens = 0;  // BP 0x00 bits 0-3
     std::array<TevStageKey, 16> stage{};  // stages past `stages` keep their defaults
+    // BP 0x00 bits 16-18. indirect[i] for i < ind_stages: the stages a TEV stage in use reads
+    // (`used`, with bs or matrix_index set), their coordinate reading 0 when not below texgens.
+    std::uint8_t ind_stages = 0;
+    std::array<IndirectStageKey, 4> indirect{};
     // BP 0xF3: written when the result is Undetermined, or Fail with late depth (Dolphin's
     // GetPixelShaderUid). `early_z` (BP 0x43 bit 6 with the depth test on) then makes the
     // shader run after the depth test and update ([earlydepthstencil]): a discarded pixel still
@@ -88,6 +106,10 @@ struct PixelShaderKey {
 //   fog_color: BP 0xF2 r, g, b. fog_float: x = A (BP 0xEE), y = C (BP 0xF1), as Dolphin's
 //     FogParams::GetA/GetC (11-bit mantissa floats, the NaN case resolved). fog_int: y = B's
 //     magnitude (BP 0xEF), w = its shift (BP 0xF0).
+//   ind_scale: {ss0, ts0, ss1, ts1} of BP 0x25 (indirect stages 0, 1) and 0x26 (2, 3).
+//   ind_matrix: rows 2k = {ma, mc, me, 17 - scale} and 2k + 1 = {mb, md, mf, 17 - scale} of
+//     indirect matrix k (BP 0x06 + 3k, columns A, B, C; signed 11-bit entries; scale = bits
+//     22-23 of A and B and bit 22 of C, PixelShaderManager's I_INDTEXMTX).
 struct PixelConstants {
     std::array<std::array<std::int32_t, 4>, 4> colors{};
     std::array<std::array<std::int32_t, 4>, 4> konst{};
@@ -97,12 +119,16 @@ struct PixelConstants {
     std::array<std::int32_t, 4> fog_color{};
     std::array<float, 4> fog_float{};
     std::array<std::int32_t, 4> fog_int{0, 1, 0, 1};
+    std::array<std::array<std::int32_t, 4>, 2> ind_scale{};
+    std::array<std::array<std::int32_t, 4>, 6> ind_matrix{};
     bool operator==(const PixelConstants&) const = default;
 };
 
-// The key from the BP registers. Throws GxError (with the register) for what is not modelled:
-// indirect texturing (BP 0x10 + n not zero for a stage in use, or bump alpha as the raster
-// channel), the invalid raster channels 2-4, z freeze (BP 0x00 bit 19), fog range adjustment
+// The key from the BP registers. Throws GxError (with the register) for what is not modelled
+// or invalid: an indirect command (BP 0x10 + n, stage in use) with a matrix id but no matrix,
+// matrix id 3 on an existing indirect stage, or a dynamic S/T matrix on an existing indirect
+// stage whose TEV coordinate is not below numtexgens (Dolphin's ASSERTs in WriteStage), the invalid
+// raster channels 2-4, z freeze (BP 0x00 bit 19), fog range adjustment
 // (BP 0xE8 bit 10), and EFB pixel formats other than RGB8_Z24, RGBA6_Z24 and RGB565_Z16 (BP 0x43;
 // RGB565 draws as RGB8, as in Dolphin: its 5/6-bit rounding happens in the EFB copy).
 [[nodiscard]] PixelShaderKey make_pixel_key(const State& state);

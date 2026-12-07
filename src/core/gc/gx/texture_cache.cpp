@@ -106,18 +106,19 @@ TextureHandle TextureCache::get(const State& state, unsigned unit) {
 }
 
 void TextureCache::bind_draw_textures(const State& state, DrawState& draw) {
-    const auto genmode = state.bp(0x00);
-    const unsigned coordinates = genmode & 15;
-    if (coordinates == 0) return;
-    const unsigned stages = (genmode >> 10 & 15) + 1;
-    for (unsigned stage = 0; stage < stages; ++stage) {
-        const auto order = state.tev_order(stage);
-        if ((order & 0x40) == 0) continue;
-        const unsigned unit = order & 7;
+    const auto bind = [&](unsigned unit) {
+        unit &= 7;
         if (draw.textures[unit].id == 0) {
             draw.samplers[unit] = sampler(state, unit);
             draw.textures[unit] = get(state, unit);
         }
+    };
+    const PixelShaderKey& key = draw.pixel;
+    for (unsigned n = 0; n < key.stages && n < key.stage.size(); ++n) {
+        if (key.stage[n].texture) bind(key.stage[n].texmap);
+    }
+    for (unsigned i = 0; i < key.ind_stages && i < key.indirect.size(); ++i) {
+        if (key.indirect[i].used) bind(key.indirect[i].texmap);
     }
 }
 
