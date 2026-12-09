@@ -1034,3 +1034,20 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
   +5,1 % y +9,9 % en campos/s con la caché de texturas optimizada localmente. Las 40 capturas
   y los 80 registros de contadores por corrida coincidieron. Las dos suites de GameCube
   pasan. Siguiente candidato de rendimiento: el despacho de eventos.
+- 2026-12-09 (2) — Experimento de despacho de eventos en GameCube. Comprobar el límite
+  del scheduler antes de llamar a dispatch_events redujo el tramo 4560–4800 de Waluigi
+  Stadium de 85,68 s a 79,65 s (2,80 → 3,01 campos/s, +7,6 % en una pareja perfilada).
+  El bucle y el despacho pasaron del 14,74 % al 8,76 % de las muestras del hilo principal.
+  Cada corrida reprodujo las 40 capturas y los 80 registros de contadores de referencia.
+  Pasaron las dos suites de GameCube. El parche y los resultados están guardados localmente
+  en build/gc/dispatch-events-20261209/dispatch-events.patch y profile-comparison.csv.
+
+## Pendientes al retomar GameCube
+
+1. Confirmar el cambio de despacho con corridas alternadas sin perfilador en los campos
+   4560–4800. Comparar las capturas y los contadores. Mantener el parche experimental
+   separado hasta confirmar la mejora.
+2. Revisar y guardar en un commit propio la optimización local de la caché de texturas.
+   La lectura directa de MEM1 ya está en el commit local 7ff9235.
+3. Probar Start sostenido en ezyemu con la GPU real y verificar el paso del título a los
+   menús, la selección de pista y una carrera con control del jugador.
