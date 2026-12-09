@@ -1,6 +1,8 @@
 #include "gc/gekko/gekko.hpp"
 
+#include <bit>
 #include <cstdio>
+#include <cstring>
 
 #include "gc/gekko/gekko_ops.hpp"
 
@@ -84,7 +86,10 @@ const GekkoDecodeTables& gekko_decode_tables() {
     return tables;
 }
 
-Gekko::Gekko(CpuBus& bus) : bus_(bus), tables_(&gekko_decode_tables()) { reset(); }
+Gekko::Gekko(CpuBus& bus, std::span<const std::uint8_t> instruction_ram)
+    : bus_(bus), instruction_ram_(instruction_ram), tables_(&gekko_decode_tables()) {
+    reset();
+}
 
 void Gekko::reset() {
     s_ = GekkoState{};
@@ -129,7 +134,16 @@ int Gekko::step() {
     // whose fetch or access failed. The emulation stops there (the instruction may have
     // half-run: a split access, an lmw); nothing is undone. No cost unless something throws.
     try {
-        const std::uint32_t word = bus_.read32(paddr);
+        std::uint32_t word;
+        // Translation above still runs for every fetch. Use live MEM1 bytes so writes are
+        // immediately visible, and keep the bus path for addresses outside that span.
+        if (static_cast<std::uint64_t>(paddr) + sizeof(word) <= instruction_ram_.size()) {
+            std::memcpy(&word, instruction_ram_.data() + paddr, sizeof(word));
+            if constexpr (std::endian::native == std::endian::little)
+                word = (word >> 24) | ((word >> 8) & 0xFF00u) | ((word << 8) & 0xFF0000u) | (word << 24);
+        } else {
+            word = bus_.read32(paddr);
+        }
         s_.npc = s_.pc + 4;
         try {
             tables_->primary[word >> 26](*this, word);

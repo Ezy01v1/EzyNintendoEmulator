@@ -21,7 +21,7 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
     : backend_(std::move(backend)),
       texture_cache_(*backend_),
       disc_(std::move(disc)),
-      cpu_(memory_),
+      cpu_(memory_, memory_.mem1()),
       vi_(scheduler_, pi_),
       di_(scheduler_, pi_, memory_.mem1(), *disc_),
       si_(scheduler_, pi_),

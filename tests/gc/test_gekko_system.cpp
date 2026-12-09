@@ -4,6 +4,7 @@
 #include <initializer_list>
 #include <utility>
 
+#include "gc/memory.hpp"
 #include "ppc_asm.hpp"
 
 using namespace ppc;
@@ -574,4 +575,44 @@ TEST_CASE("the performance monitor SPRs are stored, and their user-level copies 
     f.run(1);
     CHECK(cpu.pc() == 0x700);  // program exception, privileged
     CHECK(cpu.spr(spr::kSrr1) == (kPr | Gekko::kProgramPrivileged));
+}
+
+TEST_CASE("direct instruction reads use live big-endian MEM1 after BAT translation") {
+    ezy::gc::Memory memory;
+    Gekko cpu(memory, memory.mem1());
+    constexpr std::uint32_t end = ezy::gc::Memory::kMem1Size - 4;
+    constexpr std::uint32_t pc = 0x80000000u | end;
+    boot_bats(cpu);
+    cpu.set_msr(kIr | kDr);
+    memory.write32(end, li(3, 0x1234));
+    cpu.set_pc(pc);
+    cpu.step();
+    CHECK(cpu.gpr(3) == 0x1234u);
+    CHECK(cpu.pc() == pc + 4);
+
+    memory.write32(end, li(3, 0x5678));
+    cpu.set_pc(pc);
+    cpu.step();
+    CHECK(cpu.gpr(3) == 0x5678u);
+
+    // The first word after RAM still goes through the bus with the executing PC attached.
+    try {
+        cpu.step();
+        FAIL_CHECK("Expected an unmapped instruction read to throw");
+    } catch (const ezy::gc::BusError& error) {
+        CHECK(error.pc == pc + 4);
+        CHECK(error.word_or_address == end + 4);
+    }
+}
+
+TEST_CASE("direct instruction reads outside MEM1 fall back to the bus") {
+    ezy::gc::Memory memory;
+    Gekko cpu(memory, memory.mem1());
+    cpu.set_msr(0);
+    cpu.set_spr(spr::kHid2, Gekko::kHid2Lce);
+    const auto address = ezy::gc::Memory::kLockedCacheBase;
+    memory.write32(address, li(3, 0x2345));
+    cpu.set_pc(address);
+    cpu.step();
+    CHECK(cpu.gpr(3) == 0x2345u);
 }

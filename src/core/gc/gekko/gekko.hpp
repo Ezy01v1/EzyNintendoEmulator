@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -168,7 +169,8 @@ public:
         Syscall = 0xC00,
     };
 
-    explicit Gekko(CpuBus& bus);
+    // The optional span is physical RAM starting at address zero, stable for the CPU's lifetime.
+    explicit Gekko(CpuBus& bus, std::span<const std::uint8_t> instruction_ram = {});
 
     // Power-on state: pc at the system reset vector 0xFFF00100, MSR[IP] set, the rest zero.
     void reset();
@@ -288,6 +290,7 @@ private:
     void locked_cache_dma();
 
     CpuBus& bus_;
+    std::span<const std::uint8_t> instruction_ram_;
     GekkoState s_;
     const GekkoDecodeTables* tables_;
 };

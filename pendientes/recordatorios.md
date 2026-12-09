@@ -4,7 +4,7 @@ Este archivo es la memoria compartida del proyecto entre PCs y cuentas de Claude
 **Claude: léelo al empezar cada sesión y actualízalo al terminar** (qué se hizo, qué quedó pendiente).
 Responder siempre en español; código, commits y PRs en inglés.
 
-_Última actualización: 2026-12-06_
+_Última actualización: 2026-12-09_
 
 > **Perfil actualizado y SHADE (2026-11-15): nuevo atajo descartado.**
 > Con rectángulos constantes ya activos: 8258 muestras, 0 errores de captura;
@@ -1029,3 +1029,8 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
 - 2026-12-06 — `ezyemu` Release en `gc/indirect` mostró la intro y «PRESS START» en la GPU real,
   con unos 3–4 campos/s en la ventana. Las pulsaciones breves de Enter dejaron el título en pantalla.
   Queda comprobar la transición con Start mantenido en el mando o Enter mantenido en el teclado.
+- 2026-12-09 — Gekko lee las instrucciones de MEM1 directamente tras traducir la dirección.
+  En Waluigi Stadium (campos 4560–4800), dos parejas de corridas sin perfilador dieron
+  +5,1 % y +9,9 % en campos/s con la caché de texturas optimizada localmente. Las 40 capturas
+  y los 80 registros de contadores por corrida coincidieron. Las dos suites de GameCube
+  pasan. Siguiente candidato de rendimiento: el despacho de eventos.
