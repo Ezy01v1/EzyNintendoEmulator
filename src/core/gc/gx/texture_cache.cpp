@@ -73,15 +73,19 @@ TextureHandle TextureCache::get(const State& state, unsigned unit) {
         tlut = static_cast<TlutFormat>(palette_reg >> 10);
         palette = state.palette((palette_reg & 0x3FF) * 256, count);
     }
-    const TextureKey key{address, image, palette_reg, content_hash(bytes, palette), levels};
+    // The byte comparison detects changes from every MEM1 writer, including DMA.
+    // Only a new backend texture needs a content hash.
     const auto cached = std::ranges::find_if(entries_, [&](const Entry& entry) {
-        return entry.key == key && std::ranges::equal(entry.bytes, bytes) && std::ranges::equal(entry.palette, palette);
+        return entry.key.address == address && entry.key.image == image && entry.key.palette == palette_reg &&
+               entry.key.levels == levels && std::ranges::equal(entry.bytes, bytes) &&
+               std::ranges::equal(entry.palette, palette);
     });
     if (cached != entries_.end()) {
         entries_.splice(entries_.begin(), entries_, cached);
         return entries_.front().handle;
     }
 
+    const TextureKey key{address, image, palette_reg, content_hash(bytes, palette), levels};
     auto decoded = decode_texture(format, width(image), height(image), bytes, palette, tlut);
     auto offset = texture_size(format, width(image), height(image));
     for (unsigned level = 1; level < levels; ++level) {

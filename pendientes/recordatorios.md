@@ -377,9 +377,11 @@ Diseño: `docs/superpowers/specs/2026-11-21-gamecube-base-design.md`. Subproyect
   `docs/progress/2026-12-02-gamecube-mkdd-indirect.md`. Falta integrar la rama en `main`.
 - [ ] Siguiente en GX: lo que pida MKDD más allá de la demo (pulsar Start: menús, selección y
   carreras de otras pistas). Probarlo en `ezyemu` con el mando o con una entrada grabada en el runner.
-- [ ] GX, rendimiento (junto con el JIT): la caché de texturas calcula el hash de toda la textura en
-  cada draw (invalidar por escrituras en MEM1), compilación síncrona de shaders, un draw por
-  primitiva, y las copias del EFB leen el área completa desde la GPU (codificar en la GPU).
+- [x] GX, caché de texturas: el hash se calcula al crear una textura. Las entradas existentes
+  se validan comparando los bytes de todos los niveles y la paleta.
+- [ ] GX, rendimiento (junto con el JIT): evaluar invalidación por escrituras en MEM1 para reducir
+  las comparaciones de la caché, compilación síncrona de shaders, un draw por primitiva y
+  codificación de las copias del EFB en la GPU.
 - [ ] GX, menores de la revisión final (en el registro del plan): CMPR de 3 colores con `(a + b) / 2`,
   filtro de 3 filas también en la copia al XFB, cuantizar RGB565 en la copia al XFB, prioridad de
   subtract en la mezcla, detalles de la Z-texture, comentarios viejos.
@@ -1048,9 +1050,10 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
   base más estable, Waluigi Stadium (4560–4800) pasó de 83,76 s a 77,90 s (+7,5 %
   en campos/s). La otra base tardó 106,16 s, frente a 78,35 s de la variante.
 
+- 2026-12-09 (4) — Guardada en su propio commit la optimización de la caché de texturas.
+  La revisión comprobó la comparación exacta de MEM1, los mipmaps y la TLUT cargada.
+
 ## Pendientes al retomar GameCube
 
-1. Revisar y guardar en un commit propio la optimización local de la caché de texturas.
-   La lectura directa de MEM1 ya está en el commit local 7ff9235.
-2. Probar Start sostenido en ezyemu con la GPU real y verificar el paso del título a los
+1. Probar Start sostenido en ezyemu con la GPU real y verificar el paso del título a los
    menús, la selección de pista y una carrera con control del jugador.
