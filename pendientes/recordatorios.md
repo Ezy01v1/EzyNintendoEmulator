@@ -375,8 +375,9 @@ Diseño: `docs/superpowers/specs/2026-11-21-gamecube-base-design.md`. Subproyect
   suma con la etapa anterior y bump alpha, como `WriteStage` de Dolphin, con pruebas WARP exactas. La
   demo de carrera de MKDD (Waluigi Stadium) corre y se dibuja hasta el campo 5400 sin paradas. Ver
   `docs/progress/2026-12-02-gamecube-mkdd-indirect.md`. Falta integrar la rama en `main`.
-- [ ] Siguiente en GX: lo que pida MKDD más allá de la demo (pulsar Start: menús, selección y
-  carreras de otras pistas). Probarlo en `ezyemu` con el mando o con una entrada grabada en el runner.
+- [x] MKDD en ezyemu con GPU real: Start abre el menú y permite elegir pista y conducir.
+  Verificado con el teclado del frontend en contrarreloj de Peach Beach.
+- [ ] Verificar Start, botones y ejes con un mando físico en ezyemu.
 - [x] GX, caché de texturas: el hash se calcula al crear una textura. Las entradas existentes
   se validan comparando los bytes de todos los niveles y la paleta.
 - [ ] GX, rendimiento (junto con el JIT): evaluar invalidación por escrituras en MEM1 para reducir
@@ -1053,7 +1054,17 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
 - 2026-12-09 (4) — Guardada en su propio commit la optimización de la caché de texturas.
   La revisión comprobó la comparación exacta de MEM1, los mipmaps y la TLUT cargada.
 
+- 2026-12-09 (5) — Prueba en ezyemu Release con Direct3D 11 y el controlador AMD.
+  Un Enter sostenido durante 90 campos abrió el aviso de tarjeta tras el título. Se
+  continuó sin guardar, se eligió un jugador y contrarreloj, y se seleccionó Peach Beach
+  con Mario, Luigi y el kart inicial. Se comprobó aceleración de 0 a 51 mph, dirección
+  a ambos lados, deceleración y pausa/reanudación con Start. La prueba llegó al campo
+  5982, todavía en la primera vuelta. Pasaron las dos suites de GameCube y la del frontend.
+  Una copia de prueba aplicó los comandos al mapeo de teclado del frontend durante un
+  número definido de campos. Comandos, capturas y registro en
+  build/gc/mkdd-interactive-20261209/run/.
+
 ## Pendientes al retomar GameCube
 
-1. Probar Start sostenido en ezyemu con la GPU real y verificar el paso del título a los
-   menús, la selección de pista y una carrera con control del jugador.
+1. Repetir el recorrido con un mando físico. Comprobar Start, A/B y el stick izquierdo
+   mediante SDL, y completar una vuelta de contrarreloj.
