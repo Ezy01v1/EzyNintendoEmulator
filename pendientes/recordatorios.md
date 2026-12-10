@@ -1042,12 +1042,15 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
   Pasaron las dos suites de GameCube. El parche y los resultados están guardados localmente
   en build/gc/dispatch-events-20261209/dispatch-events.patch y profile-comparison.csv.
 
+- 2026-12-09 (3) — Integrado en gc/indirect el despacho condicional de eventos.
+  Cuatro corridas alternadas sin perfilador reprodujeron las 40 capturas periódicas,
+  la captura final y los 80 registros de contadores por corrida. En la pareja con la
+  base más estable, Waluigi Stadium (4560–4800) pasó de 83,76 s a 77,90 s (+7,5 %
+  en campos/s). La otra base tardó 106,16 s, frente a 78,35 s de la variante.
+
 ## Pendientes al retomar GameCube
 
-1. Confirmar el cambio de despacho con corridas alternadas sin perfilador en los campos
-   4560–4800. Comparar las capturas y los contadores. Mantener el parche experimental
-   separado hasta confirmar la mejora.
-2. Revisar y guardar en un commit propio la optimización local de la caché de texturas.
+1. Revisar y guardar en un commit propio la optimización local de la caché de texturas.
    La lectura directa de MEM1 ya está en el commit local 7ff9235.
-3. Probar Start sostenido en ezyemu con la GPU real y verificar el paso del título a los
+2. Probar Start sostenido en ezyemu con la GPU real y verificar el paso del título a los
    menús, la selección de pista y una carrera con control del jugador.

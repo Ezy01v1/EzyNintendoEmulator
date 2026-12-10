@@ -52,12 +52,15 @@ public:
     // Earliest pending event time, or nullopt if nothing is scheduled.
     [[nodiscard]] std::optional<std::uint64_t> next_event_time() const;
 
+    // The bound can remain early after cancellation or rescheduling. A false result is exact.
+    [[nodiscard]] bool may_have_due() const { return now_ >= next_; }
+
     // Removes and returns the earliest event with when <= now(). Ties go to the lower
     // EventType, so the order is deterministic. Handlers should reschedule relative to
-    // Due::when (not now()) so lateness never accumulates. Called after every CPU instruction,
-    // so the common "nothing due" case is a single compare.
+    // Due::when (not now()) so lateness never accumulates. The fast check is a single compare,
+    // even when there are several pending events.
     [[nodiscard]] std::optional<Due> pop_due() {
-        if (now_ < next_) return std::nullopt;
+        if (!may_have_due()) return std::nullopt;
         return pop_due_slow();
     }
 

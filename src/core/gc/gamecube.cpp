@@ -90,10 +90,12 @@ void GameCube::step() {
         cpu_.advance_timebase(cycle_remainder_ / 12);
         cycle_remainder_ %= 12;
     }
-    try {
-        dispatch_events();
-    } catch (const BusError& e) {
-        throw BusError(e, cpu_.pc());  // an event handler's bus error gets the PC it happened at
+    if (scheduler_.may_have_due()) {
+        try {
+            dispatch_events();
+        } catch (const BusError& e) {
+            throw BusError(e, cpu_.pc());  // an event handler's bus error gets the PC it happened at
+        }
     }
 }
 
