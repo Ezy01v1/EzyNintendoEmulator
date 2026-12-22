@@ -1,0 +1,186 @@
+# GameCube · Rendimiento en Waluigi Stadium, 21 de diciembre de 2026
+
+La meta con filtro 8× requiere **47,95 campos/s** para el 80 % de velocidad y comprobar por separado que las imágenes distintas llegan cada 33,33 ms o menos. La mejor pasada de esta comparación tardó 40,41 ms por campo. Hay que recuperar **19,55 ms de media** y reducir los intervalos largos. Conservaría el hilo de dibujo y concentraría el trabajo de CPU en las transiciones entre bloques y las escrituras a GX.
+
+## Comparación con el mismo ejecutable
+
+Mario Kart Double Dash USA, demo automática, NTSC entrelazado, campos 4601–5250. Release x64 del lanzador, SHA-256 `72A9F03B01F739D4CC227DA3FEF1D2C632792223DCA066F112F8279D23B726F4`. Dos procesos consecutivos a prioridad inferior a la normal, primero con `--gc-dual-core` y después sin esa opción. Ambos usaron `--cpu-jit --gc-idle-skip --gc-anisotropic --gc-benchmark 4600 650`. En ambos cambiaron las 650 imágenes antes de la interfaz. El contador mide presentaciones de campos y diferencias de píxeles.
+
+| Modo de GX | Campos/s | Velocidad | Media | Mediana (ms) | p95 (ms) | p99 (ms) | Máx. (ms) | En 33,33 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Hilo de dibujo | 24,75 | 41,29 % | 40,41 ms | 39,34 | 51,39 | 67,80 | 113,39 | 33/650 |
+| Síncrono | 20,69 | 34,51 % | 48,34 ms | 48,93 | 57,76 | 65,65 | 84,92 | 0/650 |
+
+El hilo de dibujo aventajó al modo síncrono en los tres tramos de 250, 250 y 150 campos (24,41 / 24,82 / 25,22 frente a 19,71 / 22,22 / 20,05). En conjunto supuso 7,93 ms menos por campo y un 19,63 % más de rendimiento. Esa ventaja ya está incluida en la referencia de 40,41 ms. El p99 y el peor intervalo fueron mayores con dos hilos. Una pasada por modo deja abierta la causa de esos picos. El mismo ejecutable había dado 24,07 campos/s y p99 de 58,64 ms en `window49.log`.
+
+Las trazas locales están en `build/gc/gekko-speed/`, archivos `research49-dual.log` y `research49-single.log`. Los dos registros de error quedaron vacíos. La medición incluye SDL, el depurador y la comprobación de imágenes del benchmark. Para medir el coste de presentación, cronometrar por separado la conversión del XFB, la subida con SDL, el dibujo de interfaz y la presentación en el mismo proceso.
+
+## Dónde se va el trabajo de Gekko
+
+Diferencias de los contadores acumulados de `avx49.log` entre 4600 y 5250 divididas por 650, con traza de PC desactivada.
+
+| Por campo | Media |
+|---|---:|
+| Instrucciones contabilizadas | 8.108.100 |
+| Omitidas en esperas comprobadas | 4.869.315 |
+| Ejecutadas en cadenas JIT | 3.189.292 |
+| Pasos restantes, incluidos eventos de CPU | 49.493 |
+| Bloques contabilizados | 412.701 |
+| Bloques con 0 a 2 instrucciones retiradas | 77.152 |
+| Enlaces rápidos | 355.124 |
+
+El JIT ya cubre el **98,47 % de las instrucciones que quedan tras saltar esperas**. Es una proporción de trabajo emulado. El contador incluye operaciones que llaman a funciones C++ y bucles de mantenimiento de caché agrupados. Los 7,73 pasos nativos por bloque dan una idea de la frecuencia de despacho. El 18,69 % de los bloques retira como mucho dos instrucciones. La diferencia entre bloques y enlaces incluye entradas, bucles y salidas de distintos tipos. Un contador propio permitiría distinguir los fallos de tabla.
+
+Para explorar los tirones, dividí la carrera en 13 intervalos de 50 campos. Calculé el tiempo mediante las fechas de escritura de los BMP consecutivos de `wide46`, `thread47rel`, `cache48` y `avx49`, y promedié cada intervalo entre esas cuatro corridas. Entre 4951 y 5000 se observaron 34,75 ms por campo, 66.296 bloques cortos y 36.784 pasos restantes. Entre 5051 y 5100 se observaron 43,47 ms, 83.312 bloques cortos y 55.938 pasos restantes. Los registros individuales de GX también muestran 38.509 vértices en el campo 5000 y 66.897 en el 5100. La escena cambia junto con la carga de CPU. Estas muestras incluyen capturas e instrumentación y sirven para elegir dónde investigar. Para atribuir el p99 hacen falta tiempos por campo en la ventana.
+
+## Perfil simultáneo de CPU y GX
+
+Ejecuté `ezy_gc_runner` de Release, idéntico por SHA-256 a `avx49.exe`, con D3D11 por hardware, los mismos ajustes de emulación de dos hilos, `--trace 0 --fields 5250 --stats-every 100 --profile cpu.csv --profile-from 4601 --gx-profile-from 4601 --screenshot race.bmp --screenshot-every 50 --screenshot-from 4300 --dump-end`. En `build/gc/gekko-speed/research49/` están los datos. Frente a `avx49`, `gc_run_diff` confirmó los 53 registros, 20 BMP periódicos y el BMP final. También coincidieron los contadores JIT y las cinco líneas de estado final examinadas.
+
+| Tiempo medido en el productor | ms/campo | Qué incluye |
+|---|---:|---|
+| Cadenas JIT con trabajo | 20,95 | 34.985 cadenas por campo, unas 91 instrucciones por cadena, incluidas compilación, ejecución y avance de eventos |
+| Intentos JIT con cero instrucciones | 0,74 | 2.960 intentos por campo |
+| Pasos interpretados que completan una ráfaga | 14,32 | Incluyen 13,79 ms en el procesador de comandos GX |
+| Resto de instrucciones interpretadas en RAM | 3,09 | Incluyen escrituras que dejan una ráfaga parcial |
+| Interrupción o ejecución fuera de RAM | <0,01 | 14.782 pasos en el tramo completo |
+
+El perfilador añade trabajo al medir cada cadena y cada paso interpretado. Estos tiempos sirven para localizar costes dentro del runner. La velocidad de juego se mide en las pasadas de ventana. Las 2.478.593 ráfagas contabilizadas coinciden en número con las llamadas a `run_cp`. Dentro de este último se midieron 6,06 ms de copias, incluidos 4,30 ms de espera en `Map`. También se midieron 2,32 ms de lectura de vértices, 1,74 de texturas y 0,84 de encolado. Los 1,29 ms de vaciado de cola pueden solaparse con otros contadores. Sumar los tiempos inclusivos contaría trabajo dos veces.
+
+Los sitios de `stb` y `stw` que completaron alguna ráfaga reunieron **18.833.283 ejecuciones interpretadas**. En esos sitios, al excluir los pasos que completaron una ráfaga quedan 17.143.188 ejecuciones y 1,73 ms por campo. La dirección de instrucción identifica un candidato, y para conocer el destino de cada acceso hay que registrar su dirección de datos. El beneficio indirecto podría venir de mantener viva la cadena. El trío de direcciones 0x800C1F84, 0x800C1F88 y 0x800C1F8C se ejecutó 606.837 veces cada una. Sirve para verificar el perfil. El código debe optimizar la operación general.
+
+La primera medición dentro del JIT debería distinguir despachador, código traducido, llamadas auxiliares y compilación. Un ahorro hipotético de 5 ns por enlace rápido equivaldría a 1,78 ms por campo. Esta escala justifica investigar también las operaciones ejecutadas dentro de cada bloque.
+
+## Qué tendría que mejorar para alcanzar el 80 %
+
+El perfil histórico `avx49` sin ventana tardó 39,59 ms por campo. De ese tiempo, 14,33 ms transcurrieron en `run_cp` y 25,26 ms fuera, incluidos Gekko, planificación, otros dispositivos, capturas e instrumentación. Las 16 copias gráficas por campo consumieron 5,78 ms dentro de `run_cp`, con cuatro `Map` de textura y uno de XFB que sumaron 3,83 ms. El hilo de dibujo trabajó en paralelo. Sus 6,73 ms de transformación, 0,83 de ensamblaje y 3,42 de dibujo se solapan con el productor.
+
+| Escenario matemático sobre esa corrida | ms/campo | Velocidad NTSC |
+|---|---:|---:|
+| Perfil original | 39,59 | 42,1 % |
+| Ocultar las cinco esperas de lectura al completo | 35,76 | 46,7 % |
+| Reducir a la mitad todo el tiempo exterior a `run_cp` | 26,96 | 61,9 % |
+| Reducir a la mitad el tiempo exterior y ocultar las cinco esperas | 23,13 | 72,1 % |
+| Presupuesto para el 80 % | 20,85 | 80,0 % |
+
+Estos cálculos mantienen fijos los demás costes para mostrar la escala del problema. Si el tiempo exterior se redujera a 12,63 ms, quedarían **8,22 ms para el procesador gráfico y el resto de la presentación**. Incluso en ese escenario haría falta reducir unos 2,28 ms adicionales de `run_cp` después de ocultar las cinco esperas, más el coste de la ventana. Una CPU más rápida también puede empezar a esperar más al hilo de dibujo. Volver a medir tras cada cambio.
+
+## Experimentos en orden de prioridad
+
+### 1. Hacer menos trabajo por transición del JIT
+
+El [despachador](../../src/core/gc/gekko/gekko_dispatch.cpp) verifica en cada destino rápido la etiqueta, los requisitos, el plazo y los bytes de código. La dirección del sucesor anterior solo precarga datos. `probe38.log` registró un 85,28 % de repeticiones del último destino entre 16,16 millones de transiciones en una versión anterior. El ensayo `link38` añadió una consulta mediante función al final de cada bloque y quedó en 22,66 frente a 22,69 campos/s. Probaría una modificación distinta del código generado, con dos fases independientes.
+
+1. Clasificar las salidas en plazo agotado, bucle, etiqueta equivocada, requisitos, código cambiado y acceso fuera de RAM. Muestrear por separado el generador, el despachador y los auxiliares. Probar la continuación de un salto directo frecuente dentro de la misma página con una salida precisa en cada frontera. El generador ya conserva hasta dos continuaciones condicionales cortas. Evitar crecer innecesariamente en rutas poco frecuentes. [Seguimiento de saltos en Dolphin](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/PowerPC/Jit64/Jit_Branch.cpp)
+2. Medir si compensa validar por página. Reutilizar [CodePages](../../src/core/jit/code_pages.hpp), [BlockCache](../../src/core/jit/block_cache.hpp) y el patrón de [notificación de escrituras de N64](../../src/core/n64/cpu/cpu_bus.hpp). Al invalidar, retirar también las entradas del despacho rápido y los enlaces hacia el código afectado. Mantener el control de eventos, la traducción y las condiciones de entrada. [Enlace e invalidación en Dolphin](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/PowerPC/JitCommon/JitCache.cpp)
+
+Primero ejecutaría la detección por página en modo de comprobación junto a la comparación de bytes. Registrar cualquier caso de bytes distintos en una página considerada limpia. Cubrir accesos directos del intérprete, JIT, transferencias múltiples y cuantizadas, bus, DMA de DI, DSP, EXI y caché bloqueada, FIFO y destinos de copias EFB/XFB. El [backend x64](../../src/core/jit/x64_backend.cpp) consulta la página inicial en `note_ram_write`. Un par de ocho bytes que empieza en el desplazamiento 4092 también puede cambiar la siguiente. Incluir una prueba donde solo la segunda página contiene código. Comparar el coste añadido a todas las escrituras con el ahorro en los saltos.
+
+### 2. Reducir el coste de las salidas hacia GX
+
+En [GekkoJit::memory](../../src/core/gc/gekko/gekko_jit.cpp) el acceso rápido comprueba MEM1. Una escritura al puerto gráfico termina en el intérprete. [Memory::write_io](../../src/core/gc/memory.cpp) entrega los bytes a [GxFifo::write](../../src/core/gc/gx_fifo.cpp), que al reunir 32 bytes escribe memoria, actualiza los punteros y ejecuta el procesador de comandos. El patrón de optimizar escrituras conocidas al puerto también aparece en [Dolphin para x64](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/PowerPC/Jit64Common/EmuCodeBlock.cpp#L598-L613).
+
+- Contar por dirección de instrucción las escrituras que realmente llegan al puerto, el tamaño y cuántas completan una ráfaga. Distinguir el tiempo en el intérprete del tiempo en `run_cp`.
+- Probar primero `stb` y `stw` con traducción y permisos comprobados, cuando la escritura cabe en el espacio disponible y deja la tubería por debajo de 32 bytes. Mantener el mismo búfer y orden big-endian. La instrucción que alcance o cruce el límite vuelve por la ruta actual antes de escribir. Así conserva excepciones, cambios de punteros, interrupciones y efectos gráficos una sola vez.
+- Verificar acumulaciones de 31, 32 y 33 bytes, reinicio del FIFO, cambio de mapeo y salida por evento. Medir si se alargan las cadenas sin penalizar las escrituras normales a RAM. Una instrucción que completa una ráfaga puede incluir milisegundos de GX que seguirán siendo necesarios.
+
+### 3. Conservar más valores en registros
+
+El JIT materializa registros enteros modificados antes de comprobar accesos y saltos. Para las rutas frecuentes probar escrituras diferidas a la salida de error, aprovechando las operaciones por salida de la representación intermedia. Comprobar que cada salida parcial expone exactamente el prefijo retirado. En flotantes, distinguir llamadas de aritmética, `pack_single` y transferencias cuantizadas. La ruta de pares ya usa SSE2. El siguiente ensayo sería emitir directamente la conversión más frecuente y conservar valores entre operaciones compatibles, verificando signos, valores diminutos, NaN, FPSCR, registros solapados y cambios de GQR. [Transferencias por pares en Dolphin](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/Core/PowerPC/Jit64/Jit_LoadStorePaired.cpp)
+
+### 4. Quitar esperas gráficas del camino de la CPU
+
+- **Copias EFB y XFB.** Medir el intervalo entre emitir cada copia y el primer acceso al destino. Probar varias texturas de lectura en rotación cuando haya trabajo independiente entre ambos. Conservar el contenido en el momento de la copia antes de cualquier borrado. Resolver conflictos por filas, formato y paso de memoria ante lectura, escritura parcial, DMA, carga de texturas y presentación VI. El backend ya agrupa regiones y reutiliza lecturas. El ensayo anterior con espera activa empeoró el p95. [Copias diferidas de Dolphin](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/VideoCommon/TextureCacheBase.cpp#L2202-L2278) y [guía de rendimiento](https://dolphin-emu.org/docs/guides/performance-guide/)
+- **Tiempos reales de GPU.** Recoger marcas D3D11 con pares de consultas de tiempo dentro de un intervalo válido, leer resultados varios campos después y registrar por separado la espera de CPU en `Map`. Esto permite distinguir carga de GPU, dependencia inmediata y trabajo del controlador. [Consultas de Direct3D 11](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_query)
+- **Vértices y texturas.** Contar formatos VCD/VAT por vértice y alternancias. El [lector](../../src/core/gc/gx/vertex_loader.cpp) recuerda el último formato. Si hay alternancia repetida, probar una caché pequeña por descriptor y especializar el recorrido más frecuente. Conservar índices de descarte y última normal. Para texturas, medir bytes comparados y esperas al crear o reciclar recursos. La [cola](../../src/core/gc/gx/draw_queue.hpp) ya solapa transformación y dibujo. Antes de ampliar sus 16 posiciones, separar espera por cola llena y vaciados por copia, textura, token y fin de campo. [Gestión de lectores de vértices de Dolphin](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/VideoCommon/VertexLoaderManager.cpp#L213-L224)
+
+### 5. Encontrar el origen de los picos de más de 60 ms
+
+El [backend D3D11](../../src/core/gc/gx_d3d11/d3d11_backend.cpp) compila cada shader de píxel en el primer dibujo que usa su clave y lo conserva en memoria. Registrar por campo el número de claves nuevas y el tiempo de generación, compilación y creación. Si coincide con los picos, comparar con una segunda pasada usando bytecode precargado, con clave que incluya el código fuente generado, perfil de compilación y opciones. Si el coste aparece en la cola aunque las claves se repitan, seguir el trabajo que impide vaciarla. Los picos también deben comprobarse con la instrumentación apagada.
+
+## Criterio para incorporar un cambio
+
+Comparar una variable cada vez, en Release y orden A–B–B–A con el mismo filtro y prioridad, sin compilaciones simultáneas. Registrar tiempos por campo y las imágenes distintas, además del promedio, p95, p99 y máximo. Para los picos correlacionar compilaciones de bloques y shaders, fallos de textura, esperas de cola, copias, VI y SDL en el mismo campo. Repetir la validación en una carrera larga y otro circuito. Comprobar con [gc_run_diff](../../tools/gc_run_diff/README.md) los contadores y las imágenes, y con las pruebas de Gekko el estado de CPU en salidas parciales, interrupciones y código reescrito. Si cambia el backend compartido, comprobar también N64.
+
+## Fase 4 del JIT de GameCube
+
+Se generó código x64 para convertir los registros de punto flotante al escribir en MEM1. `stfs` usa una ruta separada para exponentes de 874 a 896. `psq_st` en formato flotante conserva el signo al reducir valores diminutos a cero y usa SSE2 cuando almacena ambos componentes. El JIT incrementa una sola vez la generación de cada página escrita, incluso al guardar ocho bytes dentro de la misma página.
+
+### Prueba aislada de escrituras
+
+Se compiló el mismo bucle con los fuentes anteriores y nuevos de Gekko y el backend x64. Cada bloque contiene ocho escrituras a la misma página y un salto de retorno. Se usaron operandos normales, validación de escrituras activa y orden A–B–B–A. Se descartó la primera ronda de cada proceso. La tabla muestra la mediana de diez rondas por versión, de unos 40 millones de escrituras cada una, incluido el coste del bucle.
+
+| Instrucción | Antes (ns) | Después (ns) | Reducción del tiempo |
+|---|---:|---:|---:|
+| `stfs` | 6,28 | 3,51 | 44,0 % |
+| `psq_st` de un componente | 6,19 | 3,11 | 49,8 % |
+| `psq_st` de dos componentes | 7,58 | 3,98 | 47,4 % |
+
+### Verificación
+
+- Las 13 suites principales pasaron en Release x64 con enlace completo. La nueva prueba diferencial cubre ambos signos de los 2048 exponentes de doble precisión, los tres formatos y el cruce entre dos páginas.
+- La demo sin ventana hasta el campo 5250 coincidió con las fases 1–3 en 53 filas de contadores, 20 capturas periódicas, la captura final y cinco líneas del estado final. El código generado pasó de 39.314.656 a 42.093.800 bytes (+7,1 %), sin vaciar la caché.
+- Con perfil de GX, el tiempo entre las capturas 4600 y 5250 dio aproximadamente 26,12 campos/s frente a 26,22 en la pasada histórica. Una pasada de cada versión en momentos distintos sirve como referencia aproximada.
+
+### Comparación en ventana
+
+Las dos primeras pasadas de la referencia con el mando conectado dieron 23,09 y 31,75 campos/s. Solo cambiaron 608 y 606 de las 650 imágenes. Se conservaron en `before1.log` y `before2.log`, fuera de la serie controlada. Para las cuatro mediciones siguientes se filtraron los mandos mediante la variable de SDL `SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT=0xFFFF/0xFFFF` solo en los procesos de prueba. Se mantuvieron la prioridad inferior a la normal y las opciones `--cpu-jit --gc-dual-core --gc-idle-skip --gc-anisotropic --gc-benchmark 4600 650`. Cada pasada comienza con un proceso nuevo.
+
+| Pasada | Campos/s | Velocidad | p50 ms | p95 ms | p99 ms | Máx. ms | Imágenes distintas | A tiempo (≤33,33 ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A1 · Fases 1–3 | 24,75 | 41,28 % | 40,04 | 47,53 | 62,23 | 75,00 | 650 | 32 |
+| B1 · Fase 4 | 24,65 | 41,12 % | 40,20 | 46,86 | 54,96 | 80,50 | 650 | 12 |
+| B2 · Fase 4 | 24,57 | 40,99 % | 40,11 | 49,01 | 63,23 | 114,04 | 650 | 24 |
+| A2 · Fases 1–3 | 24,22 | 40,40 % | 40,99 | 48,03 | 57,61 | 79,26 | 650 | 7 |
+
+Al dividir 1300 campos entre el tiempo total de cada versión, la referencia dio 24,48 campos/s (53,1106 s) y la fase 4 dio 24,61 campos/s (+0,54 %). La diferencia de 0,13 campos/s es menor que la variación de 0,53 entre las dos pasadas de referencia. La primera pareja favoreció a A y la segunda a B. Con estos datos la mejora global sigue sin confirmarse. Tampoco se observa una mejora consistente en los percentiles o en la entrega puntual (39 imágenes en A y 36 en B).
+
+Las dos pasadas de la fase 4 tardaron 52,8265 s en presentar 1300 campos (40,64 ms por campo). Los tramos de 250, 250 y 150 campos dieron 24,08 / 25,62 / 24,08 y 24,26 / 25,88 / 23,10 campos/s. Solo 36 de las 1300 imágenes llegaron en 33,33 ms o menos. El presupuesto medio para el 80 % es 20,85 ms y faltan 19,78 ms por campo. El siguiente experimento debería separar el coste de las transiciones de bloques y el de las esperas de GX en los mismos campos de la carrera.
+
+Los archivos locales están en `build/gc/gekko-speed/phase4/`. El ejecutable A tiene SHA-256 `60FCBC16C249A71F93566D20D2ED44A815FF1E1D9B4954EC6BE138A78606835A` y el B `62EC5234B421B03BC7A373DF1137ED8D6F214FC8AA1111073BBF4D2805F6F44D`. Los archivos `A1.log`, `B1.log`, `B2.log` y `A2.log` registran la presentación. La prueba aislada está en `stores.cpp`, con resultados en `old1.log`, `new1.log`, `new2.log` y `old2.log`.
+
+## Fase 5: copias gráficas asíncronas (experimental, `--gc-async-copies`)
+
+Una sonda que protegía las páginas de destino mostró, en los campos de carrera examinados (hasta el 4650), 16 copias por campo. La copia XFB y una RGB565 de 200×120 no tuvieron lectores antes de ser reemplazadas (sin contar la presentación, que el runner no hace). Tres copias a media escala (A8, RGB565 y profundidad RG8) las leyó la caché de texturas entre 0,1 y 1 ms después. Las once de profundidad de 2×2 ocupan menos de una página y la sonda no pudo observarlas.
+
+Con la opción activa la GPU calcula la copia, sus páginas de MEM1 quedan protegidas y el primer acceso a los datos escribe los bytes exactos. La caché de texturas puede usar la copia residente en GPU. Un acceso a datos vecinos en la misma página se ejecuta como paso único, hasta 32 por página y copia.
+
+### Exactitud
+
+Frente a la fase 4 coincidieron las 21 capturas, los contadores por campo y el estado final hasta el campo 5250. Las pruebas comparan texels, texturas y MEM1 con la ruta de CPU en WARP. La prueba manual `hardware deferred copies match the CPU` pasó en la RX 570.
+
+### Ventana, A–B–B–A con el mismo ejecutable
+
+SHA-256 `42811305B0C751AD808FDED6CE527DF00723BA6BF35361B7B91D5342B4CC7E59`. B añade `--gc-async-copies`. Mismas opciones, prioridad y filtro de mandos que en la fase 4.
+
+| Pasada | Campos/s | Velocidad | p50 ms | p95 ms | p99 ms | Máx. ms | En 33,33 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A1 síncrono | 20,73 | 34,58 % | 44,62 | 68,77 | 107,08 | 209,20 | 15/650 |
+| B1 asíncrono | 24,95 | 41,63 % | 38,42 | 53,85 | 74,33 | 168,36 | 87/650 |
+| B2 asíncrono | 23,36 | 38,97 % | 40,70 | 57,23 | 79,23 | 277,96 | 44/650 |
+| A2 síncrono | 24,52 | 40,90 % | 40,53 | 48,30 | 58,98 | 99,34 | 19/650 |
+
+En conjunto A dio 22,46 campos/s y B 24,13 (+7,4 %), pero las dos pasadas de A difieren en 3,79 campos/s, más que la diferencia entre modos. A2 supera a la media de B. **No se confirma una mejora.** Sin ventana, el tramo 4600–5250 duró 25 s en la fase 4 y 28 s con esta versión (una pasada de cada una, resolución de 1 s).
+
+### Por qué no se nota
+
+En la pasada sin ventana, `efb_copy` bajó de 6,55 a 0,43 ms por campo, pero aparecieron 2,27 ms de espera al leer copias tras un fallo de página. De 19.635 copias, 14.443 acabaron en MEM1. Hubo 205.793 fallos de página, 200.010 de ellos junto a una copia y no en ella: son datos del juego que comparten la primera o la última página. Un registro de los accesos en el inicio de la carrera, antes del paso único, no mostró ninguno dentro de los bytes copiados. El siguiente cambio tiene que evitar proteger esas páginas compartidas.
+
+### Segunda versión: bordes sin proteger (2026-12-22)
+
+Las copias que contienen al menos una página completa solo protegen sus páginas interiores. Los bordes, que comparten página con datos del juego, se escriben con el resto o en el segundo fin de campo. Un byte del borde que haya cambiado desde la copia se conserva. La caché de texturas y el VI piden el rango exacto antes de leer. **Límite conocido:** hasta entonces, una lectura del juego, un DMA o una lectura de vértices en esos bordes ve los bytes anteriores. Las copias menores de una página siguen protegidas por completo.
+
+Sin ventana coincidieron con la fase 4 las 21 capturas, los contadores y el estado final hasta el campo 5250. El tramo 4600–5250 duró 20 s frente a 25 s. `run_cp` pasó de 15,51 a 7,28 ms por campo, y las esperas de lectura de 4,42 a 1,11. En toda la pasada, 5.045 texturas salieron de la GPU (antes 1.731) y 10.660 copias llegaron a MEM1 (antes 14.443).
+
+En ventana, A–B–B–A con el mismo ejecutable, SHA-256 `28B6A84B97E54FFD47978B1CE54EA5449EC254AA873666866571E7E147BA1E1C`:
+
+| Pasada | Campos/s | Velocidad | p50 ms | p95 ms | p99 ms | Máx. ms | En 33,33 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A1 síncrono | 25,14 | 41,94 % | 38,53 | 52,36 | 67,17 | 189,78 | 79/650 |
+| B1 asíncrono | 28,75 | 47,96 % | 34,62 | 41,55 | 48,90 | 73,92 | 245/650 |
+| B2 asíncrono | 29,61 | 49,40 % | 33,34 | 41,58 | 49,57 | 72,20 | 322/650 |
+| A2 síncrono | 26,92 | 44,91 % | 37,29 | 44,53 | 52,36 | 77,86 | 148/650 |
+
+En conjunto, 26,00 → 29,17 campos/s (+12,2 %), de 38,46 a 34,28 ms por campo. Las dos pasadas B superan a las dos A en los tres tramos y en todos los percentiles. Para el 80 % faltan 13,4 ms por campo. Solo se probó esta demo.
+
+**Compilación.** Con LTCG incremental `ezy_gc_tests` falló en seis comprobaciones ajenas al cambio. Con el mismo código, tras borrar los `.iobj`/`.ipdb` y enlazar con `_LINK_=/LTCG`, pasaron las 13 suites. Medir solo con enlaces completos.

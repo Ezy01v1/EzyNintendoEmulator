@@ -192,6 +192,7 @@ void Dsp::start_aram_dma() {
     const std::uint32_t in_aram = ar_ar_ < kAramSize ? std::min(count, kAramSize - ar_ar_) : 0;
     std::uint8_t* const main = mem1_.data() + ar_mm_;
     if (ar_count_ & kToMainMemory) {
+        writes_.note(ar_mm_, count);
         if (in_aram) std::copy_n(aram_.data() + ar_ar_, in_aram, main);
         std::fill_n(main + in_aram, count - in_aram, std::uint8_t{0});
     } else if (in_aram) {

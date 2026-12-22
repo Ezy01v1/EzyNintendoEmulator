@@ -577,6 +577,48 @@ TEST_CASE("the performance monitor SPRs are stored, and their user-level copies 
     CHECK(cpu.spr(spr::kSrr1) == (kPr | Gekko::kProgramPrivileged));
 }
 
+TEST_CASE("Fastmem uses live big-endian data only within the mapped span and respects DBAT writes") {
+    FlatBus bus;
+    std::array<std::uint8_t, 16> direct{};
+    Gekko cpu(bus);
+    cpu.set_fastmem(direct);
+    boot_bats(cpu);
+    cpu.set_msr(kIr | kDr | Gekko::kMsrFp);
+    cpu.set_pc(0x80003000u);
+    cpu.set_gpr(4, 0x80000000u);
+    cpu.set_gpr(3, 0xABCD1234);
+    std::uint32_t at = 0x3000;
+    for (auto word : {stw(3, 0, 4), lbz(5, 0, 4), lhz(6, 2, 4), stw(3, 5, 4),
+                      lwz(7, 5, 4), stfd(1, 8, 4), lfd(2, 8, 4), lwz(8, 16, 4), stw(3, 0, 4)}) {
+        bus.write32(at, word);
+        at += 4;
+    }
+    cpu.set_ps(1, -2.0, 0.0);
+    bus.write32(16, 0xA0B0C0D0);
+    cpu.step();
+    CHECK(direct[0] == 0xAB);
+    CHECK(direct[3] == 0x34);
+    CHECK(bus.read32(0) == 0);
+    direct[0] = 0xFE;
+    for (int i = 0; i < 7; ++i) cpu.step();
+    CHECK(cpu.gpr(5) == 0xFE);
+    CHECK(cpu.gpr(6) == 0x1234);
+    CHECK(cpu.gpr(7) == 0xABCD1234);
+    CHECK(cpu.ps0(2) == -2.0);
+    CHECK(direct[8] == 0xC0);
+    CHECK(cpu.gpr(8) == 0xA0B0C0D0);
+    cpu.set_fastmem({});
+    cpu.step();
+    CHECK(bus.read32(0) == 0xABCD1234);
+    CHECK(direct[0] == 0xFE);
+    cpu.set_fastmem(direct);
+    cpu.set_pc(0x80003020u);
+    cpu.set_spr(spr::kDbat0l, 1); // now read-only
+    cpu.step();
+    CHECK(cpu.pc() == 0x300);
+    CHECK(direct[0] == 0xFE);
+}
+
 TEST_CASE("direct instruction reads use live big-endian MEM1 after BAT translation") {
     ezy::gc::Memory memory;
     Gekko cpu(memory, memory.mem1());

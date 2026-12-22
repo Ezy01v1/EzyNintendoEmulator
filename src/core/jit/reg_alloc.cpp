@@ -10,7 +10,7 @@ namespace {
 // The exit a jump op leaves through, or kNever.
 std::uint32_t jump_target(const Inst& inst) {
     switch (inst.op) {
-        case Op::ExitIf: case Op::Exit: return static_cast<std::uint32_t>(inst.imm);
+        case Op::GuardRam: case Op::ExitIf: case Op::Exit: return static_cast<std::uint32_t>(inst.imm);
         case Op::Barrier: return static_cast<std::uint32_t>(inst.imm >> Inst::kBarrierExitShift);
         default: return kNever;
     }

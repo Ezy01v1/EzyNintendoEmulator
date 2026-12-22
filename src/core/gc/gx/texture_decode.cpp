@@ -2,6 +2,9 @@
 
 #include <array>
 #include <numeric>
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 #include "gc/gx/gx_state.hpp"
 
@@ -116,6 +119,39 @@ std::vector<std::uint32_t> decode_texture(TextureFormat format, int width, int h
     const std::uint8_t* bytes = data.data();
     for (int top = 0; top < height; top += tile.height) {
         for (int left = 0; left < width; left += tile.width, bytes += tile.bytes) {
+#if defined(_M_X64) || defined(__SSE2__)
+            if (format == TextureFormat::IA8 && left + 4 <= width && top + 4 <= height) {
+                for (int y = 0; y < 4; ++y) {
+                    const auto ai = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(bytes + 8 * y));
+                    const auto intensity = _mm_srli_epi16(ai, 8);
+                    const auto ia = _mm_or_si128(intensity, _mm_slli_epi16(ai, 8));
+                    const auto pixels = _mm_unpacklo_epi16(_mm_or_si128(intensity, _mm_slli_epi16(intensity, 8)), ia);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data() + (top + y) * width + left), pixels);
+                }
+                continue;
+            }
+            if (format == TextureFormat::I8 && left + 8 <= width && top + 4 <= height) {
+                for (int y = 0; y < 4; ++y) {
+                    const auto i = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(bytes + 8 * y));
+                    const auto ii = _mm_unpacklo_epi8(i, i);
+                    auto* dst = reinterpret_cast<__m128i*>(out.data() + (top + y) * width + left);
+                    _mm_storeu_si128(dst, _mm_unpacklo_epi16(ii, ii));
+                    _mm_storeu_si128(dst + 1, _mm_unpackhi_epi16(ii, ii));
+                }
+                continue;
+            }
+            if (format == TextureFormat::RGBA8 && left + 4 <= width && top + 4 <= height) {
+                for (int y = 0; y < 4; ++y) {
+                    const auto* row = bytes + y * 8;
+                    const auto ar = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row));
+                    const auto gb = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row + 32));
+                    const auto argb = _mm_unpacklo_epi16(ar, gb);
+                    const auto rgba = _mm_or_si128(_mm_srli_epi32(argb, 8), _mm_slli_epi32(argb, 24));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data() + (top + y) * width + left), rgba);
+                }
+                continue;
+            }
+#endif
             if (format == TextureFormat::CMPR) {
                 for (int block = 0; block < 4; ++block) {
                     const auto* src = bytes + block * 8;

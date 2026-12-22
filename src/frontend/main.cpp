@@ -5,12 +5,14 @@
 #include <imgui_impl_sdlrenderer3.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <vector>
@@ -46,12 +48,17 @@ std::optional<std::vector<std::uint8_t>> read_file(const char* path) {
 struct Options {
     ezy::frontend::GameBoySettings gb;
     bool n64_gfx_hle = false;
-    bool n64_cpu_jit = false;
+    bool cpu_jit = false;
+    bool gc_idle_skip = true;
+    bool threaded_gx = false;
+    bool async_copies = false;
+    bool gc_anisotropic = false;
+    unsigned warmup = 0, benchmark = 0;
     bool n64_vi_raw = false;
 };
 
 // Options after the ROM path. Game Boy: --model auto|dmg|cgb, --boot-rom <file>,
-// --no-color-correction. N64: --gfx-hle, --cpu-jit, --vi-raw. Returns nullopt (after printing why) on a bad option.
+// --no-color-correction. N64: --gfx-hle, --vi-raw. N64/GameCube: --cpu-jit. GameCube: --[no-]gc-idle-skip.
 std::optional<Options> parse_options(int argc, char* argv[]) {
     Options options;
     auto& settings = options.gb;
@@ -60,7 +67,27 @@ std::optional<Options> parse_options(int argc, char* argv[]) {
         if (arg == "--gfx-hle") {
             options.n64_gfx_hle = true;
         } else if (arg == "--cpu-jit") {
-            options.n64_cpu_jit = true;
+            options.cpu_jit = true;
+        } else if (arg == "--gc-benchmark" && i + 2 < argc) {
+            const auto number = [](const std::string& text, unsigned& value) {
+                const auto* end = text.data() + text.size();
+                const auto parsed = std::from_chars(text.data(), end, value);
+                return parsed.ec == std::errc{} && parsed.ptr == end;
+            };
+            if (!number(argv[++i], options.warmup) || !number(argv[++i], options.benchmark) || !options.benchmark) {
+                std::cerr << "Expected --gc-benchmark <warmup fields> <measured fields>\n";
+                return std::nullopt;
+            }
+        } else if (arg == "--gc-anisotropic") {
+            options.gc_anisotropic = true;
+        } else if (arg == "--gc-async-copies") {
+            options.async_copies = true;
+        } else if (arg == "--gc-dual-core") {
+            options.threaded_gx = true;
+        } else if (arg == "--gc-idle-skip") {
+            options.gc_idle_skip = true;
+        } else if (arg == "--no-gc-idle-skip") {
+            options.gc_idle_skip = false;
         } else if (arg == "--vi-raw") {
             options.n64_vi_raw = true;
         } else if (arg == "--model" && i + 1 < argc) {
@@ -109,7 +136,7 @@ std::unique_ptr<System> create_system(const char* path, std::span<const std::uin
     }
     if (ext == ".z64" || ext == ".v64" || ext == ".n64") {
         return ezy::frontend::N64System::create(rom, std::filesystem::path(path), options.n64_gfx_hle,
-                                                 options.n64_cpu_jit, options.n64_vi_raw);
+                                                 options.cpu_jit, options.n64_vi_raw);
     }
     if (ext == ".gb" || ext == ".gbc") {
         return ezy::frontend::GameBoySystem::create(rom, std::filesystem::path(path).replace_extension(".sav"),
@@ -139,7 +166,12 @@ int main(int argc, char* argv[]) {
                      "  --boot-rom <file>       run a real CGB boot ROM dump (2304 bytes)\n"
                      "  --no-color-correction   show raw CGB colours\n"
                      "  --gfx-hle               N64: run F3DEX 0.95 graphics in C++ (experimental)\n"
-                     "  --cpu-jit               N64: run the CPU through the JIT (experimental)\n"
+                     "  --cpu-jit               N64/GameCube: enable the experimental CPU JIT\n"
+                     "  --gc-anisotropic         GameCube: use 8x anisotropic filtering on linear textures\n"
+                     "  --gc-async-copies        GameCube: keep EFB copies on the GPU until the game reads them (experimental)\n"
+                     "  --gc-dual-core           GameCube: run vertex transforms and drawing on a worker thread\n"
+                     "  --gc-benchmark N M       GameCube: time M field presentations after N warmup fields, then exit\n"
+                     "  --[no-]gc-idle-skip     GameCube: skip validated polling loops (default on)\n"
                      "  --vi-raw                N64: show the raw framebuffer instead of the VI's filtered\n"
                      "                          output (antialias, divot, gamma at 640x480)\n";
         return 1;
@@ -148,8 +180,14 @@ int main(int argc, char* argv[]) {
     auto options = parse_options(argc, argv);
     if (!options) return 1;
     std::unique_ptr<System> system;
-    if (is_disc_image(lower_extension(argv[1]))) {
-        system = ezy::frontend::GameCubeSystem::create(argv[1]);
+    const bool gamecube = is_disc_image(lower_extension(argv[1]));
+    if (options->benchmark && !gamecube) {
+        std::cerr << "--gc-benchmark requires a GameCube disc\n";
+        return 1;
+    }
+    if (gamecube) {
+        system = ezy::frontend::GameCubeSystem::create(argv[1], options->cpu_jit, options->gc_idle_skip, options->threaded_gx,
+                                                        options->gc_anisotropic, options->async_copies);
     } else if (const auto rom = read_file(argv[1])) {
         system = create_system(argv[1], *rom, std::move(*options));
     }
@@ -176,15 +214,17 @@ int main(int argc, char* argv[]) {
     // to two refreshes (a 21 ms N64 frame became 33 ms, 30 fps). The loop paces itself.
     SDL_SetRenderVSync(renderer, 0);
 
-    SDL_Texture* texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
-                                             system->screen_width(), system->screen_height());
-    SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_NEAREST);
+    SDL_Texture* texture = nullptr;
+    int texture_width = 0, texture_height = 0;
+    const bool filtered = gamecube && options->gc_anisotropic;
+    bool video_error = false;
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGui::StyleColorsDark();
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
     ImGui_ImplSDLRenderer3_Init(renderer);
+    bool benchmark_complete = !options->benchmark;
 
     {
         ezy::frontend::Beeper beeper;
@@ -207,8 +247,16 @@ int main(int argc, char* argv[]) {
         int emulated_frames = 0;
         std::uint64_t fps_window_start = previous;
 
+        std::uint64_t presented = 0, start = previous, last_present = previous;
+        std::vector<double> field_ms;
+        std::vector<std::uint32_t> prior_image;
+        int prior_width = 0, prior_height = 0;
+        std::uint64_t changed = 0, last_change = previous;
+        double longest_gap_ms = 0;
+        std::size_t changes_on_time = 0;
         bool running = true;
         while (running) {
+            bool advanced = false;
             SDL_Event event;
             while (SDL_PollEvent(&event)) {
                 ImGui_ImplSDL3_ProcessEvent(&event);
@@ -260,18 +308,29 @@ int main(int argc, char* argv[]) {
             } else {
                 // At most a couple of frames per render: when the emulator is slower than real
                 // time, it slows the game down instead of showing one frame out of many.
-                for (int frames = 0; accumulator >= frame_seconds && frames < kMaxFramesPerRender; ++frames) {
+                // A GameCube field already contains the newly completed XFB. Show each one.
+                const int max_frames = gamecube ? 1 : kMaxFramesPerRender;
+                for (int frames = 0; accumulator >= frame_seconds && frames < max_frames; ++frames) {
                     system->run_frame();
-                    if (system->stop_reason().empty()) ++emulated_frames;
+                    if (system->stop_reason().empty()) {
+                        ++emulated_frames;
+                        advanced = true;
+                    }
                     accumulator -= frame_seconds;
                 }
                 if (accumulator >= frame_seconds) accumulator = 0.0;
             }
-            // Emulated frames per second in the title, refreshed every second: the speed the
-            // game really runs at (60 = full speed for NTSC N64 games).
+            // GameCube advances one NTSC field per step. Use the unrounded rate
+            // for speed so the displayed integer field count doesn't bias it.
             if (const double elapsed = static_cast<double>(now - fps_window_start) / counter_freq; elapsed >= 1.0) {
-                std::string speed = title + "  |  " + std::to_string(static_cast<int>(emulated_frames / elapsed + 0.5)) +
-                                    " fps";
+                const double rate = emulated_frames / elapsed;
+                std::string speed = title + "  |  " + std::to_string(static_cast<int>(rate + 0.5));
+                if (gamecube) {
+                    const auto percent = static_cast<int>(100.0 * rate * frame_seconds + 0.5);
+                    speed += " fields/s  |  " + std::to_string(percent) + "% speed";
+                } else {
+                    speed += " fps";
+                }
                 if (const auto reason = system->stop_reason(); !reason.empty())
                     speed += "  |  STOPPED: " + std::string(reason.substr(0, 120));
                 SDL_SetWindowTitle(window, speed.c_str());
@@ -289,9 +348,29 @@ int main(int argc, char* argv[]) {
                 beeper.update(!run.paused && system->sound_active());
             }
 
-            system->render(pixels);
-            SDL_UpdateTexture(texture, nullptr, pixels.data(),
-                              system->screen_width() * static_cast<int>(sizeof(std::uint32_t)));
+            int width = system->screen_width(), height = system->screen_height();
+            if (filtered) {
+                // Scale the actual XFB to the 4:3 viewport in one GPU pass. An
+                // intermediate nearest-neighbour resize duplicates rows and columns.
+                auto img = static_cast<ezy::frontend::GameCubeSystem&>(*system).native_image();
+                width = img.width;
+                height = img.height;
+                pixels = std::move(img.argb);
+            } else {
+                system->render(pixels);
+            }
+            if (!texture || width != texture_width || height != texture_height) {
+                if (texture) SDL_DestroyTexture(texture);
+                texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, width, height);
+                texture_width = width;
+                texture_height = height;
+                if (texture) SDL_SetTextureScaleMode(texture, filtered ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
+            }
+            if (!texture || !SDL_UpdateTexture(texture, nullptr, pixels.data(), width * static_cast<int>(sizeof(std::uint32_t)))) {
+                std::cerr << "Screen upload failed: " << SDL_GetError() << '\n';
+                video_error = true;
+                break;
+            }
 
             ImGui_ImplSDLRenderer3_NewFrame();
             ImGui_ImplSDL3_NewFrame();
@@ -302,7 +381,66 @@ int main(int argc, char* argv[]) {
             SDL_SetRenderDrawColor(renderer, 24, 24, 28, 255);
             SDL_RenderClear(renderer);
             ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
-            SDL_RenderPresent(renderer);
+            const bool shown = SDL_RenderPresent(renderer);
+            if (options->benchmark) {
+                if (!shown || !system->stop_reason().empty()) {
+                    std::cerr << "Presentation benchmark interrupted at " << presented << " fields\n";
+                    running = false;
+                } else if (advanced) {
+                    ++presented;
+                    const auto end = SDL_GetPerformanceCounter();
+                    if (presented == options->warmup) start = last_change = end;
+                    if (presented > options->warmup) {
+                        field_ms.push_back(1000.0 * static_cast<double>(end - last_present) / counter_freq);
+                        // Compare the game image before the debugger overlay. A
+                        // static image is a repeat even if the VI kept running.
+                        if (prior_width != width || prior_height != height || pixels != prior_image) {
+                            const double gap = 1000.0 * static_cast<double>(end - last_change) / counter_freq;
+                            longest_gap_ms = std::max(longest_gap_ms, gap);
+                            if (gap <= 1000.0 / 30.0) ++changes_on_time;
+                            ++changed;
+                            last_change = end;
+                        }
+                    }
+                    if (presented >= options->warmup) {
+                        prior_width = width;
+                        prior_height = height;
+                        // The filtered path obtains a fresh native image on each pass.
+                        if (filtered) prior_image.swap(pixels);
+                        else prior_image = pixels;
+                    }
+                    last_present = end;
+                    if (presented % 500 == 0) std::cout << "Presented " << presented << std::endl;
+                    if (presented == std::uint64_t{options->warmup} + options->benchmark) {
+                        benchmark_complete = true;
+                        const double seconds = static_cast<double>(end - start) / counter_freq;
+                        const double tail_ms = 1000.0 * static_cast<double>(end - last_change) / counter_freq;
+                        std::cout << "Changed game images: " << changed << "/" << options->benchmark
+                                  << ", " << changed / seconds << "/s, longest gap "
+                                  << std::max(longest_gap_ms, tail_ms) << " ms, within 33.33 ms: "
+                                  << changes_on_time << "/" << changed << '\n';
+                        std::cout << "GameCube: " << options->benchmark << " presented fields in " << seconds
+                                  << " s, " << options->benchmark / seconds << " fields/s, "
+                                  << 100.0 * options->benchmark * frame_seconds / seconds << "% speed" << std::endl;
+                        constexpr std::size_t segment = 250;
+                        if (field_ms.size() > segment) {
+                            for (std::size_t i = 0; i < field_ms.size(); i += segment) {
+                                const auto end_index = std::min(i + segment, field_ms.size());
+                                const auto ms = std::accumulate(field_ms.begin() + i, field_ms.begin() + end_index, 0.0);
+                                std::cout << "Fields " << options->warmup + i + 1 << "-" << options->warmup + end_index
+                                          << ": " << 1000.0 * static_cast<double>(end_index - i) / ms << " fields/s\n";
+                            }
+                        }
+                        std::sort(field_ms.begin(), field_ms.end());
+                        const auto percentile = [&](std::size_t p) { return field_ms[(p * field_ms.size() - 1) / 100]; };
+                        const auto on_time = std::upper_bound(field_ms.begin(), field_ms.end(), 1000.0 / 30.0);
+                        std::cout << "Presentation intervals (ms): p50 " << percentile(50) << ", p95 " << percentile(95)
+                                  << ", p99 " << percentile(99) << ", worst " << field_ms.back() << ". Within 33.33 ms: "
+                                  << (on_time - field_ms.begin()) << "/" << field_ms.size() << std::endl;
+                        running = false;
+                    }
+                }
+            }
         }
     }
 
@@ -314,5 +452,5 @@ int main(int argc, char* argv[]) {
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
     SDL_Quit();
-    return 0;
+    return benchmark_complete && !video_error ? 0 : 1;
 }

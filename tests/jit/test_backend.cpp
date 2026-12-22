@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -12,6 +13,7 @@
 #include <intrin.h>
 #endif
 
+#include "common/float_bits.hpp"
 #include "jit/code_buffer.hpp"
 #include "jit/context.hpp"
 #include "jit/ir.hpp"
@@ -52,6 +54,193 @@ struct Machine {
 
     std::uint32_t run(IrBuilder& builder) { return build(builder)(&ctx); }
 };
+
+TEST_CASE("widening a signalling NaN preserves live registers and the guest and RAM bases") {
+    if (!kNative) return;
+    Machine m;
+    IrBuilder ir;
+    const auto x = ir.load_guest(Type::I64, slot(0));
+    const auto y = ir.load_guest(Type::I64, slot(1));
+    const auto bits = ir.load_guest(Type::I64, slot(2));
+    ir.widen_singles(slot(3), bits, SingleLayout::HighLow);
+    ir.store_guest(slot(5), ir.binary(Op::Add, x, y));
+    ir.store_guest(slot(6), ir.load_ram(Type::I32, ir.constant(Type::I32, 0), 4));
+    ir.widen_singles(slot(7), bits, SingleLayout::Duplicate);
+    ir.exit(ir.add_exit());
+    const auto fn = m.build(ir);
+    m.guest[0] = 0x1234567887654321ull;
+    m.guest[1] = 0xF0123456789ABCDEull;
+    m.ram[0] = 0xAA;
+    for (auto v : {0x7F812345FF800001ull, 0x0000000180000000ull, 0x3F80000040000000ull}) {
+        m.guest[2] = v;
+        REQUIRE(fn(&m.ctx) == 0);
+        CHECK(m.guest[3] == ezy::single_to_double(static_cast<std::uint32_t>(v >> 32)));
+        CHECK(m.guest[4] == ezy::single_to_double(static_cast<std::uint32_t>(v)));
+        CHECK(m.guest[5] == m.guest[0] + m.guest[1]);
+        CHECK(m.guest[6] == 0xAA000000u);
+        CHECK(m.guest[7] == m.guest[4]);
+        CHECK(m.guest[8] == m.guest[4]);
+    }
+}
+
+TEST_CASE("rotates, immediate multiplication and signed and unsigned order bits") {
+    if (!kNative) return;
+    Machine m;
+    IrBuilder ir;
+    const auto x = ir.load_guest(Type::I32, slot(0));
+    const auto y = ir.load_guest(Type::I32, slot(1));
+    ir.store_guest(slot(2), ir.order_bits(x, y, false));
+    ir.store_guest(slot(3), ir.order_bits(x, y, true));
+    ir.store_guest(slot(4), ir.order_bits(x, ir.constant(Type::I32, 0xFFFFFFFFu), false));
+    ir.store_guest(slot(5), ir.binary(Op::Rol, x, ir.constant(Type::I32, 33)));
+    ir.store_guest(slot(6), ir.binary(Op::Rol, x, y));
+    ir.store_guest(slot(7), ir.binary(Op::Mul, x, ir.constant(Type::I32, 0xFFFFFFFDu)));
+    ir.exit(ir.add_exit());
+    const auto fn = m.build(ir);
+    m.guest[0] = 0x80000001u;
+    m.guest[1] = 34;
+    CHECK(fn(&m.ctx) == 0);
+    CHECK(m.guest[2] == 8);
+    CHECK(m.guest[3] == 4);
+    CHECK(m.guest[4] == 8);
+    CHECK(m.guest[5] == 3);
+    CHECK(m.guest[6] == 6);
+    CHECK(m.guest[7] == 0x7FFFFFFDu);
+    m.guest[0] = m.guest[1] = 0xFFFFFFFFu;
+    CHECK(fn(&m.ctx) == 0);
+    CHECK(m.guest[2] == 2);
+    CHECK(m.guest[3] == 2);
+    CHECK(m.guest[4] == 2);
+}
+
+TEST_CASE("custom return tags leave side exit ids and untagged exits unchanged") {
+    if (!kNative) return;
+    Machine m;
+    IrBuilder ir;
+    const auto side = ir.add_exit(0xFA001234u);
+    const auto end = ir.add_exit();
+    CHECK(side == 0);
+    CHECK(end == 1);
+    ir.exit_if(ir.load_guest(Type::I32, slot(0)), side);
+    ir.exit(end);
+    const auto fn = m.build(ir);
+    m.guest[0] = 1;
+    CHECK(fn(&m.ctx) == 0xFA001234u);
+    m.guest[0] = 0;
+    CHECK(fn(&m.ctx) == 1);
+}
+
+TEST_CASE("immediate shifts wrap and fused unsigned branches preserve side exit inputs") {
+    if (!kNative) return;
+    Machine m;
+    IrBuilder ir;
+    const auto value = ir.load_guest(Type::I32, slot(0));
+    const auto shifted = ir.binary(Op::Shl, value, ir.constant(Type::I32, 33));
+    const auto saved = ir.constant(Type::I32, 0xDEADBEEFu);
+    const auto taken = ir.add_exit(), normal = ir.add_exit();
+    ir.exit_if(ir.compare(Cond::LtU, shifted, ir.constant(Type::I32, 0x80000000u)), taken);
+    ir.begin_exit(taken);
+    ir.store_guest(slot(1), saved);
+    ir.store_guest(slot(2), shifted);
+    ir.end_exit();
+    ir.store_guest(slot(1), ir.binary(Op::Xor, shifted, ir.constant(Type::I32, 0x80000001u)));
+    ir.exit(normal);
+    const auto fn = m.build(ir);
+    m.guest[0] = 0x3FFFFFFFu;
+    CHECK(fn(&m.ctx) == taken);
+    CHECK(m.guest[1] == 0xDEADBEEFu);
+    CHECK(m.guest[2] == 0x7FFFFFFEu);
+    m.guest[0] = 0x40000000u;
+    CHECK(fn(&m.ctx) == normal);
+    CHECK(m.guest[1] == 1u);
+}
+
+TEST_CASE("fast RAM address displacement, alignment and unsigned bounds take the correct exit") {
+    if (!kNative) return;
+    Machine m;
+    for (unsigned bytes : {1u, 2u, 4u, 8u}) {
+        IrBuilder ir;
+        const auto base = ir.load_guest(Type::I32, slot(0));
+        const auto addr = ir.add_offset(base, 0x7FFFFFFCu);
+        const auto miss = ir.add_exit();
+        ir.guard_ram(addr, bytes, 8191, miss);
+        ir.store_guest(slot(1), ir.load_ram(Type::I64, addr, bytes));
+        const auto hit = ir.add_exit();
+        ir.exit(hit);
+        const auto fn = m.build(ir);
+        for (auto offset : {0u, 1u, 2u, 4u, 8u, 8184u, 8188u, 8190u, 8191u, 8192u, 0xFFFFFFFFu}) {
+            m.guest[0] = 0x80000004u + offset;
+            m.guest[1] = 42;
+            const bool valid = offset % bytes == 0 && offset <= 8191 - bytes;
+            CHECK(fn(&m.ctx) == (valid ? hit : miss));
+            CHECK(m.guest[1] == (valid ? 0 : 42));
+        }
+    }
+}
+
+TEST_CASE("RAM guards cover the aligned last word, misaligned offsets and truncated addresses") {
+    if (!kNative) return;
+    Machine m;
+    for (unsigned size : {1u, 2u, 4u, 8u}) {
+        for (unsigned limit : {0u, 1u, 4096u, 6144u, 8191u, 8192u}) {
+            IrBuilder ir;
+            const auto raw = ir.load_guest(Type::I64, slot(0));
+            const auto addr = ir.convert(Op::Trunc, Type::I32, raw);
+            const auto slow = ir.add_exit(), fast = ir.add_exit();
+            ir.guard_ram(addr, size, limit, slow);
+            ir.store_ram(addr, ir.constant(Type::I64, 0x1122334455667788ULL), size);
+            ir.store_guest(slot(1), ir.load_ram(Type::I64, addr, size));
+            ir.exit(fast);
+            const auto fn = m.build(ir);
+            for (auto offset : {0u, 1u, 3u, 4u, 7u, 8u, limit - size, limit - 1u, limit,
+                                0x10000u, 0x80000000u, 0xFFFFFFF8u, 0xFFFFFFFFu}) {
+                m.guest[0] = 0xFEEDFACE00000000ULL | offset;
+                m.guest[1] = 0;
+                const bool valid = offset % size == 0 && std::uint64_t{offset} + size <= limit;
+                CHECK(fn(&m.ctx) == (valid ? fast : slow));
+                const auto mask = ~0ULL >> (64 - 8 * size);
+                CHECK(m.guest[1] == (valid ? (0x1122334455667788ULL & mask) : 0));
+            }
+        }
+    }
+}
+
+TEST_CASE("masked equality feeds branches and selects without losing live operands") {
+    if (!kNative) return;
+    Machine m;
+    for (auto mask : {1u, 0x200u, 0x80000000u, 0xFu}) {
+        for (auto expected : {0u, mask}) {
+            for (int mode = 0; mode < 4; ++mode) {
+                IrBuilder ir;
+                const auto x = ir.load_guest(Type::I32, slot(0));
+                const auto yes = ir.constant(Type::I32, 7), no = ir.constant(Type::I32, 13);
+                const auto bits = ir.binary(Op::And, x, ir.constant(Type::I32, mask));
+                const auto ok = ir.compare(Cond::Eq, bits, ir.constant(Type::I32, expected));
+                const auto taken = ir.add_exit(), normal = ir.add_exit();
+                if (mode < 2) {
+                    ir.exit_if(ok, taken);
+                    if (mode == 1) {
+                        ir.begin_exit(taken);
+                        ir.store_guest(slot(1), bits);
+                        ir.end_exit();
+                    }
+                } else {
+                    ir.store_guest(slot(1), ir.select(ok, mode == 3 ? ok : yes, no));
+                }
+                ir.exit(normal);
+                const auto fn = m.build(ir);
+                for (auto value : {0u, 1u, 7u, mask, ~mask, 0xFFFFFFFFu}) {
+                    m.guest[0] = value;
+                    m.guest[1] = 42;
+                    const bool hit = (value & mask) == expected;
+                    CHECK(fn(&m.ctx) == (mode < 2 && hit ? taken : normal));
+                    if (mode < 2) CHECK(m.guest[1] == (mode == 1 && hit ? expected : 42u));
+                    else CHECK(m.guest[1] == (hit ? (mode == 3 ? 1u : 7u) : 13u));
+                }
+            }
+        }
+    }
+}
 
 // guest[2] = op(guest[0], guest[1]) at the given width.
 BlockFn binary_block(Machine& m, Op op, Type type) {
@@ -884,7 +1073,8 @@ private:
                 break;
             }
             case 2: case 3: case 4: {
-                const auto op = static_cast<Op>(static_cast<unsigned>(Op::Add) + rng_.below(12));
+                const auto op = static_cast<Op>(static_cast<unsigned>(Op::Add) + rng_.below(
+                    static_cast<unsigned>(Op::MulHiU) - static_cast<unsigned>(Op::Add) + 1));
                 keep(b_.binary(op, pick(type), pick(type)), type);
                 break;
             }
@@ -996,6 +1186,8 @@ private:
             case Op::Nor: return ~(a | b);
             case Op::Shl: return a << count;
             case Op::Shr: return a >> count;
+            case Op::Rol: return type == Type::I64 ? std::rotl(a, static_cast<int>(count))
+                                                   : std::rotl(static_cast<std::uint32_t>(a), static_cast<int>(count));
             case Op::Sar:
                 return static_cast<std::uint64_t>(static_cast<std::int64_t>(sign_extend(a, width(type))) >> count);
             case Op::Mul: return a * b;
@@ -1074,13 +1266,20 @@ private:
                     break;
                 case Op::StoreContext: std::memcpy(field(static_cast<ContextField>(inst.aux)), &v(inst.a), 8); break;
                 case Op::Add: case Op::Sub: case Op::And: case Op::Or: case Op::Xor: case Op::Nor:
-                case Op::Shl: case Op::Shr: case Op::Sar: case Op::Mul: case Op::MulHiS: case Op::MulHiU:
+                case Op::Shl: case Op::Shr: case Op::Sar: case Op::Rol: case Op::Mul: case Op::MulHiS: case Op::MulHiU:
                     v(inst.result) = binary(inst) & mask(type);
                     break;
                 case Op::Sext8: v(inst.result) = sign_extend(v(inst.a), 8) & mask(type); break;
                 case Op::Sext16: v(inst.result) = sign_extend(v(inst.a), 16) & mask(type); break;
                 case Op::Sext32: v(inst.result) = sign_extend(v(inst.a), 32) & mask(type); break;
                 case Op::Zext32: case Op::Trunc: v(inst.result) = v(inst.a) & 0xFFFF'FFFFULL; break;
+                case Op::OrderBits: {
+                    const auto a = static_cast<std::uint32_t>(v(inst.a));
+                    const auto b = static_cast<std::uint32_t>(v(inst.b));
+                    const bool less = inst.aux ? a < b : static_cast<std::int32_t>(a) < static_cast<std::int32_t>(b);
+                    v(inst.result) = a == b ? 2u : less ? 8u : 4u;
+                    break;
+                }
                 case Op::Compare:
                     v(inst.result) = compare(static_cast<Cond>(inst.aux), v(inst.a), v(inst.b), block_.type_of(inst.a));
                     break;
@@ -1111,6 +1310,14 @@ private:
                 case Op::Call:
                     v(inst.result) = reinterpret_cast<Helper>(inst.imm)(&ctx_, v(inst.a), v(inst.b), v(inst.c));
                     break;
+                case Op::AddOffset:
+                    v(inst.result) = static_cast<std::uint32_t>(v(inst.a) + inst.imm);
+                    break;
+                case Op::GuardRam: {
+                    const auto addr = static_cast<std::uint32_t>(v(inst.a));
+                    if (addr % inst.aux || addr >= (inst.imm >> 32)) return leave(static_cast<ExitId>(inst.imm), exit);
+                    break;
+                }
                 case Op::ExitIf:
                     if ((v(inst.a) & mask(block_.type_of(inst.a))) != 0) {
                         return leave(static_cast<ExitId>(inst.imm), exit);

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gc/mem1_writes.hpp"
+
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -48,6 +50,7 @@ class Pi;
 // and its fonts, not offered), the UART and everything else throw.
 class Exi final : public MmioHandler {
 public:
+    void set_mem1_writes(Mem1Writes writes) { writes_ = writes; }
     // Seconds since 2000-01-01 00:00:00 as the RTC reports them.
     using RtcSource = std::function<std::uint32_t()>;
     static constexpr std::size_t kSramSize = 64;
@@ -82,6 +85,7 @@ private:
 
     Pi& pi_;
     std::span<std::uint8_t> mem1_;
+    Mem1Writes writes_;
     std::array<Channel, 3> channels_{};
     RtcSource rtc_source_;
     std::array<std::uint8_t, kSramSize> sram_{};

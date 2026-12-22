@@ -13,12 +13,31 @@
 // BO[2] = 0.
 
 #include <array>
+#include <bit>
+#include <cstring>
 #include <cstddef>
 #include <cstdint>
 
 #include "gc/gekko/gekko.hpp"
 
 namespace ezy::gc {
+
+// The IPL and the SDK both map at least the first 16 MiB read/write for both
+// privilege levels. Check the live pair, since the guest can replace it at any time.
+inline constexpr std::uint32_t kFastRamSize = 0x01000000u;
+inline bool maps_fast_ram(const std::array<std::uint32_t, 8>& bats) {
+    return (bats[0] == 0x800001FFu || bats[0] == 0x80001FFFu) && bats[1] == 2;
+}
+// The SDK splits cached MEM1 across DBAT0 (16 MiB) and DBAT2 (8 MiB).
+// DBAT1 must not shadow the second range. The IPL uses one large DBAT0.
+inline constexpr std::uint32_t kFullRamSize = 0x01800000u;
+inline bool maps_upper_ram(const std::array<std::uint32_t, 8>& bats) {
+    return bats[0] == 0x80001FFFu ||
+           (bats[2] == 0xC0001FFFu && bats[4] == 0x810000FFu && bats[5] == 0x01000002u);
+}
+inline bool fast_ram_address(const std::array<std::uint32_t, 8>& bats, std::uint32_t ea) {
+    return ea - 0x80000000u < kFastRamSize && maps_fast_ram(bats);
+}
 
 // Handlers by primary opcode (instruction bits 0-5), and by extended opcode (bits 21-30) for
 // the primary opcodes that have one. Forms with a shorter extended opcode fill every slot
@@ -49,14 +68,61 @@ void install_paired_ops(GekkoDecodeTables& tables);
 // fault, and a fault ends the instruction with an exception only step() catches). Private
 // in Gekko; instruction handlers reach them here.
 struct GekkoOps {
-    static std::uint8_t read8(Gekko& cpu, std::uint32_t ea) { return cpu.read8(ea); }
-    static std::uint16_t read16(Gekko& cpu, std::uint32_t ea) { return cpu.read16(ea); }
-    static std::uint32_t read32(Gekko& cpu, std::uint32_t ea) { return cpu.read32(ea); }
-    static std::uint64_t read64(Gekko& cpu, std::uint32_t ea) { return cpu.read64(ea); }
-    static void write8(Gekko& cpu, std::uint32_t ea, std::uint8_t value) { cpu.write8(ea, value); }
-    static void write16(Gekko& cpu, std::uint32_t ea, std::uint16_t value) { cpu.write16(ea, value); }
-    static void write32(Gekko& cpu, std::uint32_t ea, std::uint32_t value) { cpu.write32(ea, value); }
-    static void write64(Gekko& cpu, std::uint32_t ea, std::uint64_t value) { cpu.write64(ea, value); }
+    static const GekkoDecodeTables& tables(const Gekko& cpu) { return *cpu.tables_; }
+private:
+    // A live DBAT0 match guarantees a contiguous, writable mapping throughout
+    // data_ram_. An unaligned transfer is safe only if the whole value fits.
+    template<typename T>
+    static std::uint8_t* direct(Gekko& cpu, std::uint32_t ea) {
+        const auto offset = ea - 0x80000000u;
+        if (std::uint64_t{offset} + sizeof(T) > cpu.data_ram_.size() ||
+            !(cpu.s_.msr & Gekko::kMsrDr) || !maps_fast_ram(cpu.s_.dbat)) return nullptr;
+        if (offset > kFastRamSize - sizeof(T) && !maps_upper_ram(cpu.s_.dbat)) return nullptr;
+        return cpu.data_ram_.data() + offset;
+    }
+
+    template<typename T>
+    static T big_endian(T value) {
+        if constexpr (std::endian::native == std::endian::big || sizeof(T) == 1) return value;
+        if constexpr (sizeof(T) == 2) return static_cast<T>((value << 8) | (value >> 8));
+        if constexpr (sizeof(T) == 4)
+            return (value >> 24) | ((value >> 8) & 0xFF00u) | ((value << 8) & 0xFF0000u) | (value << 24);
+        if constexpr (sizeof(T) == 8)
+            return (std::uint64_t{big_endian(static_cast<std::uint32_t>(value))} << 32) |
+                   big_endian(static_cast<std::uint32_t>(value >> 32));
+    }
+
+    template<typename T, T (Gekko::*Slow)(std::uint32_t)>
+    static T read(Gekko& cpu, std::uint32_t ea) {
+        const auto* p = direct<T>(cpu, ea);
+        if (!p) return (cpu.*Slow)(ea);
+        T value;
+        std::memcpy(&value, p, sizeof(T));
+        return big_endian(value);
+    }
+
+    template<typename T, void (Gekko::*Slow)(std::uint32_t, T)>
+    static void write(Gekko& cpu, std::uint32_t ea, T value) {
+        auto* p = direct<T>(cpu, ea);
+        if (!p) return (cpu.*Slow)(ea, value);
+        value = big_endian(value);
+        cpu.bus_.mem1_writes().note(ea - 0x80000000u, sizeof(T));
+        std::memcpy(p, &value, sizeof(T));
+    }
+
+public:
+    // Execute a D-form paired transfer only when it cannot reach a device,
+    // raise an exception or modify the native block's source instructions.
+    static bool try_psq(Gekko& cpu, std::uint32_t word, const std::uint8_t* ram,
+                        std::uint32_t code_page) noexcept;
+    static std::uint8_t read8(Gekko& cpu, std::uint32_t ea) { return read<std::uint8_t, &Gekko::read8>(cpu, ea); }
+    static std::uint16_t read16(Gekko& cpu, std::uint32_t ea) { return read<std::uint16_t, &Gekko::read16>(cpu, ea); }
+    static std::uint32_t read32(Gekko& cpu, std::uint32_t ea) { return read<std::uint32_t, &Gekko::read32>(cpu, ea); }
+    static std::uint64_t read64(Gekko& cpu, std::uint32_t ea) { return read<std::uint64_t, &Gekko::read64>(cpu, ea); }
+    static void write8(Gekko& cpu, std::uint32_t ea, std::uint8_t value) { write<std::uint8_t, &Gekko::write8>(cpu, ea, value); }
+    static void write16(Gekko& cpu, std::uint32_t ea, std::uint16_t value) { write<std::uint16_t, &Gekko::write16>(cpu, ea, value); }
+    static void write32(Gekko& cpu, std::uint32_t ea, std::uint32_t value) { write<std::uint32_t, &Gekko::write32>(cpu, ea, value); }
+    static void write64(Gekko& cpu, std::uint32_t ea, std::uint64_t value) { write<std::uint64_t, &Gekko::write64>(cpu, ea, value); }
     [[noreturn]] static void raise(Gekko& cpu, Gekko::Exception kind, std::uint32_t srr1_cause = 0) {
         cpu.raise(kind, srr1_cause);
     }
@@ -76,6 +142,12 @@ constexpr int crfd(std::uint32_t w) { return static_cast<int>((w >> 23) & 7); }
 constexpr int crfs(std::uint32_t w) { return static_cast<int>((w >> 18) & 7); }
 constexpr int mb(std::uint32_t w) { return static_cast<int>((w >> 6) & 31); }
 constexpr int me(std::uint32_t w) { return static_cast<int>((w >> 1) & 31); }
+// The rotate mask from MB to ME (bit 0 = MSB), wrapping around when MB > ME.
+constexpr std::uint32_t rotate_mask(int first, int last) {
+    const auto high = 0xFFFFFFFFu >> first;
+    const auto low = 0xFFFFFFFFu << (31 - last);
+    return first <= last ? high & low : high | low;
+}
 constexpr std::uint32_t uimm(std::uint32_t w) { return w & 0xFFFF; }
 constexpr std::uint32_t simm(std::uint32_t w) {
     return static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(w & 0xFFFF)));

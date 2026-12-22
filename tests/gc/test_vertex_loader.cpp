@@ -3,6 +3,7 @@
 #include <bit>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "gc/gekko/gekko.hpp"
@@ -261,6 +262,34 @@ TEST_CASE("each position, normal, color and texcoord format decodes with its fra
         CHECK(v.tex_matrix[0] == 7);
         CHECK(v.tex_matrix[1] == 9);  // from XF
         CHECK(v.tex_matrix[7] == 10);
+    }
+}
+
+TEST_CASE("indexed GX floats read unaligned XYZ and ST up to the last byte of MEM1") {
+    std::vector<std::uint8_t> ram(21);
+    State s(ram);
+    s.load_cp(0xA0, 1);
+    s.load_cp(0xA4, 13);
+    put(ram, 1, Bytes{}.f32(-0.0f).f32(1.25f).f32(-3.0f).f32(0.75f).f32(-4.0f));
+    for (auto format : {kF32, 5u, 6u, 7u}) {
+        Vat vat{pos_fmt(true, format, 7)};
+        vat.tex(0, true, format, 11);
+        set_format(s, pos(kIndex16), tex(0, kIndex8), vat);
+        const auto data = Bytes{}.u16(0).u8(0);
+        const auto v = one(s, data, ram);
+        CHECK(std::bit_cast<std::uint32_t>(v.pos[0]) == 0x80000000u);
+        CHECK(v.pos[1] == 1.25f);
+        CHECK(v.pos[2] == -3.0f);
+        CHECK(v.tex[0][0] == 0.75f);
+        CHECK(v.tex[0][1] == -4.0f);
+        CHECK_THROWS_AS(gx::load_vertices(s, 0, data.b, 1, std::span(ram).first(12)), gx::GxError);
+        try {
+            gx::load_vertices(s, 0, data.b, 1, std::span(ram).first(20));
+            FAIL("The ST pair extends one byte past MEM1");
+        } catch (const gx::GxError& error) {
+            CHECK(error.word_or_address == 13);
+            CHECK(error.detail.find("texture coordinate") != std::string::npos);
+        }
     }
 }
 

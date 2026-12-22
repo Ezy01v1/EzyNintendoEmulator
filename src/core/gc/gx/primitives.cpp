@@ -42,11 +42,8 @@ struct Assembler {
     }
 };
 
-}  // namespace
-
-std::vector<ClipVertex> assemble(std::uint8_t primitive, std::span<const ClipVertex> vertices, CullMode cull) {
-    Assembler as{vertices, cull, {}};
-    const std::size_t n = vertices.size();
+void append(Assembler& as, std::uint8_t primitive) {
+    const std::size_t n = as.in.size();
     switch (static_cast<Primitive>(primitive)) {
         case Primitive::Quads:
         case Primitive::Quads2: {
@@ -88,6 +85,29 @@ std::vector<ClipVertex> assemble(std::uint8_t primitive, std::span<const ClipVer
         default:
             throw GxError("primitive type " + std::to_string(primitive) + " does not exist", primitive);
     }
+}
+
+}  // namespace
+
+std::vector<ClipVertex> assemble(std::uint8_t primitive, std::span<const ClipVertex> vertices, CullMode cull) {
+    Assembler as{vertices, cull, {}};
+    append(as, primitive);
+    return std::move(as.out);
+}
+
+std::vector<ClipVertex> assemble_batch(std::span<const PrimitiveRange> ranges,
+                                       std::span<const ClipVertex> vertices, CullMode cull,
+                                       std::vector<ClipVertex> out) {
+    out.clear();
+    Assembler as{{}, cull, std::move(out)};
+    if (ranges.size() > 1) as.out.reserve(vertices.size() * 2);
+    for (const auto& part : ranges) {
+        if (part.count > vertices.size()) throw GxError("invalid primitive range", part.primitive);
+        as.in = vertices.first(part.count);
+        append(as, part.primitive);
+        vertices = vertices.subspan(part.count);
+    }
+    if (!vertices.empty()) throw GxError("incomplete primitive ranges", 0);
     return std::move(as.out);
 }
 

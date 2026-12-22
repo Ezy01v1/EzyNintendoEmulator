@@ -34,7 +34,7 @@ namespace ezy::gc::gx {
 //   depth; the blend write mask picks RGB and/or alpha, the depth test is ALWAYS with writes
 //   only when depth is cleared.
 // - Errors: any failed HRESULT throws BackendError with d3d11_error_message.
-[[nodiscard]] std::unique_ptr<Backend> make_d3d11_backend(bool warp);
+[[nodiscard]] std::unique_ptr<Backend> make_d3d11_backend(bool warp, bool anisotropic = false);
 
 // The message of a failed Direct3D call `call` (an HRESULT `hr`): the call and the HRESULT in
 // hex; for DXGI_ERROR_DEVICE_REMOVED and DXGI_ERROR_DEVICE_RESET (a lost device), also the

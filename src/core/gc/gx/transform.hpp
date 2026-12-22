@@ -20,6 +20,8 @@ namespace ezy::gc::gx {
 // Per vertex:
 // - Position: p = M * (x, y, z, 1), M the 3x4 position matrix of the vertex's matrix index.
 // - Normal: n = normalize(N * normal), N the 3x3 normal matrix of index & 31.
+//   Lighting uses the last decoded raw normal when the vertex omits it. A zero normal gives
+//   zero diffuse contribution. The regular normal texgen still reads the vertex attribute.
 // - Projection (XF 0x1020-0x1026), into the GameCube's clip space (x, y, z, w):
 //     perspective:  (p0 x + p1 z,  p2 y + p3 z,  p4 z + p5,  -z)
 //     orthographic: (p0 x + p1,    p2 y + p3,    p4 z + p5,  1)
@@ -66,11 +68,11 @@ namespace ezy::gc::gx {
 //     color0 / color1: (lit colour r, g, 1) of that channel, before numColorChans zeroes it.
 //
 // Throws GxError (naming the XF register) for what is not implemented: the emboss texgen
-// type, the binormal/tangent source rows, a source row above tex7, the undefined diffuse
-// function 3, a light evaluated on a vertex without a normal (Dolphin then uses the last
-// normal loaded, in any earlier draw), and the undefined XF numColorChans 3 is treated as 2.
+// type, the binormal/tangent source rows, a source row above tex7, and the undefined diffuse
+// function 3. The undefined XF numColorChans 3 is treated as 2.
 // Deviation: Dolphin's "if length(ldir) == 0 use the normal" never fires on a GPU (normalize
 // of a zero vector is NaN there); here a light exactly at the vertex uses the normal.
-std::vector<ClipVertex> transform(const State& state, std::span<const LoadedVertex> vertices);
+std::vector<ClipVertex> transform(const State& state, std::span<const LoadedVertex> vertices,
+                                  std::vector<ClipVertex> out = {});
 
 }  // namespace ezy::gc::gx

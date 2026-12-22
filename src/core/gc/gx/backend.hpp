@@ -9,14 +9,20 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "gc/gx/pixel_key.hpp"
+#include "gc/gx/profile.hpp"
 
 namespace ezy::gc::gx {
 
 // The embedded frame buffer (EFB) the GX draws into: 640x528 pixels (Dolphin's EFB_WIDTH and
 // EFB_HEIGHT).
 inline constexpr int kEfbWidth = 640, kEfbHeight = 528;
+
+struct TextureCopy;                    // efb_encode.hpp
+enum class EfbCopyFormat : std::uint8_t;
+enum class TextureFormat : std::uint8_t;
 
 // A failure of the graphics device (device creation, a resource, a shader, a readback). It is
 // not a BusError: it is the PC's GPU that failed, not a guest access, so it reaches the runner
@@ -73,11 +79,13 @@ enum class EfbFormat : std::uint8_t { RGB8_Z24, RGBA6_Z24, RGB565_Z16, Z24, Y8, 
 struct DrawViewport {
     float x = 0, y = 0, width = static_cast<float>(kEfbWidth), height = static_cast<float>(kEfbHeight);
     float min_depth = 0, max_depth = 1;
+    bool operator==(const DrawViewport&) const = default;
 };
 struct DepthState {
     bool enable = false;
     CompareFunc func = CompareFunc::Always;
     bool update = false;
+    bool operator==(const DepthState&) const = default;
 };
 // The host blend from BP 0x41/0x42/0x43/0xF3, as Dolphin's BlendingState::Generate (see
 // draw_state.hpp): blending with separate colour and alpha factors (subtract: dst - src), or a
@@ -115,6 +123,7 @@ struct DrawState {
     PixelShaderKey pixel;
     PixelConstants constants;
     EfbFormat efb_format = EfbFormat::RGB8_Z24;
+    bool operator==(const DrawState&) const = default;
 };
 
 // The graphics device behind the GX (design, "Piezas": interfaz GxBackend). The core
@@ -122,6 +131,10 @@ struct DrawState {
 // throws BackendError.
 class Backend {
 public:
+    Profile profile;
+    // The producer owns these buffers. EFB reads always complete before the
+    // next copy, so sized spans may reuse the largest allocation seen.
+    std::vector<std::uint32_t> readback_pixels, filtered_texels;
     virtual ~Backend();
 
     // Draws a list of triangles (3 vertices each) into the EFB.
@@ -133,6 +146,37 @@ public:
     // exactly width * height values and the rectangle lies inside the EFB.
     virtual void read_color(Rect rect, std::span<std::uint32_t> rgba) = 0;
     virtual void read_depth(Rect rect, std::span<std::uint32_t> z24) = 0;
+    // A texture sampler may borrow a contiguous snapshot until the next backend
+    // operation. Otherwise fill the caller's exact-size scratch buffer as usual.
+    virtual std::span<const std::uint32_t> read_texture_pixels(Rect rect, bool depth,
+                                                             std::span<std::uint32_t> scratch) {
+        if (depth) read_depth(rect, scratch);
+        else read_color(rect, scratch);
+        return scratch;
+    }
+    // Optional packed EFB read. On success writes Y0 U Y1 V per pixel pair to
+    // the start of each output row. False leaves the destination untouched.
+    virtual bool read_xfb(Rect, std::span<std::uint8_t>, std::uint32_t, float, float, std::uint32_t) {
+        return false;
+    }
+    // Optional EFB copies that stay on the GPU (deferred_copies.hpp). begin_* captures the EFB as
+    // it is now and returns a ticket without waiting, or 0 if unsupported. The image holds one
+    // 32-bit value per element: for the XFB, Y0 U Y1 V per pixel pair of each source row
+    // (src.width / 2 x src.height); for a texture, the texels of sample_texture_copy.
+    virtual std::uint32_t begin_xfb_copy(Rect, float /*gamma*/, std::uint32_t /*filter_sum*/) { return 0; }
+    virtual std::uint32_t begin_texture_copy(const TextureCopy&, Rect) { return 0; }
+    // Waits for the image, rows top first and tightly packed.
+    virtual void read_copy(std::uint32_t /*ticket*/, std::span<std::uint32_t>) {
+        throw BackendError("this backend has no deferred copies");
+    }
+    // The texture that decoding the encoded copy as `format` gives, both of the same texel size.
+    // The ticket owns it: do not pass it to release_texture.
+    virtual TextureHandle copy_texture(std::uint32_t /*ticket*/, EfbCopyFormat, TextureFormat /*format*/, int /*w*/,
+                                       int /*h*/) {
+        return {};
+    }
+    // No queued draw may still use the ticket's texture.
+    virtual void release_copy(std::uint32_t /*ticket*/) noexcept {}
     // Creates a texture from key.levels tightly packed mip levels, starting at w x h.
     // Each level is in row order with 0xAABBGGRR texels.
     virtual TextureHandle texture(const TextureKey& key, int w, int h, std::span<const std::uint32_t> rgba8) = 0;

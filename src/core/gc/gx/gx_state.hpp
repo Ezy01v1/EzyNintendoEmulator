@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
@@ -107,6 +108,18 @@ public:
     // Guest memory for indexed XF loads and texture reads.
     explicit State(std::span<const std::uint8_t> mem1 = {});
     [[nodiscard]] std::span<const std::uint8_t> mem1() const { return mem1_; }
+    // A render worker only needs XF data. Never give it a live MEM1 span or TLUT.
+    void copy_transform_from(const State& source) {
+        // Skip the reserved holes. These are the only writable windows in is_xf_address.
+        const auto copy = [&](unsigned first, unsigned end) {
+            std::copy(source.xf_.begin() + first, source.xf_.begin() + end, xf_.begin() + first);
+        };
+        copy(0, 0x100);
+        copy(0x400, 0x460);
+        copy(0x500, 0x680);
+        copy(0x1000, kXfSize);
+        last_normal_ = source.last_normal_;
+    }
 
     void load_cp(std::uint8_t reg, std::uint32_t value);
     void load_xf(std::uint16_t addr, std::span<const std::uint32_t> values);
@@ -119,6 +132,10 @@ public:
     [[nodiscard]] std::uint32_t array_stride(unsigned array) const { return array_stride_[array & 15]; }
     [[nodiscard]] std::uint32_t cp_matrix_index_a() const { return cp_matrix_index_[0]; }
     [[nodiscard]] std::uint32_t cp_matrix_index_b() const { return cp_matrix_index_[1]; }
+
+    // Raw normal from the vertex stream, retained across draws for XF lighting.
+    void set_last_normal(std::array<float, 3> normal) { last_normal_ = normal; }
+    [[nodiscard]] const std::array<float, 3>& last_normal() const { return last_normal_; }
 
     // XF: any address below kXfSize, raw or as a float.
     [[nodiscard]] std::uint32_t xf(std::uint16_t addr) const { return addr < kXfSize ? xf_[addr] : 0; }
@@ -175,6 +192,7 @@ private:
     VertexFormat vertex_;
     std::array<std::uint32_t, 2> cp_matrix_index_{};
     std::array<std::uint32_t, array::kCount> array_base_{}, array_stride_{};
+    std::array<float, 3> last_normal_{};
     std::array<std::uint32_t, kXfSize> xf_{};
     std::array<std::uint32_t, 256> bp_{};
     TevRegisters tev_colors_{}, tev_konst_{};

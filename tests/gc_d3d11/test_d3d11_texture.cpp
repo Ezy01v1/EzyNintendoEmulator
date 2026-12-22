@@ -7,7 +7,10 @@
 namespace gx = ezy::gc::gx;
 
 TEST_CASE("WARP: textured quad with clamp, repeat, mirror and linear filtering") {
-    auto backend = gx::make_d3d11_backend(true);
+    bool enhanced = false;
+    SUBCASE("native sampling") {}
+    SUBCASE("anisotropic enhancement") { enhanced = true; }
+    auto backend = gx::make_d3d11_backend(true, enhanced);
     constexpr std::uint32_t red = 0xFF0000FF, green = 0xFF00FF00;
     const std::array<std::uint32_t, 2> texels{red, green};
     gx::DrawState draw;
@@ -55,4 +58,9 @@ TEST_CASE("WARP: textured quad with clamp, repeat, mirror and linear filtering")
     draw.textures[3] = backend->texture(mipped, 2, 1, levels);
     draw.samplers[3].min_lod = draw.samplers[3].max_lod = 16;
     CHECK(sample(0.25f, gx::TextureWrap::Clamp) == levels[2]);
+    CHECK(sample(0.25f, gx::TextureWrap::Clamp, true) == levels[2]);
+    draw.samplers[3].min_lod = 0;
+    CHECK(sample(0.375f, gx::TextureWrap::Clamp) == red);
+    // With zero gradients, magnification still reads the first level.
+    CHECK(sample(0.25f, gx::TextureWrap::Clamp, true) == red);
 }

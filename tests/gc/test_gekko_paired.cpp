@@ -157,6 +157,8 @@ TEST_CASE("psq_l and psq_st quantize u8, s8, u16, s16 with scale, saturating on 
         int size;                // bytes per value
     };
     const StoreCase stores[] = {
+        {kU8, -32, 0x1p32, 0x1p33, 0x0102, 1},
+        {kU8, 31, 0x1p-31, 0x1p-30, 0x0102, 1},
         {kU8, 0, 300.0, -5.0, 0xFF00, 1},         // saturates at 255 and 0
         {kU8, 0, 2.9, 254.99, 0x02FE, 1},         // truncates toward zero
         {kS8, 0, 300.0, -300.0, 0x7F80, 1},       // 127 and -128
@@ -188,6 +190,8 @@ TEST_CASE("psq_l and psq_st quantize u8, s8, u16, s16 with scale, saturating on 
         double ps0, ps1;
     };
     const LoadCase loads[] = {
+        {kU8, -32, 0x01020000, 0x1p32, 0x1p33},
+        {kU8, 31, 0x01020000, 0x1p-31, 0x1p-30},
         {kS8, 1, 0x807F0000, -64.0, 63.5},
         {kU8, 0, 0xFF010000, 255.0, 1.0},
         {kU16, 8, 0x0100FFFF, 1.0, 255.99609375},

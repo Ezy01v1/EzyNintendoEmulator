@@ -80,6 +80,84 @@ TEST_CASE("WARP draws a vertex-coloured triangle") {
     }
 }
 
+TEST_CASE("WARP reuses EFB samples only while the plane, coordinates and content match") {
+    auto backend = gx::make_d3d11_backend(true);
+    backend->profile.enabled = true;
+    const auto& maps = backend->profile.efb_map.calls;
+    backend->clear(kAll, 0xFF000000, 42, true, true, true);
+    backend->clear({2, 3, 1, 1}, 0xFF001122, 42, true, true, true);
+    std::vector<std::uint32_t> region(16), pixel(1);
+    backend->read_color({1, 2, 4, 4}, region);
+    std::vector<std::uint32_t> scratch(16);
+    const auto view = backend->read_texture_pixels({1, 2, 4, 4}, false, scratch);
+    REQUIRE(view.size() == region.size());
+    CHECK(view.data() != scratch.data());
+    CHECK(std::equal(view.begin(), view.end(), region.begin()));
+    const auto crop = backend->read_texture_pixels({2, 3, 1, 1}, false, pixel);
+    REQUIRE(crop.size() == 1);
+    CHECK(crop[0] == 0xFF001122u);
+    backend->read_color({2, 3, 1, 1}, pixel);
+    CHECK(pixel[0] == 0xFF001122u);
+    CHECK(maps == 1);
+    backend->read_color({6, 3, 1, 1}, pixel);
+    CHECK(pixel[0] == 0xFF000000u);
+    CHECK(maps == 2);
+    backend->read_depth({6, 3, 1, 1}, pixel);
+    CHECK(pixel[0] == 42);
+    CHECK(maps == 3);
+    backend->clear(kAll, 0, 123, true, true, true);
+    CHECK(backend->read_texture_pixels({6, 3, 1, 1}, true, pixel)[0] == 123);
+    backend->read_depth({6, 3, 1, 1}, pixel);
+    CHECK(pixel[0] == 123);
+    CHECK(maps == 4);
+    backend->read_color({6, 3, 1, 1}, pixel);
+    CHECK(pixel[0] == 0);
+    const std::vector<gx::ClipVertex> tri{vertex(-1, 1, 1, 0, 0), vertex(-1, -1, 1, 0, 0), vertex(1, 1, 1, 0, 0)};
+    backend->draw(gx::DrawState{}, tri);
+    backend->read_color({6, 3, 1, 1}, pixel);
+    CHECK(pixel[0] == 0xFF0000FFu);
+    CHECK(maps == 6);
+    CHECK_THROWS_AS(backend->read_color({6, 3, 1, 1}, region), gx::BackendError);
+}
+
+TEST_CASE("WARP predicts read regions, never their contents, and handles unexpected requests") {
+    auto b = gx::make_d3d11_backend(true);
+    b->profile.enabled = true;
+    std::vector<std::uint32_t> pixel(1);
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        const auto before = b->profile.efb_map.calls;
+        b->clear(kAll, 0xFF112233u + pass, 100 + pass, true, true, true);
+        b->read_color({8, 4, 1, 1}, pixel);
+        CHECK(pixel[0] == 0xFF112233u + pass);
+        b->read_depth({2, 7, 1, 1}, pixel);
+        CHECK(pixel[0] == 100 + pass);
+        b->read_color({3, 6, 1, 1}, pixel);
+        CHECK(pixel[0] == 0xFF112233u + pass);
+        CHECK(b->profile.efb_map.calls - before == (pass ? 2 : 3));
+        if (pass == 2) {
+            b->read_color({500, 160, 1, 1}, pixel);
+            CHECK(pixel[0] == 0xFF112235u);
+            CHECK(b->profile.efb_map.calls - before == 3);
+        }
+    }
+}
+
+TEST_CASE("WARP vertex uploads append, wrap and survive a clear between draws") {
+    auto backend = gx::make_d3d11_backend(true);
+    gx::DrawState state;
+    state.scissor = gx::Rect{0, 0, 2, 2};
+    for (int i = 0; i < 4000; ++i) {
+        const float red = (i & 1) ? 1.0f : 0.0f;
+        const std::vector<gx::ClipVertex> tri{vertex(-1, 1, red, 0, 0), vertex(-1, -1, red, 0, 0),
+                                              vertex(1, 1, red, 0, 0)};
+        if (i == 3999) backend->clear(kAll, 0xFFFFFFFFu, 0, true, true, true);
+        backend->draw(state, tri);
+    }
+    const auto px = read_all(*backend);
+    CHECK(at(px, 0, 0) == 0xFF0000FFu);
+    CHECK(at(px, 2, 2) == 0xFFFFFFFFu);
+}
+
 TEST_CASE("clear sets color and depth inside the rectangle only") {
     auto backend = gx::make_d3d11_backend(true);
     backend->clear(kAll, 0x11223344u, 0, true, true, true);
@@ -165,6 +243,28 @@ TEST_CASE("a pixel shader that does not compile throws BackendError with the com
         CHECK(what.find("D3DCompile (GX pixel shader) failed with HRESULT 0x") != std::string::npos);
         CHECK(what.find("error X") != std::string::npos);  // the compiler's own message
     }
+}
+
+TEST_CASE("WARP packed XFB matches the CPU including padding, scaling and gamma") {
+    auto backend = gx::make_d3d11_backend(true);
+    backend->clear(kAll, 0xFF80E100u, 0, true, true, true);
+    const std::vector<gx::ClipVertex> tri{vertex(-1, 1, 1, 0, 0), vertex(-1, -1, 0, 1, 0), vertex(1, 1, 0, 0, 1)};
+    backend->draw(gx::DrawState{}, tri);
+    for (const auto rect : {gx::Rect{3, 7, 602, 451}, gx::Rect{638, 527, 2, 1}, kAll}) {
+        std::vector<std::uint32_t> pixels(static_cast<std::size_t>(rect.width * rect.height));
+        backend->read_color(rect, pixels);
+        const auto stride = static_cast<std::uint32_t>(2 * rect.width + 12);
+        for (float scale : {1.0f, 1.2f, 0.75f}) {
+            const float gamma = scale == 1.0f ? 1.0f : 2.2f;
+            const auto sum = scale == 1.0f ? 64u : 137u;
+            std::vector<std::uint8_t> expected(stride * gx::xfb_copy_rows(rect.height, scale), 0xAB);
+            auto actual = expected;
+            gx::write_xfb_copy(expected, 0, stride, rect, scale, pixels, gamma, sum);
+            REQUIRE(backend->read_xfb(rect, actual, stride, scale, gamma, sum));
+            CHECK(actual == expected);
+        }
+    }
+    CHECK(at(read_all(*backend), 639, 527) == 0xFF80E100u);
 }
 
 TEST_CASE("an EFB copy through the D3D11 EFB writes the XFB") {

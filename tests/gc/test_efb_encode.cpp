@@ -129,6 +129,36 @@ TEST_CASE("the copy format comes from UPE_Copy bits 3-6") {
     CHECK((h.width == 4 && h.height == 2 && h.padded_width == 8 && h.padded_height == 8));
 }
 
+TEST_CASE("packed colour and depth copies preserve unaligned strides and high bits") {
+    std::vector<std::uint32_t> source(16 * 12);
+    std::uint32_t seed = 1;
+    for (auto& pixel : source) pixel = (seed = seed * 1664525u + 1013904223u);
+    for (auto f : {EfbCopyFormat::A8, EfbCopyFormat::RG8, EfbCopyFormat::RGB565}) {
+        CAPTURE(static_cast<int>(f));
+        std::vector<std::uint8_t> mem(3 * 135 + 1, 0xCD);
+        gx::encode_efb_copy(f, source, 16, 12, mem, 1, 135);
+        for (int y = 0; y < 12; ++y)
+            for (int x = 0; x < 16; ++x)
+                CHECK(stored(mem, f, 1, 135, x, y) == value(f, source[static_cast<std::size_t>(16 * y + x)]));
+        for (int row = 0; row < 3; ++row)
+            CHECK(mem[static_cast<std::size_t>(135 * (row + 1))] == 0xCD);
+        CHECK(mem.front() == 0xCD);
+    }
+}
+
+TEST_CASE("RGBA8 texture copy round trips unaligned full tiles and cropped edges") {
+    const auto source = image8x8();
+    std::vector<std::uint8_t> data(257, 0xCB);
+    gx::encode_efb_copy(EfbCopyFormat::RGBA8, source, 8, 8, data, 1, 128);
+    CHECK(data.front() == 0xCB);
+    const auto bytes = std::span(data).subspan(1);
+    CHECK(gx::decode_texture(gx::TextureFormat::RGBA8, 8, 8, bytes) == source);
+    const auto cropped = gx::decode_texture(gx::TextureFormat::RGBA8, 7, 5, bytes);
+    REQUIRE(cropped.size() == 35);
+    for (unsigned y = 0; y < 5; ++y)
+        for (unsigned x = 0; x < 7; ++x) CHECK(cropped[y * 7 + x] == source[y * 8 + x]);
+}
+
 TEST_CASE("texture copy encodes the format at the destination") {
     const auto texels = image8x8();
     constexpr std::uint32_t kDest = 0x400, kStride = 256;
@@ -266,9 +296,32 @@ TEST_CASE("half-size copy box-filters 2x2") {
     CHECK(t[0] == rgba(12, 0, 0, 0x41));
     CHECK(t[1] == rgba(12, 0, 0, 0x41));  // 13.5 -> 14, then (14 & 0xFC) | 14 >> 6 = 12
 
+    c.efb_format = 2;  // RGB565 rounds 159.5 up, expands 5/6/5 bits and forces opaque alpha.
+    t = sample(c, src, [](int x, int) { return rgba(159u + (x & 1), 0x8D, 0xDB, 0x40); });
+    for (auto pixel : t) CHECK(pixel == rgba(0xA5, 0x8E, 0xDE, 255));
+
     // Depth point-samples pixel (2 tx + 1, 2 ty + 1).
     c.efb_format = 3;
     t = sample(c, src, [](int x, int y) { return static_cast<std::uint32_t>(x + 256 * y); });
     CHECK(t[0] == rgba(0, 1, 1, 255));
     CHECK(t[1] == rgba(0, 1, 3, 255));
+}
+
+TEST_CASE("a filtered half-size copy reuses sampled rows at the EFB edge") {
+    gx::TextureCopy c;
+    c.half = true;
+    c.clamp_bottom = true;
+    c.filter = {16, 32, 16};
+
+    // A 2x2 result padded to 4x4. Padding repeats the right edge of the EFB and
+    // the bottom row of the source rectangle, including in the neighbouring taps.
+    const gx::Rect src{636, 522, 4, 4};
+    const auto texels = sample(c, src, [](int x, int y) {
+        return rgba(static_cast<std::uint32_t>(4 * (x - 636) + 8 * (y - 520)), 0, 0, 0);
+    });
+    const std::uint32_t vertical[] = {20, 33, 39, 40}, horizontal[] = {2, 10, 12, 12};
+    REQUIRE(texels.size() == 16);
+    for (std::size_t y = 0; y < 4; ++y)
+        for (std::size_t x = 0; x < 4; ++x)
+            CHECK(texels[y * 4 + x] == rgba(vertical[y] + horizontal[x], 0, 0, 255));
 }

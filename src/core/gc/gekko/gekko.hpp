@@ -169,8 +169,11 @@ public:
         Syscall = 0xC00,
     };
 
-    // The optional span is physical RAM starting at address zero, stable for the CPU's lifetime.
+    // Optional instruction span starts at physical address zero and stays stable for the CPU's lifetime.
     explicit Gekko(CpuBus& bus, std::span<const std::uint8_t> instruction_ram = {});
+    // Direct data access to ordinary RAM starting at physical zero. The mapping must
+    // stay valid until replaced. An empty span restores bus access for all data.
+    void set_fastmem(std::span<std::uint8_t> ram);
 
     // Power-on state: pc at the system reset vector 0xFFF00100, MSR[IP] set, the rest zero.
     void reset();
@@ -291,6 +294,7 @@ private:
 
     CpuBus& bus_;
     std::span<const std::uint8_t> instruction_ram_;
+    std::span<std::uint8_t> data_ram_;
     GekkoState s_;
     const GekkoDecodeTables* tables_;
 };

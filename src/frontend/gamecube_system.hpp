@@ -20,7 +20,10 @@ public:
     static constexpr int kScreenHeight = 480;
 
     // nullptr (reason on stderr) when the disc cannot be opened or booted.
-    [[nodiscard]] static std::unique_ptr<GameCubeSystem> create(const std::filesystem::path& disc);
+    [[nodiscard]] static std::unique_ptr<GameCubeSystem> create(const std::filesystem::path& disc,
+                                                               bool cpu_jit = false, bool idle_skip = false,
+                                                               bool threaded_gx = false, bool anisotropic = false,
+                                                               bool async_copies = false);
 
     [[nodiscard]] std::string_view name() const override { return "GameCube"; }
     [[nodiscard]] int screen_width() const override { return kScreenWidth; }
@@ -39,13 +42,16 @@ public:
     void handle_gamepad_button(SDL_GamepadButton button, bool pressed) override;
     void handle_gamepad_axis(SDL_GamepadAxis axis, std::int16_t value) override;
     void render(std::span<std::uint32_t> argb_pixels) const override;
+    [[nodiscard]] gc::Image native_image() const { return gc_->xfb(); }
     [[nodiscard]] bool sound_active() const override { return false; }
 
     void draw_debug_windows() override;
 
 private:
-    GameCubeSystem(std::filesystem::path disc, std::unique_ptr<gc::GameCube> gc)
-        : disc_(std::move(disc)), gc_(std::move(gc)) {}
+    GameCubeSystem(std::filesystem::path disc, std::unique_ptr<gc::GameCube> gc, bool cpu_jit, bool idle_skip, bool threaded_gx, bool anisotropic,
+                   bool async_copies)
+        : disc_(std::move(disc)), gc_(std::move(gc)), cpu_jit_(cpu_jit), idle_skip_(idle_skip), threaded_gx_(threaded_gx), async_copies_(async_copies),
+          anisotropic_(anisotropic) {}
 
     // Runs `body`, catching the machine's errors into stop_reason_.
     template <typename F>
@@ -54,6 +60,11 @@ private:
 
     std::filesystem::path disc_;
     std::unique_ptr<gc::GameCube> gc_;
+    bool cpu_jit_ = false;
+    bool idle_skip_ = false;
+    bool threaded_gx_ = false;
+    bool async_copies_ = false;
+    bool anisotropic_ = false;
     std::string stop_reason_;  // empty while running
     std::uint16_t key_buttons_ = 0, pad_buttons_ = 0;  // PadState::buttons layout
     std::uint8_t stick_keys_ = 0, c_keys_ = 0;         // up, down, left, right held

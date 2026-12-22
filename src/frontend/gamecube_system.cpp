@@ -82,21 +82,23 @@ std::uint8_t stick_byte(std::int16_t pad, bool keys_negative, bool keys_positive
 // The GX's device: Direct3D 11 on the graphics card, or WARP (Direct3D's software rasterizer,
 // always present on Windows 10/11) when the card's device cannot be created. A WARP failure
 // throws gx::BackendError.
-std::unique_ptr<gc::gx::Backend> make_gx_backend() {
+std::unique_ptr<gc::gx::Backend> make_gx_backend(bool anisotropic) {
     try {
-        return gc::gx::make_d3d11_backend(false);
+        return gc::gx::make_d3d11_backend(false, anisotropic);
     } catch (const gc::gx::BackendError& e) {
         std::cerr << "Warning: " << e.what() << "; the GameCube GX falls back to WARP (software).\n";
-        return gc::gx::make_d3d11_backend(true);
+        return gc::gx::make_d3d11_backend(true, anisotropic);
     }
 }
 
 }  // namespace
 
-std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::path& disc) {
+std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::path& disc, bool cpu_jit,
+                                                       bool idle_skip, bool threaded_gx, bool anisotropic,
+                                                       bool async_copies) {
     std::unique_ptr<gc::GameCube> machine;
     try {
-        machine = gc::GameCube::create(disc, make_gx_backend());
+        machine = gc::GameCube::create(disc, make_gx_backend(anisotropic));
     } catch (const gc::gx::BackendError& e) {
         std::cerr << "The GameCube GX device (Direct3D 11, hardware and WARP) could not be created: " << e.what() << '\n';
         return nullptr;
@@ -105,7 +107,18 @@ std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::pa
         return nullptr;
     }
     if (!machine) return nullptr;
-    return std::unique_ptr<GameCubeSystem>(new GameCubeSystem(disc, std::move(machine)));
+    if (cpu_jit && !machine->set_cpu_jit(true)) {
+        std::cerr << "The experimental GameCube CPU JIT is unavailable in this build.\n";
+        return nullptr;
+    }
+    machine->set_idle_skip(idle_skip);
+    machine->set_threaded_gx(threaded_gx);
+    if (async_copies && !machine->set_deferred_copies(true)) {
+        std::cerr << "Asynchronous GameCube EFB copies are unavailable on this system.\n";
+        return nullptr;
+    }
+    return std::unique_ptr<GameCubeSystem>(new GameCubeSystem(disc, std::move(machine), cpu_jit, idle_skip, threaded_gx, anisotropic,
+                                                                    async_copies));
 }
 
 template <typename F>
@@ -129,7 +142,11 @@ void GameCubeSystem::step_instruction() {
 
 void GameCubeSystem::reset() {
     try {
-        if (auto machine = gc::GameCube::create(disc_, make_gx_backend())) {
+        if (auto machine = gc::GameCube::create(disc_, make_gx_backend(anisotropic_))) {
+            machine->set_cpu_jit(cpu_jit_);
+            machine->set_idle_skip(idle_skip_);
+            machine->set_threaded_gx(threaded_gx_);
+            machine->set_deferred_copies(async_copies_);
             gc_ = std::move(machine);
             stop_reason_.clear();
         }
@@ -203,10 +220,16 @@ void GameCubeSystem::render(std::span<std::uint32_t> argb_pixels) const {
         std::fill(argb_pixels.begin(), argb_pixels.end(), 0xFF000000);
         return;
     }
+    if (img.width == kScreenWidth && img.height == kScreenHeight) {
+        std::copy(img.argb.begin(), img.argb.end(), argb_pixels.begin());
+        return;
+    }
+    std::array<int, kScreenWidth> source_x{};
+    for (int x = 0; x < kScreenWidth; ++x) source_x[x] = x * img.width / kScreenWidth;
     for (int y = 0; y < kScreenHeight; ++y) {
         const int sy = y * img.height / kScreenHeight;
         for (int x = 0; x < kScreenWidth; ++x) {
-            const int sx = x * img.width / kScreenWidth;
+            const int sx = source_x[x];
             argb_pixels[static_cast<std::size_t>(y * kScreenWidth + x)] =
                 img.argb[static_cast<std::size_t>(sy * img.width + sx)];
         }

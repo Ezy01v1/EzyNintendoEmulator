@@ -4,6 +4,9 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 #include "gc/gx/gx_state.hpp"
 
@@ -52,74 +55,112 @@ Rows clamp_rows(const TextureCopy& copy, Rect src) {
     return {copy.clamp_top ? src.y : 0, (copy.clamp_bottom ? src.y + src.height : kEfbHeight) - 1};
 }
 
-// SampleEFB0: one sample of texel (tx, ty) with the vertical offset `dy` (-1, 0, 1 samples),
-// as 8-bit RGBA (r in bits 0-7).
+template<std::uint32_t Format>
+std::uint32_t quantize_color(std::uint32_t rgba) {
+    if constexpr (Format == kRgba6Z24) {
+        return (rgba & 0xFCFCFCFCu) | (rgba >> 6 & 0x03030303u);
+    } else if constexpr (Format == kRgb565Z16) {
+        return 0xFF000000u | (rgba & 0x00F8FCF8u) | (rgba >> 5 & 0x00070007u) | (rgba >> 6 & 0x00000300u);
+    } else {
+        return rgba | 0xFF000000u;
+    }
+}
+
+// SampleEFB0 for one row, in 8-bit RGBA (red in the low byte). The vertical filter
+// reuses this row for its neighbouring output rows.
 class Sampler {
 public:
     Sampler(const TextureCopy& copy, Rect src, Rect area, std::span<const std::uint32_t> pixels)
         : copy_(copy), src_(src), area_(area), pixels_(pixels), rows_(clamp_rows(copy, src)) {}
 
-    std::uint32_t sample(int tx, int ty, int dy) const {
-        const bool depth = copy_.efb_format == kZ24;
-        int cols[2], rows[2];
-        int ncols = 1, nrows = 1;
-        if (!copy_.half) {
-            cols[0] = clamp_col(src_.x + tx);
-            rows[0] = std::clamp(src_.y + ty + dy, rows_.top, rows_.bottom);
-        } else {
-            // The corner (x, v) between pixels x - 1, x and rows v - 1, v.
-            const int x = src_.x + 2 * tx + 1, v = src_.y + 2 * ty + 1 + 2 * dy;
-            if (depth) {  // point sampling at the corner reads pixel (x, v)
-                cols[0] = clamp_col(x);
-                rows[0] = std::clamp(v, rows_.top, rows_.bottom);
-            } else {
-                cols[0] = clamp_col(x - 1), cols[1] = clamp_col(x), ncols = 2;
-                // clamp_tb clamps v to a row's centre: that row alone.
-                if (v <= rows_.top) {
-                    rows[0] = rows_.top;
-                } else if (v > rows_.bottom) {
-                    rows[0] = rows_.bottom;
-                } else {
-                    rows[0] = v - 1, rows[1] = v, nrows = 2;
-                }
-            }
+    void sample_row(int ty, std::span<std::uint32_t> out) const {
+        switch (copy_.efb_format) {
+        case kRgba6Z24: sample_row<kRgba6Z24>(ty, out); break;
+        case kRgb565Z16: sample_row<kRgb565Z16>(ty, out); break;
+        case kZ24: sample_row<kZ24>(ty, out); break;
+        default: sample_row<kRgb8Z24>(ty, out); break;
         }
-        if (depth) {
-            const std::uint32_t z = at(cols[0], rows[0]) & 0xFFFFFF;
-            return 0xFF000000u | (z & 0xFF) << 16 | (z >> 8 & 0xFF) << 8 | z >> 16;
-        }
-        std::uint32_t sum[4]{};
-        for (int r = 0; r < nrows; ++r)
-            for (int c = 0; c < ncols; ++c) {
-                const std::uint32_t p = at(cols[c], rows[r]);
-                for (int ch = 0; ch < 4; ++ch) sum[ch] += channel(p, ch);
-            }
-        const auto n = static_cast<std::uint32_t>(nrows * ncols);
-        std::uint32_t out[4];
-        for (int ch = 0; ch < 4; ++ch) {
-            switch (copy_.efb_format) {
-            case kRgba6Z24: {  // RGBA8ToRGBA6
-                const std::uint32_t v = round_even(sum[ch], n);
-                out[ch] = (v & 0xFC) | v >> 6;
-                break;
-            }
-            case kRgb565Z16: {  // RGBA8ToRGB565
-                const std::uint32_t v = round_even(sum[ch], n);
-                out[ch] = ch == 3 ? 255 : ch == 1 ? (v & 0xFC) | v >> 6 : (v & 0xF8) | v >> 5;
-                break;
-            }
-            default:  // RGBA8ToRGB8, then uint4(tex_sample * 255.0) truncates
-                out[ch] = ch == 3 ? 255 : sum[ch] / n;
-            }
-        }
-        return out[3] << 24 | out[2] << 16 | out[1] << 8 | out[0];
     }
 
 private:
-    static int clamp_col(int x) { return std::clamp(x, 0, kEfbWidth - 1); }
-    std::uint32_t at(int x, int y) const {
-        return pixels_[static_cast<std::size_t>(y - area_.y) * static_cast<std::size_t>(area_.width) +
-                       static_cast<std::size_t>(x - area_.x)];
+    const std::uint32_t* row(int y) const {
+        const auto clamped = std::clamp(y, rows_.top, rows_.bottom);
+        return pixels_.data() + static_cast<std::size_t>(clamped - area_.y) * static_cast<std::size_t>(area_.width);
+    }
+
+    int column(int x) const { return std::clamp(x, 0, kEfbWidth - 1) - area_.x; }
+
+    template<std::uint32_t Format>
+    void sample_row(int ty, std::span<std::uint32_t> out) const {
+        const int step = copy_.half ? 2 : 1;
+        const int y = src_.y + step * ty + step - 1;
+        const auto* lower = row(y);
+        if constexpr (Format == kZ24) {
+            int x = src_.x + step - 1;
+            for (auto& texel : out) {
+                const auto z = lower[column(x)];
+                texel = 0xFF000000u | (z & 0xFFu) << 16 | (z & 0xFF00u) | (z >> 16 & 0xFFu);
+                x += step;
+            }
+        } else if (!copy_.half) {
+            int x = src_.x;
+            for (auto& texel : out) texel = quantize_color<Format>(lower[column(x++)]);
+        } else {
+            // At a clamped edge both rows name the same pixel row, so averaging four taps
+            // gives exactly the same value as averaging the two horizontal taps.
+            const auto* upper = row(y - 1);
+            int x = src_.x;
+#if defined(_M_X64) || defined(__SSE2__)
+            // Each vector holds four source pixels. Widen before summing so all
+            // four samples participate in one round-to-even, including alpha.
+            const auto pairs = [](__m128i pixels) {
+                const auto zero = _mm_setzero_si128();
+                const auto lo = _mm_unpacklo_epi8(pixels, zero);
+                const auto hi = _mm_unpackhi_epi8(pixels, zero);
+                return _mm_add_epi16(_mm_unpacklo_epi64(lo, hi), _mm_unpackhi_epi64(lo, hi));
+            };
+            while (out.size() >= 4 && x <= kEfbWidth - 8 && x - area_.x <= area_.width - 8) {
+                const auto two = [&](int offset) {
+                    const auto pos = x - area_.x + offset;
+                    auto sum = _mm_add_epi16(pairs(_mm_loadu_si128(reinterpret_cast<const __m128i*>(upper + pos))),
+                                             pairs(_mm_loadu_si128(reinterpret_cast<const __m128i*>(lower + pos))));
+                    if constexpr (Format != kRgb8Z24) {
+                        const auto one = _mm_set1_epi16(1);
+                        const auto odd = _mm_and_si128(_mm_srli_epi16(sum, 2), one);
+                        sum = _mm_add_epi16(sum, _mm_add_epi16(one, odd));
+                    }
+                    return _mm_srli_epi16(sum, 2);
+                };
+                auto packed = _mm_packus_epi16(two(0), two(4));
+                if constexpr (Format == kRgba6Z24) {
+                    packed = _mm_or_si128(_mm_and_si128(packed, _mm_set1_epi8(-4)),
+                                          _mm_and_si128(_mm_srli_epi16(packed, 6), _mm_set1_epi32(0x03030303)));
+                } else if constexpr (Format == kRgb565Z16) {
+                    const auto rb = _mm_and_si128(_mm_srli_epi32(packed, 5), _mm_set1_epi32(0x00070007));
+                    const auto g = _mm_and_si128(_mm_srli_epi32(packed, 6), _mm_set1_epi32(0x00000300));
+                    packed = _mm_or_si128(_mm_and_si128(packed, _mm_set1_epi32(0x00F8FCF8)),
+                                          _mm_or_si128(rb, _mm_or_si128(g, _mm_set1_epi32(~0x00FFFFFF))));
+                } else {
+                    packed = _mm_or_si128(packed, _mm_set1_epi32(~0x00FFFFFF));
+                }
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data()), packed);
+                out = out.subspan(4);
+                x += 8;
+            }
+#endif
+            for (auto& texel : out) {
+                const int left = column(x), right = column(x + 1);
+                const auto a = upper[left], b = upper[right], c = lower[left], d = lower[right];
+                std::uint32_t rgba = 0;
+                for (int ch = 0; ch < 4; ++ch) {
+                    const auto sum = channel(a, ch) + channel(b, ch) + channel(c, ch) + channel(d, ch);
+                    const auto avg = Format == kRgb8Z24 ? sum / 4 : round_even(sum, 4);
+                    rgba |= avg << (8 * ch);
+                }
+                texel = quantize_color<Format>(rgba);
+                x += 2;
+            }
+        }
     }
 
     const TextureCopy& copy_;
@@ -183,6 +224,16 @@ Rect texture_copy_area(const TextureCopy& copy, Rect src) {
 
 std::vector<std::uint32_t> sample_texture_copy(const TextureCopy& copy, Rect src, Rect area,
                                                std::span<const std::uint32_t> pixels) {
+    if (src.width < 0 || src.height < 0 || src.width > kEfbWidth || src.height > kEfbHeight)
+        throw GxError("invalid EFB copy dimensions", 0x52);
+    const auto size = texture_copy_size(copy, src);
+    std::vector<std::uint32_t> texels(static_cast<std::size_t>(size.padded_width) * size.padded_height);
+    sample_texture_into(copy, src, area, pixels, texels);
+    return texels;
+}
+
+void sample_texture_into(const TextureCopy& copy, Rect src, Rect area,
+                         std::span<const std::uint32_t> pixels, std::span<std::uint32_t> texels) {
     if (area != texture_copy_area(copy, src) ||
         pixels.size() != static_cast<std::size_t>(area.width) * static_cast<std::size_t>(area.height)) {
         throw GxError("EFB copy to a texture: " + std::to_string(pixels.size()) + " EFB pixels for a " +
@@ -191,6 +242,18 @@ std::vector<std::uint32_t> sample_texture_copy(const TextureCopy& copy, Rect src
     }
     const TextureCopySize s = texture_copy_size(copy, src);
     const Sampler sampler(copy, src, area, pixels);
+    const auto width = static_cast<std::size_t>(s.padded_width);
+    if (texels.size() != width * static_cast<std::size_t>(s.padded_height))
+        throw GxError("wrong texture copy output size", 0x52);
+    if (texels.empty()) return;
+    const auto output_row = [&](int y) {
+        return std::span(texels).subspan(static_cast<std::size_t>(y) * width, width);
+    };
+    if (copy.filter == std::array<std::uint32_t, 3>{0, 64, 0} && copy.gamma == 1.0f && !copy.intensity) {
+        for (int y = 0; y < s.padded_height; ++y) sampler.sample_row(y, output_row(y));
+        return;
+    }
+
     // Gamma: round(pow(c / 255, 1 / gamma) * 255) per value, as the shader computes it.
     std::array<std::uint32_t, 256> gamma{};
     for (std::uint32_t c = 0; c < 256; ++c) {
@@ -198,16 +261,54 @@ std::vector<std::uint32_t> sample_texture_copy(const TextureCopy& copy, Rect src
                                       : static_cast<std::uint32_t>(std::round(
                                             std::pow(static_cast<float>(c) / 255.0f, 1.0f / copy.gamma) * 255.0f));
     }
-    std::vector<std::uint32_t> texels;
-    texels.reserve(static_cast<std::size_t>(s.padded_width) * static_cast<std::size_t>(s.padded_height));
+    std::vector<std::uint32_t> rows(3 * width);
+    std::array<int, 3> row_indices{-2, -2, -2};
+    const auto sample_row = [&](int y) {
+        const auto slot = static_cast<std::size_t>((y + 1) % 3);
+        auto row = std::span(rows).subspan(slot * width, width);
+        if (row_indices[slot] != y) {
+            sampler.sample_row(y, row);
+            row_indices[slot] = y;
+        }
+        return row;
+    };
     for (int ty = 0; ty < s.padded_height; ++ty) {
-        for (int tx = 0; tx < s.padded_width; ++tx) {
-            const std::uint32_t above = sampler.sample(tx, ty, -1), row = sampler.sample(tx, ty, 0),
-                                below = sampler.sample(tx, ty, 1);
+        const auto row = sample_row(ty);
+        const auto above = copy.filter[0] == 0 ? row : sample_row(ty - 1);
+        const auto below = copy.filter[2] == 0 ? row : sample_row(ty + 1);
+        auto out = output_row(ty);
+        std::size_t tx = 0;
+#if defined(_M_X64) || defined(__SSE2__)
+        // With at most 256 units of filter weight, a 16-bit channel sum cannot
+        // overflow. Retain the GPU's nine-bit wrap and the original alpha.
+        if (!copy.intensity && copy.gamma == 1.f &&
+            copy.filter[0] <= 64 && copy.filter[1] <= 128 && copy.filter[2] <= 64) {
+            const auto zero = _mm_setzero_si128();
+            const auto weight = [&](unsigned i) { return _mm_set1_epi16(static_cast<short>(copy.filter[i])); };
+            const auto a = weight(0), b = weight(1), c = weight(2);
+            const auto filter = [&](__m128i top, __m128i middle, __m128i bottom) {
+                auto sum = _mm_add_epi16(_mm_mullo_epi16(top, a), _mm_mullo_epi16(bottom, c));
+                sum = _mm_add_epi16(sum, _mm_mullo_epi16(middle, b));
+                return _mm_and_si128(_mm_srli_epi16(sum, 6), _mm_set1_epi16(511));
+            };
+            for (; tx + 4 <= width; tx += 4) {
+                const auto get = [&](auto input) {
+                    return _mm_loadu_si128(reinterpret_cast<const __m128i*>(input.data() + tx));
+                };
+                const auto t = get(above), m = get(row), d = get(below);
+                const auto lo = filter(_mm_unpacklo_epi8(t, zero), _mm_unpacklo_epi8(m, zero), _mm_unpacklo_epi8(d, zero));
+                const auto hi = filter(_mm_unpackhi_epi8(t, zero), _mm_unpackhi_epi8(m, zero), _mm_unpackhi_epi8(d, zero));
+                const auto alpha = _mm_set1_epi32(~0x00FFFFFF);
+                const auto rgb = _mm_andnot_si128(alpha, _mm_packus_epi16(lo, hi));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data() + tx), _mm_or_si128(rgb, _mm_and_si128(m, alpha)));
+            }
+        }
+#endif
+        for (; tx < width; ++tx) {
             std::uint32_t c[3];
             for (int ch = 0; ch < 3; ++ch) {
-                const std::uint32_t v = (channel(above, ch) * copy.filter[0] + channel(row, ch) * copy.filter[1] +
-                                         channel(below, ch) * copy.filter[2]) >> 6;
+                const std::uint32_t v = (channel(above[tx], ch) * copy.filter[0] + channel(row[tx], ch) * copy.filter[1] +
+                                         channel(below[tx], ch) * copy.filter[2]) >> 6;
                 c[ch] = gamma[std::min(v & 0x1FFu, 255u)];
             }
             if (copy.intensity) {
@@ -220,14 +321,14 @@ std::vector<std::uint32_t> sample_texture_copy(const TextureCopy& copy, Rect src
                 c[1] = yuv(-38 * r, -74 * g, 112 * b, 128);
                 c[2] = yuv(112 * r, -94 * g, -18 * b, 128);
             }
-            texels.push_back((row & 0xFF000000u) | c[2] << 16 | c[1] << 8 | c[0]);
+            out[tx] = (row[tx] & 0xFF000000u) | c[2] << 16 | c[1] << 8 | c[0];
         }
     }
-    return texels;
 }
 
 void encode_efb_copy(EfbCopyFormat format, std::span<const std::uint32_t> texels, int padded_width,
-                     int padded_height, std::span<std::uint8_t> mem1, std::uint32_t dest, std::uint32_t stride) {
+                     int padded_height, std::span<std::uint8_t> mem1, std::uint32_t dest, std::uint32_t stride,
+                     Mem1Writes writes) {
     const Block b = block_of(format);
     if (padded_width <= 0 || padded_height <= 0 || padded_width % b.width != 0 || padded_height % b.height != 0) {
         encode_error(dest, std::to_string(padded_width) + "x" + std::to_string(padded_height) +
@@ -245,9 +346,52 @@ void encode_efb_copy(EfbCopyFormat format, std::span<const std::uint32_t> texels
         encode_error(dest, std::to_string(blocks_y) + " rows of " + std::to_string(row_bytes) + " bytes, stride " +
                                std::to_string(stride) + ", run past MEM1");
     }
+    writes.note(dest, static_cast<std::size_t>((blocks_y - 1) * stride + row_bytes));
     for (std::uint64_t by = 0; by < blocks_y; ++by) {
         for (std::uint64_t bx = 0; bx < blocks_x; ++bx) {
             std::uint8_t* out = mem1.data() + dest + by * stride + bx * static_cast<std::uint64_t>(b.bytes);
+#if defined(_M_X64) || defined(__SSE2__)
+            if (format == EfbCopyFormat::A8) {
+                const auto* first = texels.data() + by * 4 * padded_width + bx * 8;
+                for (unsigned row = 0; row < 4; ++row) {
+                    const auto* p = first + row * padded_width;
+                    const auto lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+                    const auto hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 4));
+                    const auto a = _mm_packs_epi32(_mm_srli_epi32(lo, 24), _mm_srli_epi32(hi, 24));
+                    _mm_storel_epi64(reinterpret_cast<__m128i*>(out + row * 8), _mm_packus_epi16(a, a));
+                }
+                continue;
+            }
+            // Four 16-bit texels per row. RGBA8 has a second green/blue plane.
+            if (format == EfbCopyFormat::RGBA8 || format == EfbCopyFormat::RA8 ||
+                format == EfbCopyFormat::RG8 || format == EfbCopyFormat::RGB565) {
+                const auto* first = texels.data() + by * 4 * padded_width + bx * 4;
+                const auto mask = _mm_set1_epi32(255);
+                for (unsigned row = 0; row < 4; ++row) {
+                    const auto v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(first + row * padded_width));
+                    auto pair = v;  // RG8 stores G then R.
+                    if (format == EfbCopyFormat::RGB565) {
+                        const auto r = _mm_slli_epi32(_mm_and_si128(v, _mm_set1_epi32(0xF8)), 8);
+                        const auto g = _mm_and_si128(_mm_srli_epi32(v, 5), _mm_set1_epi32(0x7E0));
+                        const auto blue = _mm_and_si128(_mm_srli_epi32(v, 19), _mm_set1_epi32(31));
+                        pair = _mm_or_si128(r, _mm_or_si128(g, blue));
+                    }
+                    if (format == EfbCopyFormat::RGBA8 || format == EfbCopyFormat::RA8) {
+                        pair = _mm_or_si128(_mm_srli_epi32(v, 24), _mm_slli_epi32(_mm_and_si128(v, mask), 8));
+                    } else {
+                        pair = _mm_or_si128(_mm_srli_epi16(pair, 8), _mm_slli_epi16(pair, 8));
+                    }
+                    const auto pack = [](__m128i x) {
+                        const auto sx = _mm_srai_epi32(_mm_slli_epi32(x, 16), 16);
+                        return _mm_packs_epi32(sx, sx);
+                    };
+                    _mm_storel_epi64(reinterpret_cast<__m128i*>(out + row * 8), pack(pair));
+                    if (format == EfbCopyFormat::RGBA8)
+                        _mm_storel_epi64(reinterpret_cast<__m128i*>(out + 32 + row * 8), pack(_mm_srli_epi32(v, 8)));
+                }
+                continue;
+            }
+#endif
             int i = 0;  // texel index in the block, row-major
             for (int y = 0; y < b.height; ++y) {
                 for (int x = 0; x < b.width; ++x, ++i) {

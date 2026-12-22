@@ -1,15 +1,24 @@
 // Headless GameCube runner (design, "Runner y ezyemu").
 //
-//   ezy_gc_runner <disc.iso|.gcm> --fields N [--screenshot out.bmp [--screenshot-every N]] [--trace N]
+//   ezy_gc_runner <disc.iso|.gcm> --fields N [--stats-every N]
 //       HLE-boots the disc and runs N fields (default 600), printing the stats every 60 fields
-//       and at the end. --screenshot saves the XFB (what the VI shows) as a 24-bit BMP, also
-//       when emulation stopped. On an unimplemented instruction, MMIO register or disc command
+//       by default and at the end. --screenshot saves the XFB as a 24-bit BMP, also when
+//       emulation stops. --screenshot-every N adds periodic BMPs and --screenshot-from N
+//       sets the first field eligible for those captures.
+//       On an unimplemented instruction, MMIO register or disc command
 //       it prints the pc, the word or address, and the last --trace PCs executed (default 64),
 //       and exits with code 1.
 //   --dump-end: debugging; after the run, also prints the pc, the PC trace and the DSP's log
 //       (the microcode the DSP ROM booted and the last CPU->DSP mails).
 //   --gx-warp: the GX draws on WARP (Direct3D 11's software rasterizer) instead of the PC's
 //       graphics card (the default, Direct3D 11 hardware).
+//   --profile out.csv [--profile-from N]: instrument interpreter steps and native chains
+//       from field N (inclusive). Timers affect performance. Benchmark separately.
+//   --gx-profile-from N: report inclusive GX stage times from field N (1-based).
+//       Map times include synchronization. Nested stages overlap their parents.
+//   --cpu-jit: run supported blocks through the experimental Gekko JIT.
+//   --gc-async-copies: keep EFB copies on the GPU until something reads them (experimental).
+//   --gc-idle-skip: skip validated polling loops (experimental).
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -24,6 +33,8 @@
 
 #include "gc/dsp.hpp"
 #include "gc/gamecube.hpp"
+#include "gc/gekko/gekko_jit.hpp"
+#include "gc/gx/deferred_copies.hpp"
 #include "gc/gx_d3d11/d3d11_backend.hpp"
 #include "gc_run.hpp"
 
@@ -68,9 +79,23 @@ bool parse_int(const char* text, int& value) {
 }
 
 // --dump-end.
+void print_jit_stats(const ezy::gc::GameCube& gc) {
+    if (const auto* jit = gc.cpu_jit()) {
+        std::cout << "JIT direct links " << jit->direct_links() << ", partial FIFO stores " << jit->partial_stores() << '\n';
+        std::cout << "JIT calls " << jit->blocks() << ", retiring 0-2 instructions " << jit->short_blocks()
+                  << ", code bytes " << jit->code_bytes() << ", cache flushes " << jit->flushes()
+                  << ", native links " << jit->linked_blocks() << '\n'
+                  << "JIT threaded links " << jit->threaded_links() << '\n';
+    }
+}
+
 void dump_state(ezy::gc::GameCube& gc) {
+    print_jit_stats(gc);
     using ezy::gc_runner::hex32;
     std::cout << "pc " << hex32(gc.cpu().pc()) << ", lr " << hex32(gc.cpu().lr()) << '\n';
+    const auto& cpu = gc.cpu().state();
+    std::cout << "IBAT0 " << hex32(cpu.ibat[0]) << " " << hex32(cpu.ibat[1])
+              << " DBAT0 " << hex32(cpu.dbat[0]) << " " << hex32(cpu.dbat[1]) << "\n";
     const auto pcs = gc.recent_pcs();
     std::cout << "last " << pcs.size() << " pcs, oldest first:\n";
     for (const std::uint32_t pc : pcs) std::cout << "    " << hex32(pc) << '\n';
@@ -89,8 +114,28 @@ void dump_state(ezy::gc::GameCube& gc) {
     std::cout << '\n';
 }
 
+bool write_profile(const std::string& path, const ezy::gc::InstructionProfile& profile) {
+    std::ofstream out(path);
+    out << "mode,pc,word,calls,instructions,ns,burst_calls,burst_ns\n";
+    const auto row = [&](const char* mode, std::uint64_t key, const auto& sample) {
+        out << mode << ',' << ezy::gc_runner::hex32(static_cast<std::uint32_t>(key >> 32)) << ','
+            << ezy::gc_runner::hex32(static_cast<std::uint32_t>(key)) << ',' << sample.calls << ','
+            << sample.instructions << ',' << sample.ns << ','
+            << sample.burst_calls << ',' << sample.burst_ns << '\n';
+    };
+    row("native_chain", 0, profile.native);
+    row("jit_miss", 0, profile.fallback);
+    row("interrupt_or_nonram", 0, profile.interrupt);
+    for (const auto& [key, sample] : profile.interpreted) row("interpreter", key, sample);
+    out.close();
+    return static_cast<bool>(out);
+}
+
 int usage() {
-    std::cerr << "Usage: ezy_gc_runner <disc.iso|.gcm> --fields N [--screenshot out.bmp] [--trace N] [--dump-end] [--gx-warp]\n";
+    std::cerr << "Usage: ezy_gc_runner <disc.iso|.gcm> --fields N [--stats-every N]\n"
+              << "       [--screenshot out.bmp [--screenshot-every N [--screenshot-from N]]]\n"
+              << "       [--profile out.csv [--profile-from N]] [--gx-profile-from N]\n"
+              << "       [--trace N] [--dump-end] [--gx-warp] [--cpu-jit] [--gc-idle-skip] [--gc-dual-core] [--gc-async-copies] [--gc-anisotropic]\n";
     return 2;
 }
 
@@ -98,21 +143,43 @@ int usage() {
 
 int main(int argc, char* argv[]) {
     if (argc < 2) return usage();
-    int fields = 600, trace = 64, screenshot_every = 0;
-    std::string screenshot;
-    bool dump_end = false, gx_warp = false;
+    int fields = 600, trace = 64, stats_every = 60, screenshot_every = 0, screenshot_from = 0;
+    int profile_from = 0, gx_profile_from = 0;
+    std::string screenshot, profile_path;
+    bool dump_end = false, gx_warp = false, cpu_jit = false, idle_skip = false, threaded_gx = false, anisotropic = false;
+    bool async_copies = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--fields" && i + 1 < argc) {
             if (!parse_int(argv[++i], fields)) return usage();
+        } else if (arg == "--stats-every" && i + 1 < argc) {
+            if (!parse_int(argv[++i], stats_every) || stats_every <= 0) return usage();
         } else if (arg == "--trace" && i + 1 < argc) {
             if (!parse_int(argv[++i], trace)) return usage();
+        } else if (arg == "--gx-profile-from" && i + 1 < argc) {
+            if (!parse_int(argv[++i], gx_profile_from) || gx_profile_from <= 0) return usage();
+        } else if (arg == "--profile" && i + 1 < argc) {
+            profile_path = argv[++i];
+        } else if (arg == "--profile-from" && i + 1 < argc) {
+            if (!parse_int(argv[++i], profile_from) || profile_from <= 0) return usage();
         } else if (arg == "--dump-end") {
             dump_end = true;
         } else if (arg == "--gx-warp") {
             gx_warp = true;
+        } else if (arg == "--cpu-jit") {
+            cpu_jit = true;
+        } else if (arg == "--gc-anisotropic") {
+            anisotropic = true;
+        } else if (arg == "--gc-async-copies") {
+            async_copies = true;
+        } else if (arg == "--gc-dual-core") {
+            threaded_gx = true;
+        } else if (arg == "--gc-idle-skip") {
+            idle_skip = true;
         } else if (arg == "--screenshot-every" && i + 1 < argc) {
             if (!parse_int(argv[++i], screenshot_every) || screenshot_every <= 0) return usage();
+        } else if (arg == "--screenshot-from" && i + 1 < argc) {
+            if (!parse_int(argv[++i], screenshot_from) || screenshot_from <= 0) return usage();
         } else if (arg == "--screenshot" && i + 1 < argc) {
             screenshot = argv[++i];
         } else {
@@ -120,11 +187,14 @@ int main(int argc, char* argv[]) {
             return usage();
         }
     }
+    if (gx_profile_from > fields) return usage();
+    if (profile_from && (profile_path.empty() || profile_from > fields)) return usage();
     if (screenshot_every > 0 && screenshot.empty()) return usage();
+    if (screenshot_from > 0 && (screenshot_every == 0 || screenshot_from > fields)) return usage();
 
     std::unique_ptr<ezy::gc::gx::Backend> backend;
     try {
-        backend = ezy::gc::gx::make_d3d11_backend(gx_warp);
+        backend = ezy::gc::gx::make_d3d11_backend(gx_warp, anisotropic);
     } catch (const std::exception& e) {
         std::cerr << "The GX device could not be created: " << e.what() << '\n';
         return 1;
@@ -137,6 +207,16 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     if (!gc) return 1;  // Disc::open printed why
+    if (cpu_jit && !gc->set_cpu_jit(true)) {
+        std::cerr << "The experimental GameCube CPU JIT is unavailable in this build.\n";
+        return 2;
+    }
+    gc->set_idle_skip(idle_skip);
+    gc->set_threaded_gx(threaded_gx);
+    if (async_copies && !gc->set_deferred_copies(true)) {
+        std::cerr << "Asynchronous EFB copies are unavailable on this system.\n";
+        return 1;
+    }
     gc->set_pc_trace(static_cast<std::size_t>(trace));
 
     // Writes the XFB the VI shows as a BMP.
@@ -145,6 +225,7 @@ int main(int argc, char* argv[]) {
         const std::vector<char> bmp = encode_bmp(img);
         std::ofstream file(path, std::ios::binary);
         file.write(bmp.data(), static_cast<std::streamsize>(bmp.size()));
+        file.close();
         if (!file) {
             std::cerr << "Could not write " << path << '\n';
             return false;
@@ -156,14 +237,68 @@ int main(int argc, char* argv[]) {
     std::string stem = screenshot;
     if (stem.size() > 4 && stem.compare(stem.size() - 4, 4, ".bmp") == 0) stem.resize(stem.size() - 4);
     std::function<void(int)> on_field;
-    if (screenshot_every > 0) {
+    bool periodic_capture_failed = false;
+    auto& timings = gc->backend().profile;
+    timings.enabled = gx_profile_from == 1;
+    if (screenshot_every > 0 || gx_profile_from > 1) {
         on_field = [&](int field) {
-            if (field % screenshot_every == 0) save_xfb(stem + "_" + std::to_string(field) + ".bmp");
+            if (field == gx_profile_from - 1) timings.enabled = true;
+            if (screenshot_every > 0 && field >= screenshot_from && field % screenshot_every == 0) {
+                if (dump_end) {
+                    print_jit_stats(*gc);
+                    std::cout << "Field " << field << " native " << gc->jit_instructions()
+                              << " polling " << gc->idle_instructions() << std::endl;
+                }
+                const bool saved = save_xfb(stem + "_" + std::to_string(field) + ".bmp");
+                periodic_capture_failed |= !saved;
+            }
         };
     }
 
-    const ezy::gc_runner::RunReport report = ezy::gc_runner::run_fields(*gc, fields, std::cout, 60, on_field);
+    ezy::gc::InstructionProfile profile;
+    const auto report = ezy::gc_runner::run_fields(*gc, fields, std::cout, stats_every, on_field,
+                                                   profile_path.empty() ? nullptr : &profile, profile_from);
+    if (gx_profile_from) {
+        // run_fields can also return after a CPU exception with outstanding draws.
+        try {
+            gc->set_threaded_gx(false);
+        } catch (const std::exception& error) {
+            std::cerr << "GX worker failed: " << error.what() << '\n';
+            return 1;
+        }
+        const auto print = [](const char* stage, const auto& sample) {
+            std::cout << "GX profile " << stage << " calls=" << sample.calls << " inclusive_ns=" << sample.ns << '\n';
+        };
+        print("run_cp", timings.run_cp);
+        print("load_vertices", timings.load_vertices);
+        print("enqueue", timings.enqueue);
+        print("drain", timings.drain);
+        print("transform", timings.transform);
+        print("assemble", timings.assemble);
+        print("draw_state", timings.draw_state);
+        print("textures", timings.textures);
+        print("draw", timings.draw);
+        print("submit", timings.submit);
+        print("vertex_map", timings.vertex_map);
+        print("efb_copy", timings.efb_copy);
+        print("efb_map", timings.efb_map);
+        print("xfb_map", timings.xfb_map);
+        print("copy_map", timings.copy_map);
+    }
+    if (!profile_path.empty() && !write_profile(profile_path, profile)) {
+        std::cerr << "Could not write " << profile_path << '\n';
+        return 1;
+    }
+    if (const auto* deferred = gc->deferred_copies()) {
+        const auto& c = deferred->counters();
+        std::cout << "EFB copies deferred " << c.deferred << ", never read " << c.dropped << ", written to MEM1 "
+                  << c.resolved << ", page faults " << c.faults << " (" << c.stepped << " beside a copy), edges written "
+                  << c.edges << ", textures from the GPU " << c.gpu_textures << '\n';
+    }
+    if (cpu_jit) std::cerr << "Gekko JIT instructions: " << gc->jit_instructions() << '\n';
+    if (idle_skip) std::cerr << "Gekko skipped polling instructions: " << gc->idle_instructions() << '\n';
     if (dump_end) dump_state(*gc);
     if (!screenshot.empty() && !save_xfb(screenshot)) return 1;
+    if (periodic_capture_failed) return 1;
     return report.exit_code;
 }

@@ -14,6 +14,8 @@
 #include "gc/gekko/gekko.hpp"
 #include "gc/gx_fifo.hpp"
 #include "gc/gx/backend.hpp"
+#include "gc/gx/draw_queue.hpp"
+#include "gc/gx/transform.hpp"
 #include "gc/gx/vertex_loader.hpp"
 #include "gc/gx_vertex.hpp"
 #include "gc/memory.hpp"
@@ -938,7 +940,18 @@ TEST_CASE("the machine draws the FIFO's primitives through transform and assembl
         c.f32(-0.5f).f32(-0.5f).f32(-0.5f).f32(0).f32(0.5f).f32(-0.5f).f32(0.5f).f32(-0.5f).f32(-0.5f);
     };
     triangle(setup);
+    auto& profile = gc->backend().profile;
+    CHECK(profile.run_cp.calls == 0);
+    profile.enabled = true;
     gc->gx().write(setup.pad().b);
+    CHECK(profile.run_cp.calls == setup.b.size() / 32);
+    CHECK(profile.load_vertices.calls == 1);
+    CHECK(profile.transform.calls == 1);
+    CHECK(profile.assemble.calls == 1);
+    CHECK(profile.draw_state.calls == 1);
+    CHECK(profile.textures.calls == 1);
+    CHECK(profile.draw.calls == 1);
+    CHECK(profile.vertex_map.calls == 0);
     auto& backend = static_cast<gx::NullBackend&>(gc->backend());
     CHECK(backend.draws() == 1);
     CHECK(backend.triangles() == 1);
@@ -947,11 +960,65 @@ TEST_CASE("the machine draws the FIFO's primitives through transform and assembl
     culled.bp(0x00, 3u << 14);
     triangle(culled);
     gc->gx().write(culled.pad().b);
+    CHECK(profile.load_vertices.calls == 2);
+    CHECK(profile.transform.calls == 1);
+    CHECK(profile.draw.calls == 1);
+    profile.enabled = false;
     CHECK(backend.draws() == 1);
     // Lines are not implemented yet: the draw stops with a GX error.
     Cmds lines;
     lines.bp(0x00, 0).u8(0xA8).u16(2).f32(0).f32(0).f32(0).f32(1).f32(1).f32(0);
     CHECK_THROWS_AS(gc->gx().write(lines.pad().b), gx::GxError);
+    CHECK(profile.load_vertices.calls == 2);
+}
+
+TEST_CASE("the render queue preserves strip boundaries, drains across wraps and relays errors") {
+    gx::NullBackend backend;
+    backend.profile.enabled = true;
+    gx::DrawQueue queue(backend);
+    gx::State xf;
+    const std::array<float, 6> viewport{320, -264, 16777215, 662, 606, 16777215};
+    xf.load_xf(0x101A, std::bit_cast<std::array<std::uint32_t, 6>>(viewport));
+    const auto strip = static_cast<std::uint8_t>(gx::Primitive::TriangleStrip);
+    const std::array ranges{gx::PrimitiveRange{strip, 3}, gx::PrimitiveRange{strip, 3}};
+    std::vector<gx::LoadedVertex> vertices;
+    for (unsigned i = 0; i < 65; ++i) {
+        vertices.resize(6);
+        queue.push(xf, {}, gx::CullMode::None, ranges, vertices);
+        CHECK(vertices.empty());
+        if (i >= 16) CHECK(vertices.capacity() >= 6);
+    }
+    queue.drain();
+    CHECK(backend.profile.enqueue.calls == 65);
+    CHECK(backend.profile.transform.calls == 65);
+    CHECK(backend.profile.assemble.calls == 65);
+    CHECK(backend.profile.draw.calls == 65);
+    CHECK(backend.profile.drain.calls == 1);
+    CHECK(backend.draws() == 65);
+    CHECK(backend.triangles() == 130);
+    const std::array invalid{gx::PrimitiveRange{static_cast<std::uint8_t>(gx::Primitive::Lines), 6}};
+    vertices.resize(6);
+    queue.push(xf, {}, gx::CullMode::None, invalid, vertices);
+    CHECK_THROWS_AS(queue.drain(), gx::GxError);
+    CHECK_THROWS_AS(queue.push(xf, {}, gx::CullMode::None, ranges, vertices), gx::GxError);
+}
+
+TEST_CASE("display lists batch adjacent primitives without joining strips or crossing state writes") {
+    GxRig rig;
+    rig.linked_fifo(0x20000, 0x20FE0);
+    std::vector<std::size_t> sizes;
+    rig.gx.set_batch_sink([&](auto ranges, const auto& vertices) {
+        sizes.push_back(ranges.size());
+        CHECK(vertices.size() == ranges.size() * 3);
+        for (const auto& range : ranges) CHECK(range.count == 3);
+    });
+    Cmds list;
+    list.u8(0x98).u16(3).u8(0x98).u16(3).bp(0x00, 0).u8(0x90).u16(3).u8(0x91).u16(3).pad();
+    rig.put(0x30000, list);
+    rig.send(Cmds{}.call_dl(0x30000, 32).pad());
+    CHECK(sizes == std::vector<std::size_t>{2, 1, 1});
+    CHECK(rig.gx.counters().primitives == 4);
+    CHECK(rig.gx.counters().vertices == 12);
 }
 
 TEST_CASE("the FIFO hands primitives to the draw sink") {
@@ -1003,6 +1070,39 @@ TEST_CASE("the FIFO hands primitives to the draw sink") {
     // A loader error stops at the primitive: an indexed position outside MEM1.
     rig.send(Cmds{}.cp(0x50, 2u << 9).cp(0x72, 0).cp(0xA0, 0x017FFFFF).pad());
     CHECK_THROWS_AS(rig.send(Cmds{}.u8(0x92).u16(1).u8(0).pad()), gx::GxError);
+}
+
+TEST_CASE("a lit FIFO draw without normals uses the last raw normal from a previous draw") {
+    GxRig rig;
+    rig.linked_fifo(0x20000, 0x20FE0);
+    std::vector<gx::ClipVertex> lit;
+    rig.gx.set_draw_sink([&](std::uint8_t, std::uint8_t, std::vector<gx::LoadedVertex>&& vertices) {
+        if (!vertices.empty() && !vertices.front().has_normal) lit = gx::transform(rig.gx.state(), vertices);
+    });
+
+    // Direct u8 XY positions and float XYZ normals. The last decoded normal is -Z.
+    Cmds load_normals;
+    load_normals.cp(0x50, 1u << 9 | 1u << 11).cp(0x70, 4u << 10);
+    load_normals.u8(0xB8).u16(2).u16(0).f32(0).f32(0).f32(1).u16(0).f32(0).f32(0).f32(-1);
+    rig.send(load_normals.pad());
+    REQUIRE(rig.gx.counters().primitives == 1);
+
+    // Normals now absent. The current matrix flips Z so the remembered -Z faces the red light.
+    constexpr std::uint32_t kOne = std::bit_cast<std::uint32_t>(1.0f);
+    constexpr std::uint32_t kMinusOne = std::bit_cast<std::uint32_t>(-1.0f);
+    Cmds light_vertex;
+    light_vertex.cp(0x50, 1u << 9)
+        .xf_values(0x400, {kOne, 0, 0, 0, kOne, 0, 0, 0, kMinusOne})
+        .xf_values(0x1009, {1, 0, 0, 0xFFFFFFFF})
+        .xf_values(0x100E, {1u << 1 | 1u << 2 | 2u << 7})
+        .xf_values(0x603, {0xFF000000})
+        .xf_values(0x60A, {0, 0, std::bit_cast<std::uint32_t>(4.0f)})
+        .u8(0xB8).u16(1).u16(0);
+    rig.send(light_vertex.pad());
+    REQUIRE(lit.size() == 1);
+    CHECK(lit[0].color[0][0] == 1.0f);
+    CHECK(lit[0].color[0][1] == 0.0f);
+    CHECK(lit[0].color[0][2] == 0.0f);
 }
 
 TEST_CASE("an unmodelled GX register through the FIFO stops naming it and the command's address") {

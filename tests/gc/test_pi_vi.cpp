@@ -249,6 +249,30 @@ TEST_CASE("XFB YUV to ARGB matches BT.601 for black, white and a color bar") {
     CHECK((yuv_to_argb(255, 255, 255) >> 24) == 0xFFu);
 }
 
+TEST_CASE("XFB conversion agrees with scalar YUV on every lane, including unaligned lines") {
+    DiscBuilder builder;
+    auto gc = GameCube::create(builder.write("xfb-lanes"));
+    REQUIRE(gc != nullptr);
+    auto& mem = gc->memory();
+    auto ram = mem.mem1();
+    constexpr unsigned base = 0x100003;
+    std::uint32_t seed = 0;
+    for (unsigned i = 0; i < 1280; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        ram[base + i] = static_cast<std::uint8_t>(seed >> 24);
+    }
+    mem.write16(kVi, 1 << 4);
+    mem.write16(kVi + 2, 1);
+    mem.write32(kVi + 0x1C, base);
+    const auto img = gc->xfb();
+    REQUIRE(img.width == 640);
+    for (unsigned x = 0; x < 640; x += 2) {
+        const auto* p = ram.data() + base + x * 2;
+        CHECK(img.argb[x] == yuv_to_argb(p[0], p[1], p[3]));
+        CHECK(img.argb[x + 1] == yuv_to_argb(p[2], p[1], p[3]));
+    }
+}
+
 TEST_CASE("the XFB picture interleaves the two fields") {
     DiscBuilder builder;
     const auto image = builder.write("xfb");

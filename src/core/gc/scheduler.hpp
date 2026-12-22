@@ -54,6 +54,8 @@ public:
 
     // The bound can remain early after cancellation or rescheduling. A false result is exact.
     [[nodiscard]] bool may_have_due() const { return now_ >= next_; }
+    // A CPU block may run this many cycles before retiring and checking for events.
+    [[nodiscard]] std::uint64_t cycles_until_event() const { return may_have_due() ? 0 : next_ - now_; }
 
     // Removes and returns the earliest event with when <= now(). Ties go to the lower
     // EventType, so the order is deterministic. Handlers should reschedule relative to

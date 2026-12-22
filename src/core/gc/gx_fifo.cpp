@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 #include "gc/gekko/gekko.hpp"
@@ -77,10 +78,20 @@ GxFifo::GxFifo(Pi& pi, std::span<std::uint8_t> mem1) : pi_(pi), mem1_(mem1), sta
 
 // --- The write-gather pipe ---
 
+bool GxFifo::try_partial(std::span<const std::uint8_t> bytes) noexcept {
+    if (bytes.size() >= kBurst - gathered_) return false;
+    std::memcpy(gather_.data() + gathered_, bytes.data(), bytes.size());
+    gathered_ += bytes.size();
+    return true;
+}
+
 void GxFifo::write(std::span<const std::uint8_t> bytes) {
-    for (const std::uint8_t byte : bytes) {
-        gather_[gathered_++] = byte;
+    while (!bytes.empty()) {
+        const auto n = std::min<std::size_t>(bytes.size(), kBurst - gathered_);
+        std::memcpy(gather_.data() + gathered_, bytes.data(), n);
+        gathered_ += static_cast<decltype(gathered_)>(n);
         if (gathered_ == kBurst) burst();
+        bytes = bytes.subspan(n);
     }
 }
 
@@ -90,6 +101,7 @@ void GxFifo::burst() {
     if (std::uint64_t{at} + kBurst > mem1_.size()) {
         throw BusError("the write-gather pipe's burst to " + hex32(at) + " is outside MEM1", at);
     }
+    writes_.note(at, kBurst);
     std::copy(gather_.begin(), gather_.end(), mem1_.begin() + at);
     counters_.fifo_bytes += kBurst;
     pi_.set_fifo_write_pointer(at == pi_.fifo_end() ? pi_.fifo_base() : at + kBurst);
@@ -130,6 +142,8 @@ void GxFifo::update_cp_irq() {
 }
 
 void GxFifo::run_cp() {
+    ++mem1_epoch_;  // CPU, FIFO writes and DMA may have changed any texture since our last call.
+    gx::ScopedTimer timer(backend_->profile, &gx::Profile::run_cp);
     while ((cp_ctrl_ & kGpReadEnable) && distance_ != 0 && !at_breakpoint()) {
         const std::uint32_t at = rptr_;
         if (std::uint64_t{at} + kBurst > mem1_.size()) {
@@ -250,12 +264,53 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
                 const std::uint32_t vertices = be16(p + 1);
                 bytes = 3 + std::size_t{vertices} * *vertex_bytes;
                 if (left < bytes) return;
+                if (batch_sink_) {
+                    // Consecutive triangle commands of one VAT have identical draw state,
+                    // normal presence and MEM1. Keep strip/fan boundaries after skipped indices.
+                    batch_.clear();
+                    ranges_.clear();
+                    std::size_t consumed = 0;
+                    std::uint32_t total_vertices = 0;
+                    {
+                        gx::ScopedTimer timer(backend_->profile, &gx::Profile::load_vertices);
+                        do {
+                            const auto* cmd = p + consumed;
+                            const auto count = static_cast<std::uint16_t>(be16(cmd + 1));
+                            const auto size = std::size_t{count} * *vertex_bytes;
+                            if (size + 3 > left - consumed || (consumed && total_vertices + count > 4096)) break;
+                            const auto first = batch_.size();
+                            with_address(address_of(source, pos + consumed), [&] {
+                                gx::append_vertices(batch_, state_, op & 7u, std::span(cmd + 3, size), count, mem1_);
+                            });
+                            ranges_.push_back({static_cast<std::uint8_t>((*cmd & 0x78) >> 3), batch_.size() - first});
+                            consumed += size + 3;
+                            total_vertices += count;
+                        } while (source.list && op < 0xA8 && left - consumed >= 3 && ranges_.size() < 256 &&
+                                 (p[consumed] & 0xC7) == (op & 0xC7) && p[consumed] < 0xA8);
+                    }
+                    if (!batch_.empty() && batch_.back().has_normal) {
+                        const auto& normal = batch_.back().normal;
+                        state_.set_last_normal({normal[0], normal[1], normal[2]});
+                    }
+                    batch_sink_(ranges_, batch_);
+                    counters_.commands[static_cast<std::size_t>(GxCommand::Primitive)] += ranges_.size();
+                    counters_.primitives += ranges_.size();
+                    counters_.vertices += total_vertices;
+                    bytes = consumed;
+                    break;
+                }
                 if (draw_sink_) {
                     std::vector<gx::LoadedVertex> loaded;
                     with_address(here(), [&] {
+                        gx::ScopedTimer timer(backend_->profile, &gx::Profile::load_vertices);
                         loaded = gx::load_vertices(state_, op & 7u, std::span(p + 3, bytes - 3),
                                                    static_cast<std::uint16_t>(vertices), mem1_);
                     });
+                    // Dolphin's vertex loader keeps the final raw normal even for draws culled later.
+                    if (!loaded.empty() && loaded.back().has_normal) {
+                        const auto& normal = loaded.back().normal;
+                        state_.set_last_normal({normal[0], normal[1], normal[2]});
+                    }
                     draw_sink_(static_cast<std::uint8_t>((op & 0x78) >> 3), static_cast<std::uint8_t>(op & 7u),
                                std::move(loaded));
                 }
@@ -305,11 +360,13 @@ void GxFifo::run_bp_effect(std::uint8_t reg, std::uint32_t stored, std::uint32_t
                                    " is not modeled",
                                at);
             }
+            if (fence_) fence_();
             finish_signal_ = true;
             update_pe_irq();
             return;
         case kBpToken:
         case kBpTokenInt:
+            if (fence_) fence_();
             pe_token_ = static_cast<std::uint16_t>(stored);
             if (reg == kBpTokenInt) {
                 token_signal_ = true;
@@ -322,7 +379,10 @@ void GxFifo::run_bp_effect(std::uint8_t reg, std::uint32_t stored, std::uint32_t
 }
 
 void GxFifo::efb_copy(std::uint32_t copy, std::uint32_t at) {
-    with_address(at, [&] { gx::efb_copy(state_, *backend_, mem1_, copy, at); });
+    ++mem1_epoch_;
+    if (fence_) fence_();
+    gx::ScopedTimer timer(backend_->profile, &gx::Profile::efb_copy);
+    with_address(at, [&] { gx::efb_copy(state_, *backend_, mem1_, copy, at, writes_, deferred_); });
 }
 
 // --- CP registers ---

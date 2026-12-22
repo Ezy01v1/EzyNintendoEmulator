@@ -51,6 +51,26 @@ void check_color(const float* c, int r, int g, int b, int a) {
 }
 }  // namespace
 
+TEST_CASE("position transforms reuse consecutive rows and switch back within a primitive") {
+    gx::State s;
+    full_viewport(s);
+    identity(s, 0);
+    xff(s, 12, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+    xff(s, 0x1020, {1, 0, 1, 0, 1, 0});
+    xf(s, 0x1026, {1});
+    std::vector<gx::LoadedVertex> vertices(4, at(1, 2, 3));
+    vertices[1].pos_matrix = vertices[2].pos_matrix = 3;
+    vertices[2].pos[0] = 2;
+    const auto out = gx::transform(s, vertices);
+    REQUIRE(out.size() == 4);
+    CHECK(out[0].pos[0] == 1 - pcc(320));
+    CHECK(out[1].pos[0] == 18 - pcc(320));
+    CHECK(out[1].pos[1] == 46 - pcc(-264));
+    CHECK(out[1].pos[2] == 75);
+    CHECK(out[2].pos[0] == 19 - pcc(320));
+    CHECK(out[3].pos[0] == out[0].pos[0]);
+}
+
 TEST_CASE("perspective and orthographic projections match Dolphin's math") {
     gx::State s;
     identity(s, 0);
@@ -147,10 +167,10 @@ TEST_CASE("lighting: ambient, diffuse clamp, attenuation") {
         xf(s, 0x1010, {1u << 1});  // alpha: lighting on, no lights, ambient register (A 0)
         check_color(one(s, v).color[0], 128, 160, 24, 0);
     }
-    SUBCASE("a light on a vertex without a normal throws") {
+    SUBCASE("before any normal is loaded diffuse lighting contributes nothing") {
         xf(s, 0x100E, {kLit | 2u << 7});
         v.has_normal = false;
-        CHECK_THROWS_AS(one(s, v), gx::GxError);
+        check_color(one(s, v).color[0], 16, 31, 8, 255);
     }
     SUBCASE("the undefined diffuse function 3 throws") {
         xf(s, 0x100E, {kLit | 3u << 7});

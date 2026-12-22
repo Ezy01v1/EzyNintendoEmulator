@@ -23,7 +23,7 @@ struct Block {
     std::uint32_t key = 0;               // mode key it was compiled for
     std::uint32_t paddr = 0, words = 0;  // never crosses a 4 KiB page
     std::uint32_t min_cycles = 0;        // static cycles of the whole block
-    std::span<const BlockExit> exits;    // indexed by the tag BlockFn returns
+    std::span<const BlockExit> exits;    // indexed by IR exit id
     std::span<const std::uint32_t> code; // the words compiled (for the check mode)
 };
 

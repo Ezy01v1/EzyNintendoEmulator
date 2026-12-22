@@ -7,6 +7,10 @@
 #include <cstdio>
 #include <string>
 
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 // The math follows Dolphin master's VideoCommon (read 2026-11-28); each step names the function
 // it mirrors. Floats stay floats where the shader computes in floats, and the lighting
 // accumulates in integers where LightingShaderGen does.
@@ -75,16 +79,8 @@ std::string hex(unsigned v) {
     return buf;
 }
 
-// GenerateLightShader: the factor k such that lacc += round(k * light colour). `normal` is
-// nullptr when the vertex has none.
-float light_factor(const LitChannel& ch, std::uint16_t reg, const Light& l, Vec3 pos, const Vec3* normal) {
-    if (normal == nullptr) {
-        throw GxError("XF " + hex(reg) +
-                          ": a light is enabled on a vertex without a normal (Dolphin then uses the last normal "
-                          "loaded): not implemented",
-                      reg);
-    }
-    const Vec3 n = *normal;
+// GenerateLightShader: the factor k such that lacc += round(k * light colour).
+float light_factor(const LitChannel& ch, std::uint16_t reg, const Light& l, Vec3 pos, Vec3 n) {
     Vec3 ldir;
     float attn = 1.0f;
     switch (ch.atten_func) {
@@ -133,10 +129,14 @@ int round_int(float v) { return static_cast<int>(std::nearbyint(v)); }
 using Lights = std::array<Light, 8>;
 
 // GenerateLightingShaderHeader's dolphin_calculate_lighting_chn<j>: the lit colour, 0-1.
-std::array<float, 4> lit_color(const State& s, const Lights& lights, unsigned j, Int4 base, Vec3 pos,
-                               const Vec3* normal) {
-    const LitChannel color = s.color_channel(j), alpha = s.alpha_channel(j);
-    const Int4 material = from_register(s.material_color(j)), ambient = from_register(s.ambient_color(j));
+struct Channel {
+    LitChannel color, alpha;
+    Int4 material, ambient;
+};
+
+std::array<float, 4> lit_color(const Channel& channel, const Lights& lights, unsigned j, Int4 base, Vec3 pos,
+                               Vec3 normal) {
+    const auto& [color, alpha, material, ambient] = channel;
     Int4 mat{}, lacc{};
     for (int c = 0; c < 3; ++c) {
         mat.c[c] = color.mat_from_vertex ? base.c[c] : material.c[c];
@@ -170,16 +170,49 @@ std::array<float, 4> lit_color(const State& s, const Lights& lights, unsigned j,
     return out;
 }
 
-// A 3x4 matrix (rows of 4) times (v, 1).
-Vec3 mul34(const std::array<float, 12>& m, Vec3 v) {
-    return {m[0] * v.x + m[1] * v.y + m[2] * v.z + m[3], m[4] * v.x + m[5] * v.y + m[6] * v.z + m[7],
-            m[8] * v.x + m[9] * v.y + m[10] * v.z + m[11]};
-}
+// XF state is constant during a draw, but vertices may select different matrices.
+struct PositionTransform {
+    unsigned index = 64;
+#if defined(_M_X64) || defined(__SSE2__)
+    __m128 x, y, z, translation;
+#else
+    std::array<float, 12> m;
+#endif
+
+    Vec3 apply(const State& s, unsigned row, Vec3 v) {
+        row &= 63;
+        if (index != row) {
+            index = row;
+#if defined(_M_X64) || defined(__SSE2__)
+            const auto matrix = s.position_matrix(row);
+            x = _mm_loadu_ps(matrix.data());
+            y = _mm_loadu_ps(matrix.data() + 4);
+            z = _mm_loadu_ps(matrix.data() + 8);
+            translation = _mm_setzero_ps();
+            _MM_TRANSPOSE4_PS(x, y, z, translation);
+#else
+            m = s.position_matrix(row);
+#endif
+        }
+#if defined(_M_X64) || defined(__SSE2__)
+        // One output coordinate per lane, preserving the scalar accumulation order.
+        auto p = _mm_add_ps(_mm_mul_ps(x, _mm_set1_ps(v.x)), _mm_mul_ps(y, _mm_set1_ps(v.y)));
+        p = _mm_add_ps(p, _mm_mul_ps(z, _mm_set1_ps(v.z)));
+        float result[4];
+        _mm_storeu_ps(result, _mm_add_ps(p, translation));
+        return {result[0], result[1], result[2]};
+#else
+        return {m[0] * v.x + m[1] * v.y + m[2] * v.z + m[3], m[4] * v.x + m[5] * v.y + m[6] * v.z + m[7],
+                m[8] * v.x + m[9] * v.y + m[10] * v.z + m[11]};
+#endif
+    }
+};
 
 }  // namespace
 
-std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> vertices) {
-    std::vector<ClipVertex> out;
+std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> vertices,
+                                  std::vector<ClipVertex> out) {
+    out.clear();
     out.reserve(vertices.size());
 
     const Projection proj = s.projection();
@@ -198,29 +231,47 @@ std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> 
         throw GxError("XF 0x103F: more than eight texture generators", 0x103F);
     }
     const bool dual_tex = s.dual_tex();
-    Lights lights;
-    for (unsigned i = 0; i < 8; ++i) lights[i] = light(s, i);
-    // A channel is lit only when something reads it (Dolphin's shader computes both, but here a
-    // light on a vertex without a normal throws, which must not happen for an unused channel).
+    std::array<TexGen, 8> generators;
+    // A channel is lit only when read by TEV or a texture generator.
     bool needs[2] = {num_chans >= 1, num_chans >= 2};
     for (unsigned i = 0; i < num_tex_gens; ++i) {
-        const std::uint8_t type = s.tex_gen(i).type;
+        generators[i] = s.tex_gen(i);
+        const std::uint8_t type = generators[i].type;
         if (type == 2) needs[0] = true;
         if (type == 3) needs[1] = true;
     }
 
+    Channel channels[2];
+    unsigned mask = 0;
+    for (unsigned j = 0; j < 2; ++j) {
+        if (!needs[j]) continue;
+        channels[j] = {s.color_channel(j), s.alpha_channel(j), from_register(s.material_color(j)),
+                       from_register(s.ambient_color(j))};
+        if (channels[j].color.lighting) mask |= channels[j].color.light_mask;
+        if (channels[j].alpha.lighting) mask |= channels[j].alpha.light_mask;
+    }
+    Lights lights;
+    for (unsigned i = 0; i < 8; ++i) {
+        if (mask & (1u << i)) lights[i] = light(s, i);
+    }
+    PositionTransform position;
+    const auto& cached_normal = s.last_normal();
+    const bool has_cached_normal = cached_normal != std::array<float, 3>{};
     for (const LoadedVertex& v : vertices) {
         ClipVertex o{};
 
         // WriteVertexBody: position and normal.
         const Vec3 raw{v.pos[0], v.pos[1], v.pos[2]};
-        const Vec3 p = mul34(s.position_matrix(v.pos_matrix), raw);
+        const Vec3 p = position.apply(s, v.pos_matrix, raw);
         Vec3 n;
-        if (v.has_normal) {
+        if (mask && (v.has_normal || has_cached_normal)) {
             const auto nm = s.normal_matrix(v.pos_matrix);
-            const Vec3 rn{v.normal[0], v.normal[1], v.normal[2]};
-            n = normalize(Vec3{nm[0] * rn.x + nm[1] * rn.y + nm[2] * rn.z, nm[3] * rn.x + nm[4] * rn.y + nm[5] * rn.z,
-                               nm[6] * rn.x + nm[7] * rn.y + nm[8] * rn.z});
+            const float* rn = v.has_normal ? v.normal : cached_normal.data();
+            const Vec3 transformed{nm[0] * rn[0] + nm[1] * rn[1] + nm[2] * rn[2],
+                                   nm[3] * rn[0] + nm[4] * rn[1] + nm[5] * rn[2],
+                                   nm[6] * rn[0] + nm[7] * rn[1] + nm[8] * rn[2]};
+            const float length2 = dot(transformed, transformed);
+            if (length2 > 0.0f) n = scale(transformed, 1.0f / std::sqrt(length2));
         }
 
         // LoadProjectionMatrix.
@@ -248,9 +299,8 @@ std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> 
         const bool has0 = (v.color_mask & 1) != 0, has1 = (v.color_mask & 2) != 0;
         const std::uint32_t in0 = has0 ? v.color[0] : has1 ? v.color[1] : 0xFFFFFFFFu;
         const std::uint32_t in1 = has0 && has1 ? v.color[1] : 0xFFFFFFFFu;
-        const Vec3* normal = v.has_normal ? &n : nullptr;
-        const std::array<float, 4> lit0 = needs[0] ? lit_color(s, lights, 0, from_vertex(in0), p, normal) : std::array<float, 4>{};
-        const std::array<float, 4> lit1 = needs[1] ? lit_color(s, lights, 1, from_vertex(in1), p, normal) : std::array<float, 4>{};
+        const std::array<float, 4> lit0 = needs[0] ? lit_color(channels[0], lights, 0, from_vertex(in0), p, n) : std::array<float, 4>{};
+        const std::array<float, 4> lit1 = needs[1] ? lit_color(channels[1], lights, 1, from_vertex(in1), p, n) : std::array<float, 4>{};
         for (int c = 0; c < 4; ++c) {
             o.color[0][c] = num_chans >= 1 ? lit0[static_cast<std::size_t>(c)] : 0.0f;
             o.color[1][c] = num_chans >= 2 ? lit1[static_cast<std::size_t>(c)] : 0.0f;
@@ -258,7 +308,7 @@ std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> 
 
         // Texture coordinates.
         for (unsigned i = 0; i < num_tex_gens; ++i) {
-            const TexGen g = s.tex_gen(i);
+            const TexGen& g = generators[i];
             const auto reg = static_cast<std::uint16_t>(0x1040 + i);
             if (g.type == 1) throw GxError("XF " + hex(reg) + ": the emboss (bump map) texgen is not implemented", reg);
             if (g.type == 2 || g.type == 3) {

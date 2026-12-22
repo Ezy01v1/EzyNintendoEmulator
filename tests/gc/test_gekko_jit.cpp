@@ -1,0 +1,1327 @@
+#include <doctest/doctest.h>
+
+#include <array>
+#include <bit>
+#include <cstdint>
+
+#include "disc_builder.hpp"
+#include "gc/gamecube.hpp"
+#include "gc/gekko/gekko_jit.hpp"
+#include "ppc_asm.hpp"
+
+using namespace ezy::gc;
+using namespace ppc;
+
+namespace {
+
+TempImage polling_disc(const char* name) {
+    DiscBuilder builder;
+    const std::array code{lis(13, 0x8000), ori(13, 13, 0x3800), lwz(0, 0, 13),
+                          d_form(10, 0, 0, 0), bc(12, 2, -8), li(3, 1), b(0)};
+    std::uint32_t at = DiscBuilder::kDolOffset + 0x100;
+    for (const auto word : code) {
+        builder.put32(at, word);
+        at += 4;
+    }
+    return builder.write(name);
+}
+
+}  // namespace
+
+TEST_CASE("Gekko JIT integer blocks match the interpreter for taken and untaken branches") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    constexpr std::uint32_t start = 0x3000;
+    const std::array code{addi(0, 0, -7), mulli(6, 0, -3), xoris(6, 6, 0x2345),
+                          rlwinm(7, 6, 23, 17, 8, true), subf(8, 6, 7, false, true),
+                          d_form(11, 0, 0, -7), bc(8, 2, -8, true)};
+    std::uint32_t at = start;
+    for (const auto word : code) {
+        ram.write32(at, word);
+        at += 4;
+    }
+
+    for (const std::uint32_t count : {1u, 2u}) {
+        Gekko reference(ram);
+        reference.set_pc(start);
+        reference.set_ctr(count);
+        reference.set_cr(0x12345678u);
+        reference.set_xer(Gekko::kXerSo | Gekko::kXerCa);
+        Gekko cpu(ram);
+        cpu.state() = reference.state();
+        for (std::size_t i = 0; i < code.size(); ++i) reference.step();
+
+        REQUIRE(jit.run(cpu, 16) == code.size());
+        CHECK(cpu.state().gpr == reference.state().gpr);
+        CHECK(cpu.pc() == reference.pc());
+        CHECK(cpu.state().npc == reference.state().npc);
+        CHECK(cpu.cr() == reference.cr());
+        CHECK(cpu.xer() == reference.xer());
+        CHECK(cpu.ctr() == reference.ctr());
+        CHECK(cpu.lr() == reference.lr());
+    }
+}
+
+TEST_CASE("Gekko carries, CR logic and variable shifts agree with the interpreter") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    for (auto op : {addic_(3, 3, -1), subfic(3, 3, 1), addic(3, 3, 1)}) {
+        const std::array code{op, slw(4, 3, 6), srw(5, 3, 6), cror(2, 1, 2), crxor(8, 8, 2),
+                              x_form(19, 31, 1, 0, 257), b(4)};
+        for (unsigned i = 0; i < code.size(); ++i) ram.write32(0x3000 + 4 * i, code[i]);
+        for (auto n : {0u, 1u, 31u, 32u, 63u, 64u, 0xFFFFFFFFu}) {
+            Gekko cpu(ram), ref(ram);
+            cpu.set_pc(0x3000);
+            cpu.set_cr(0xA56789AB);
+            cpu.set_xer(Gekko::kXerSo | Gekko::kXerCa);
+            cpu.set_gpr(3, n);
+            cpu.set_gpr(6, n);
+            ref.state() = cpu.state();
+            for (unsigned i = 0; i < code.size(); ++i) ref.step();
+            REQUIRE(jit.run(cpu, 16) == code.size());
+            CHECK(cpu.state().gpr == ref.state().gpr);
+            CHECK(cpu.cr() == ref.cr());
+            CHECK(cpu.xer() == ref.xer());
+            CHECK(cpu.pc() == ref.pc());
+        }
+    }
+}
+
+TEST_CASE("Gekko hot dispatch distinguishes colliding PCs and self-modified code") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    for (unsigned i = 0; i < 6; ++i) {
+        const auto at = 0x3000u + (i % 2) * 0x40000u;
+        cpu.set_pc(at);
+        ram.write32(at, li(4, static_cast<int>(i)));
+        ram.write32(at + 4, b(4));
+        REQUIRE(jit.run(cpu, 2) == 2);
+        CHECK(cpu.gpr(4) == i);
+        CHECK(cpu.pc() == at + 8);
+    }
+}
+
+TEST_CASE("hot Gekko blocks validate the last instruction at every short length and the RAM boundary") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    for (unsigned n = 2; n <= 10; ++n) {
+        for (const auto at : {0x7000u + n * 128u, Memory::kMem1Size - n * 4u}) {
+            for (unsigned i = 0; i + 1 < n; ++i) ram.write32(at + i * 4, li(3, 7));
+            const auto branch = at + 4 * (n - 1);
+            for (int delta : {-4, -8, 0}) {
+                ram.write32(branch, b(delta));
+                cpu.set_pc(at);
+                REQUIRE(jit.run(cpu, n) == n);
+                CHECK(cpu.pc() == branch + delta);
+            }
+        }
+    }
+}
+
+TEST_CASE("Gekko JIT checks live instruction bytes, its cycle limit and pending interrupts") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    Gekko cpu(ram);
+    GekkoJit jit(ram.mem1());
+    constexpr std::uint32_t start = 0x3000;
+    ram.write32(start, li(3, 4));
+    ram.write32(start + 4, addi(3, 3, 5));
+    ram.write32(start + 8, bl(8));
+    cpu.set_pc(start);
+
+    CHECK(jit.run(cpu, 2) == 0);
+    CHECK(cpu.pc() == start);
+    cpu.set_msr(Gekko::kMsrEe);
+    cpu.set_external_interrupt(true);
+    CHECK(jit.run(cpu, 16) == 0);
+    CHECK(cpu.pc() == start);
+    cpu.set_external_interrupt(false);
+    REQUIRE(jit.run(cpu, 3) == 3);
+    CHECK(cpu.gpr(3) == 9);
+    CHECK(cpu.pc() == start + 16);
+    CHECK(cpu.lr() == start + 12);
+
+    ram.mem1()[start + 7] = 11;  // The immediate in the cached addi.
+    cpu.set_pc(start);
+    REQUIRE(jit.run(cpu, 3) == 3);
+    CHECK(cpu.gpr(3) == 15);
+
+    cpu.set_spr(spr::kIbat0u, 0x80001FFFu);
+    cpu.set_spr(spr::kIbat0l, 0x00000002u);
+    cpu.set_msr(Gekko::kMsrIr);
+    cpu.set_pc(0x80000000u + start);
+    REQUIRE(jit.run(cpu, 3) == 3);
+    CHECK(cpu.pc() == 0x80000000u + start + 16);
+    CHECK(cpu.lr() == 0x80000000u + start + 12);
+}
+
+TEST_CASE("GameCube JIT and interpreter retire the same field and preserve the PC trace") {
+    if (!GekkoJit::available()) return;
+    DiscBuilder builder;
+    // Keep the startup stores and give the compiler a repeated three-word loop.
+    builder.put32(DiscBuilder::kDolOffset + 0x100 + 24, b(-8));
+    const auto image = builder.write("gekko_jit");
+    auto reference = GameCube::create(image);
+    auto candidate = GameCube::create(image);
+    REQUIRE(reference != nullptr);
+    REQUIRE(candidate != nullptr);
+    REQUIRE(candidate->set_cpu_jit(true));
+    reference->set_pc_trace(8);
+    candidate->set_pc_trace(8);
+
+    reference->run_field();
+    candidate->run_field();
+
+    CHECK(candidate->jit_instructions() > 1'000'000);
+    CHECK(candidate->cycles() == reference->cycles());
+    CHECK(candidate->stats().fields == reference->stats().fields);
+    CHECK(candidate->stats().interrupts == reference->stats().interrupts);
+    CHECK(candidate->stats().instructions == reference->stats().instructions);
+    CHECK(candidate->cpu().state().tb == reference->cpu().state().tb);
+    CHECK(candidate->cpu().state().dec == reference->cpu().state().dec);
+    CHECK(candidate->cpu().pc() == reference->cpu().pc());
+    CHECK(candidate->recent_pcs() == reference->recent_pcs());
+    CHECK(candidate->memory().read32(0x1800) == reference->memory().read32(0x1800));
+}
+
+TEST_CASE("GameCube idle skip keeps field boundaries, visible CPU state and the PC trace") {
+    const auto image = polling_disc("gekko_idle_field");
+    auto reference = GameCube::create(image);
+    auto candidate = GameCube::create(image);
+    REQUIRE(reference != nullptr);
+    REQUIRE(candidate != nullptr);
+    candidate->set_idle_skip(true);
+    reference->set_pc_trace(11);
+    candidate->set_pc_trace(11);
+    reference->run_field();
+    candidate->run_field();
+
+    CHECK(candidate->idle_instructions() > 1'000'000);
+    CHECK(candidate->cycles() == reference->cycles());
+    CHECK(candidate->stats().fields == 1);
+    CHECK(candidate->stats().instructions == reference->stats().instructions);
+    CHECK(candidate->cpu().state().gpr == reference->cpu().state().gpr);
+    CHECK(candidate->cpu().state().tb == reference->cpu().state().tb);
+    CHECK(candidate->cpu().state().dec == reference->cpu().state().dec);
+    CHECK(candidate->cpu().pc() == reference->cpu().pc());
+    CHECK(candidate->cpu().state().npc == reference->cpu().state().npc);
+    CHECK(candidate->cpu().cr() == reference->cpu().cr());
+    CHECK(candidate->recent_pcs() == reference->recent_pcs());
+}
+
+TEST_CASE("GameCube idle skip stops at the decrementer interrupt") {
+    const auto image = polling_disc("gekko_idle_dec");
+    auto reference = GameCube::create(image);
+    auto candidate = GameCube::create(image);
+    REQUIRE(reference != nullptr);
+    REQUIRE(candidate != nullptr);
+    candidate->set_idle_skip(true);
+    for (auto* game : {reference.get(), candidate.get()}) {
+        game->set_pc_trace(11);
+        auto& cpu = game->cpu();
+        cpu.set_msr(cpu.msr() | Gekko::kMsrEe);
+        cpu.set_spr(spr::kDec, 9);
+        game->memory().write32(0x900, 0x04000000u);  // Stop after taking the interrupt.
+        CHECK_THROWS_AS(game->run_field(), GekkoError);
+    }
+
+    CHECK(candidate->idle_instructions() > 0);
+    CHECK(candidate->cpu().pc() == 0x900u);
+    CHECK(candidate->cpu().pc() == reference->cpu().pc());
+    CHECK(candidate->cpu().state().srr0 == reference->cpu().state().srr0);
+    CHECK(candidate->cycles() == reference->cycles());
+    CHECK(candidate->stats().instructions == reference->stats().instructions);
+    CHECK(candidate->recent_pcs() == reference->recent_pcs());
+}
+
+TEST_CASE("Gekko JIT handles MEM1, stops before IO and observes changed BATs") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    cpu.set_msr(Gekko::kMsrDr);
+    cpu.set_spr(spr::kDbat0u, 0x800001FFu);
+    cpu.set_spr(spr::kDbat0l, 2);
+    cpu.set_gpr(4, 0x80004000);
+    cpu.set_pc(0x3000);
+    ram.write32(0x4000, 0xABCDEF12);
+    ram.write32(0x3000, lwz(5, 0, 4));
+    ram.write32(0x3004, lhz(6, 2, 4));
+    ram.write32(0x3008, lbz(7, 1, 4));
+    ram.write32(0x300C, stw(5, 4, 4));
+    REQUIRE(jit.run(cpu, 4) == 4);
+    CHECK(cpu.gpr(5) == 0xABCDEF12);
+    CHECK(cpu.gpr(6) == 0xEF12);
+    CHECK(cpu.gpr(7) == 0xCD);
+    CHECK(ram.read32(0x4004) == 0xABCDEF12);
+    CHECK(cpu.pc() == 0x3010);
+    cpu.set_pc(0x3000);
+    cpu.set_spr(spr::kDbat0l, 1);
+    CHECK(jit.run(cpu, 4) == 0);
+    cpu.set_spr(spr::kDbat0l, 2);
+    cpu.set_gpr(4, 0x81000000); // Just outside the 16 MiB mapping.
+    CHECK(jit.run(cpu, 4) == 0);
+    cpu.set_gpr(4, 0xCC000000);
+    CHECK(jit.run(cpu, 4) == 0);
+    CHECK(cpu.pc() == 0x3000);
+    ram.write32(0x3000, li(5, 7));
+    REQUIRE(jit.run(cpu, 4) == 1);
+    CHECK(cpu.gpr(5) == 7);
+    CHECK(cpu.pc() == 0x3004);
+    CHECK(cpu.state().npc == cpu.pc());
+}
+
+TEST_CASE("Gekko JIT uses the old LR for linked returns and branches through CTR") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    cpu.set_pc(0x3000);
+    ram.write32(0x3000, li(3, 0x4003));
+    ram.write32(0x3004, mtspr(spr::kLr, 3));
+    ram.write32(0x3008, bclr(20, 0, true));
+    REQUIRE(jit.run(cpu, 3) == 3);
+    CHECK(cpu.pc() == 0x4000);
+    CHECK(cpu.lr() == 0x300C);
+    ram.write32(0x4000, mfspr(4, spr::kLr));
+    ram.write32(0x4004, mtspr(spr::kCtr, 4));
+    ram.write32(0x4008, bctr());
+    REQUIRE(jit.run(cpu, 3) == 3);
+    CHECK(cpu.pc() == 0x300C);
+    CHECK(cpu.ctr() == 0x300C);
+}
+
+TEST_CASE("Gekko JIT scalar and paired operations match both lanes and FPSCR bit for bit") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    const std::array code{fneg(3, 1), fadd(4, 1, 2, true), fmuls(5, 3, 2), ps_add(6, 1, 2),
+                          ps_sub(7, 6, 2), ps_mul(8, 7, 2), ps_madd(9, 8, 7, 1),
+                          ps_neg(10, 9), ps_merge10(10, 10, 10), fmr(11, 10), b(8)};
+    std::uint32_t at = 0x3000;
+    for (auto word : code) {
+        ram.write32(at, word);
+        at += 4;
+    }
+    for (unsigned rn = 0; rn < 4; ++rn) {
+        for (double x : {1.00000001, -0.0, 1.0e38, std::bit_cast<double>(0x7FF0000000000123ull)}) {
+            Gekko cpu(ram), ref(ram);
+            cpu.set_pc(0x3000);
+            cpu.set_fpscr(rn);
+            cpu.set_ps(1, x, -2.5);
+            cpu.set_ps(2, 3.125, 4.75);
+            cpu.set_ps(3, 0.0, 17.0);
+            CHECK(jit.run(cpu, 16) == 0);
+            CHECK(cpu.pc() == 0x3000);
+            cpu.set_msr(Gekko::kMsrFp);
+            ref.state() = cpu.state();
+            for (std::size_t i = 0; i < code.size(); ++i) ref.step();
+            REQUIRE(jit.run(cpu, 16) == code.size());
+            CHECK(cpu.pc() == ref.pc());
+            CHECK(cpu.cr() == ref.cr());
+            CHECK(cpu.state().fpscr == ref.state().fpscr);
+            for (int i = 1; i <= 11; ++i) {
+                CHECK(std::bit_cast<std::uint64_t>(cpu.ps0(i)) == std::bit_cast<std::uint64_t>(ref.ps0(i)));
+                CHECK(std::bit_cast<std::uint64_t>(cpu.ps1(i)) == std::bit_cast<std::uint64_t>(ref.ps1(i)));
+            }
+        }
+    }
+}
+
+TEST_CASE("GameCube chains native blocks without crossing the next field or losing idle detection") {
+    if (!GekkoJit::available()) return;
+    const auto image = polling_disc("gekko_chain_idle");
+    auto cpu = GameCube::create(image);
+    auto ref = GameCube::create(image);
+    REQUIRE(cpu != nullptr);
+    REQUIRE(ref != nullptr);
+    REQUIRE(cpu->set_cpu_jit(true));
+    cpu->set_idle_skip(true);
+    ref->set_idle_skip(true);
+    cpu->run_field();
+    ref->run_field();
+    CHECK(cpu->idle_instructions() > 1'000'000);
+    CHECK(cpu->cycles() == ref->cycles());
+    CHECK(cpu->cpu().pc() == ref->cpu().pc());
+    CHECK(cpu->cpu().state().tb == ref->cpu().state().tb);
+    CHECK(cpu->cpu().state().dec == ref->cpu().state().dec);
+    CHECK(cpu->stats().interrupts == ref->stats().interrupts);
+}
+
+TEST_CASE("Gekko JIT keeps non-polling three-instruction loops hot up to a deadline") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    cpu.set_pc(0x3000);
+    ram.write32(0x3000, addi(4, 4, 1));
+    ram.write32(0x3004, addi(5, 5, 2));
+    ram.write32(0x3008, b(-8));
+    while (!jit.ready(0x3000)) {}
+    std::uint32_t last = 0;
+    CHECK(jit.run_chain(cpu, 1, last) == 0);
+    CHECK(jit.ready(0x3000));
+    CHECK(jit.run_chain(cpu, 2, last) == 0);
+    CHECK(jit.ready(0x3000));
+    REQUIRE(jit.run_chain(cpu, 31, last) == 30);
+    CHECK(cpu.pc() == 0x3000);
+    CHECK(last == 0x3008);
+    CHECK(cpu.gpr(4) == 10);
+    CHECK(cpu.gpr(5) == 20);
+}
+
+TEST_CASE("cache maintenance chains stop at the deadline, CTR zero or a changed instruction") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    cpu.set_pc(0x3000);
+    ram.write32(0x3000, 0x7C0018AC); // dcbf 0,r3
+    ram.write32(0x3004, addi(3, 3, 32));
+    ram.write32(0x3008, bc(16, 0, -8));
+    auto& s = cpu.state();
+    s.ctr = 11;
+    s.gpr[3] = 0xFFFFFFE0u;
+    while (!jit.ready(0x3000)) {}
+    std::uint32_t last = 0;
+    CHECK(jit.run_chain(cpu, 17, last) == 15);
+    CHECK(s.ctr == 6);
+    CHECK(s.gpr[3] == 128);
+    CHECK(s.pc == 0x3000);
+    CHECK(last == 0x3008);
+    CHECK(jit.run_chain(cpu, 100, last) == 18);
+    CHECK(s.ctr == 0);
+    CHECK(s.gpr[3] == 320);
+    CHECK(s.pc == 0x300C);
+    CHECK(s.npc == s.pc);
+    cpu.set_pc(0x3000);
+    ram.write32(0x3004, addi(3, 3, 1));
+    CHECK(jit.run_chain(cpu, 6, last) == 6);
+    CHECK(s.ctr == 0xFFFFFFFEu);
+    CHECK(s.gpr[3] == 322);
+}
+
+namespace {
+void map_link_ram(Gekko& cpu) {
+    cpu.set_msr(Gekko::kMsrIr | Gekko::kMsrDr);
+    cpu.set_spr(spr::kIbat0u, 0x800001FFu);
+    cpu.set_spr(spr::kIbat0l, 2);
+    cpu.set_spr(spr::kDbat0u, 0x800001FFu);
+    cpu.set_spr(spr::kDbat0l, 2);
+}
+}  // namespace
+
+TEST_CASE("relative Gekko links preserve the full branch range and the address of the branch") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    Gekko cpu(ram);
+    GekkoJit jit(ram.mem1());
+    constexpr std::uint32_t start = 0x3000;
+    ram.write32(start, li(3, 42));
+    for (const auto delta : {0x01FFFFFCu, 0xFE000000u, 0xFFFFFFFCu, 0u}) {
+        ram.write32(start + 4, 0x48000001u | (delta & 0x03FFFFFCu)); // bl
+        cpu.set_pc(start);
+        REQUIRE(jit.run(cpu, 2) == 2);
+        CHECK(cpu.state().lr == start + 8);
+        CHECK(cpu.pc() == start + 4 + delta);
+        CHECK(cpu.state().npc == cpu.pc());
+    }
+}
+
+TEST_CASE("Gekko tracked direct links revalidate after a pair crosses into the destination page") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1(), 1, true);
+    ram.set_mem1_writes(jit.writes());
+    Gekko cpu(ram);
+    map_link_ram(cpu);
+    cpu.set_msr(cpu.msr() | Gekko::kMsrFp);
+    cpu.set_spr(spr::kHid2, Gekko::kHid2Lsqe);
+    constexpr auto writer = 0x80003000u, dest = 0x80005000u;
+    ram.write32(0x3000, psq_st(1, 0, 4, 0, 0));
+    ram.write32(0x3004, b(0x1FFC));
+    ram.write32(0x5000, li(3, 1));
+    ram.write32(0x5004, b(-0x2004));
+    cpu.set_pc(writer);
+    cpu.set_gpr(4, 0x80006000);
+    while (!jit.ready(writer)) {}
+    while (!jit.ready(dest)) {}
+    std::uint32_t last = 0;
+    REQUIRE(jit.run_chain(cpu, 12, last) == 12);
+#if defined(_M_X64)
+    CHECK(jit.direct_links() > 0);
+#endif
+    CHECK(cpu.gpr(3) == 1);
+    cpu.set_gpr(4, dest - 4);
+    cpu.set_ps(1, 1.0, static_cast<double>(std::bit_cast<float>(li(3, 42))));
+    REQUIRE(jit.run_chain(cpu, 4, last) == 4);
+    CHECK(ram.read32(0x5000) == li(3, 42));
+    CHECK(cpu.gpr(3) == 42);
+    CHECK(last == dest + 4);
+    cpu.set_gpr(4, 0x80006000);
+    ram.write32(0x5000, li(3, 7));
+    REQUIRE(jit.run_chain(cpu, 4, last) == 4);
+    CHECK(cpu.gpr(3) == 7);
+    ram.mem1()[0x5003] = 9;
+    jit.begin_field();
+    REQUIRE(jit.run_chain(cpu, 4, last) == 4);
+    CHECK(cpu.gpr(3) == 9);
+}
+
+TEST_CASE("Gekko partial GX stores respect BAT permissions, reset and burst boundaries") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    Pi pi;
+    GxFifo fifo(pi, ram.mem1());
+    ram.set_write_gather_pipe(&fifo);
+    GekkoJit jit(ram.mem1(), 1, true);
+    ram.set_mem1_writes(jit.writes());
+    fifo.set_mem1_writes(jit.writes());
+    Gekko cpu(ram);
+    map_link_ram(cpu);
+    cpu.set_spr(spr::kDbat1u, 0xC0001FFFu);
+    cpu.set_spr(spr::kDbat1l, 0x29);
+    cpu.set_gpr(3, 0x12345678);
+    cpu.set_gpr(4, 0xCC010000);
+    ram.write32(0x3000, stw(3, -32768, 4));
+    ram.write32(0x3004, b(-4));
+    ram.write32(0x3010, stb(3, -32768, 4));
+    ram.write32(0x3014, b(-4));
+    std::uint32_t last = 0;
+    cpu.set_pc(0x80003000);
+    CHECK(jit.run_chain(cpu, 2, last) == 0);
+    CHECK(jit.partial_stores() == 0);
+    cpu.set_spr(spr::kDbat1l, 0x2A);
+    REQUIRE(jit.run_chain(cpu, 2, last) == 1);
+    CHECK(last == 0x80003000);
+    CHECK(cpu.pc() == 0x80003004);
+    fifo.reset_pipe();
+    pi.set_fifo_write_pointer(0x5000);
+    fifo.write(std::array<std::uint8_t, 27>{});
+    cpu.set_pc(0x80003000);
+    REQUIRE(jit.run_chain(cpu, 2, last) == 1);
+    cpu.set_pc(0x80003010);
+    CHECK(jit.run_chain(cpu, 2, last) == 0);
+    CHECK(fifo.counters().fifo_bytes == 0);
+    cpu.step();
+    CHECK(fifo.counters().fifo_bytes == 32);
+    CHECK(ram.read32(0x501B) == 0x12345678);
+    CHECK(ram.read8(0x501F) == 0x78);
+    fifo.write(std::array<std::uint8_t, 29>{});
+    cpu.set_pc(0x80003000);
+    CHECK(jit.run_chain(cpu, 2, last) == 0);
+    cpu.step();
+    CHECK(fifo.counters().fifo_bytes == 64);
+    CHECK(ram.read8(0x503F) == 0x56);
+    cpu.set_pc(0x80003010);
+    REQUIRE(jit.run_chain(cpu, 2, last) == 1);
+    fifo.write(std::array<std::uint8_t, 30>{});
+    CHECK(ram.read16(0x5040) == 0x7878);
+    CHECK(jit.partial_stores() == 3);
+
+    // Two stores fit, the third completes a burst. Stop at its exact PC.
+    ram.write32(0x3020, stb(3, -32768, 4));
+    ram.write32(0x3024, stw(3, -32768, 4));
+    ram.write32(0x3028, stw(3, -32768, 4));
+    ram.write32(0x302C, b(4));
+    fifo.write(std::array<std::uint8_t, 23>{});
+    cpu.set_pc(0x80003020);
+    REQUIRE(jit.run_chain(cpu, 4, last) == 2);
+    CHECK(cpu.pc() == 0x80003028);
+    CHECK(last == 0x80003024);
+    CHECK(jit.partial_stores() == 5);
+    CHECK(fifo.counters().fifo_bytes == 96);
+    cpu.step();
+    CHECK(fifo.counters().fifo_bytes == 128);
+    CHECK(ram.read8(0x5077) == 0x78);
+    CHECK(ram.read32(0x5078) == 0x12345678);
+    CHECK(ram.read32(0x507C) == 0x12345678);
+}
+
+TEST_CASE("Gekko native links respect live destination bytes, tracing and cycle limits") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    map_link_ram(cpu);
+    constexpr auto a = 0x80003000u, bpc = a + 0x1000;
+    ram.write32(0x3000, addi(3, 3, 1));
+    ram.write32(0x3004, b(0xFFC));
+    ram.write32(0x4000, addi(4, 4, 2));
+    ram.write32(0x4004, b(-0x1004));
+    cpu.set_pc(a);
+    while (!jit.ready(a)) {}
+    while (!jit.ready(bpc)) {}
+    std::uint32_t last = 0;
+    REQUIRE(jit.run_chain(cpu, 17, last) == 16);
+    CHECK(jit.linked_blocks() > 0);
+#if defined(_M_X64)
+    CHECK(jit.threaded_links() > 0);
+#endif
+    CHECK(jit.blocks() == 8);
+    CHECK(cpu.gpr(3) == 4);
+    CHECK(cpu.gpr(4) == 8);
+    CHECK(cpu.pc() == a);
+    CHECK(last == bpc + 4);
+    REQUIRE(jit.run(cpu, 16) == 2);
+    CHECK(cpu.pc() == bpc);
+    ram.write32(0x3000, addi(3, 3, 9));
+    REQUIRE(jit.run_chain(cpu, 5, last) == 4);
+    CHECK(cpu.gpr(3) == 14);
+    CHECK(cpu.pc() == bpc);
+    CHECK(last == a + 4);
+    cpu.set_msr(Gekko::kMsrIr | Gekko::kMsrEe);
+    cpu.set_external_interrupt(true);
+    CHECK(jit.run_chain(cpu, 10, last) == 0);
+}
+
+TEST_CASE("Gekko hot links validate the entire target but ignore adjacent instructions") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    Gekko cpu(ram);
+    map_link_ram(cpu);
+    GekkoJit jit(ram.mem1());
+    constexpr auto start = 0x80003000u, target = 0x80004000u;
+    ram.write32(0x3000, li(3, 0));
+    ram.write32(0x3004, b(0xFFC));
+    while (!jit.ready(target)) {}
+    for (const unsigned n : {2u, 7u, 8u, 9u, 16u, 17u, 31u, 64u}) {
+        CAPTURE(n);
+        for (unsigned i = 0; i < n - 1; ++i)
+            ram.write32(0x4000 + i * 4, addi(3, 3, 1));
+        ram.write32(0x4000 + (n - 1) * 4, b(4));
+        cpu.set_pc(target);
+        REQUIRE(jit.run(cpu, n) == n);
+        const auto links = jit.linked_blocks();
+        ram.write32(0x4000 + n * 4, 0xFFFFFFFF);
+        std::uint32_t last = 0;
+        cpu.set_pc(start);
+        REQUIRE(jit.run_chain(cpu, n + 2, last) == n + 2);
+        CHECK(cpu.gpr(3) == n - 1);
+        CHECK(jit.linked_blocks() == links + 1);
+        CHECK(last == target + (n - 1) * 4);
+        // A changed word in the middle of a long block must defeat the link.
+        ram.write32(0x4000 + ((n - 1) / 2) * 4, addi(3, 3, 9));
+        cpu.set_pc(start);
+        REQUIRE(jit.run_chain(cpu, n + 2, last) == n + 2);
+        CHECK(cpu.gpr(3) == n + 7);
+        CHECK(jit.linked_blocks() == links + 1);
+    }
+}
+
+TEST_CASE("Gekko cache keeps LR across hot calls and commits GPRs before a guard or branch") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    Gekko cpu(ram);
+    map_link_ram(cpu);
+    GekkoJit jit(ram.mem1());
+    constexpr auto start = 0x80003000u;
+    ram.write32(0x3000, addi(3, 3, 7));
+    ram.write32(0x3004, addi(3, 3, 8));
+    ram.write32(0x3008, bl(0xF8));
+    ram.write32(0x3100, mfspr(5, spr::kLr));
+    ram.write32(0x3104, addi(3, 3, -1));
+    ram.write32(0x3108, stw(3, 0, 4));
+    ram.write32(0x310C, bclr(20, 0, false));
+    while (!jit.ready(start + 0x100)) {}
+    cpu.set_pc(start + 0x100);
+    cpu.set_gpr(4, 0x80005000u);
+    REQUIRE(jit.run(cpu, 4) == 4);
+    for (bool fault : {false, true}) {
+        cpu.set_pc(start);
+        cpu.set_lr(0xDEAD0000u);
+        cpu.set_gpr(3, 2);
+        cpu.set_gpr(4, 0x80005000u + static_cast<unsigned>(fault));
+        std::uint32_t last = 0;
+        REQUIRE(jit.run_chain(cpu, 7, last) == (fault ? 5 : 7));
+        CHECK(cpu.gpr(3) == 16);
+        CHECK(cpu.gpr(5) == start + 12);
+        CHECK(cpu.lr() == start + 12);
+        CHECK(cpu.pc() == (fault ? start + 0x108 : start + 12));
+        CHECK(last == (fault ? start + 0x104 : start + 0x10C));
+    }
+}
+
+TEST_CASE("Gekko threaded dispatch returns the last successful PC when a later store guard fails") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    Gekko cpu(ram);
+    map_link_ram(cpu);
+    GekkoJit jit(ram.mem1());
+    constexpr auto start = 0x80003000u;
+    for (auto at : {0x3000u, 0x3100u, 0x3200u}) {
+        ram.write32(at, at == 0x3200 ? stw(3, 0, 4) : addi(3, 3, 1));
+        ram.write32(at + 4, b(0xFC));
+        while (!jit.ready(0x80000000u + at)) {}
+        cpu.set_pc(0x80000000u + at);
+        cpu.set_gpr(4, 0x80005000u);
+        REQUIRE(jit.run(cpu, 2) == 2);
+    }
+    cpu.set_gpr(3, 0);
+    cpu.set_gpr(4, 0x80005001u);
+    cpu.set_pc(start);
+    std::uint32_t last = 0;
+    REQUIRE(jit.run_chain(cpu, 20, last) == 4);
+    CHECK(last == start + 0x104);
+    CHECK(cpu.pc() == start + 0x200);
+    CHECK(cpu.gpr(3) == 2);
+    CHECK(jit.linked_blocks() == 2);
+    CHECK_FALSE(jit.ready(cpu.pc()));
+}
+
+TEST_CASE("Gekko native links stop at a failing memory guard and at a polling branch") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    map_link_ram(cpu);
+    constexpr auto a = 0x80003000u, poll = a + 0x20;
+    ram.write32(0x3000, li(3, 7));
+    ram.write32(0x3004, b(28));
+    ram.write32(0x3020, lwz(0, 0, 4));
+    ram.write32(0x3024, cmplwi(0, 0, 0));
+    ram.write32(0x3028, bc(12, 2, -8));
+    cpu.set_gpr(4, 0x80004000);
+    cpu.set_pc(poll);
+    REQUIRE(jit.run(cpu, 3) == 3);
+    while (!jit.ready(poll)) {}
+    cpu.set_pc(a);
+    std::uint32_t last = 0;
+    REQUIRE(jit.run_chain(cpu, 100, last) == 5);
+    CHECK(last == poll + 8);
+    CHECK(cpu.pc() == poll);
+    CHECK(jit.linked_blocks() == 1);
+    cpu.set_pc(a);
+    cpu.set_gpr(4, 0xCC008000);
+    REQUIRE(jit.run_chain(cpu, 100, last) == 2);
+    CHECK(jit.linked_blocks() == 2);
+    CHECK(last == a + 4);
+    CHECK(cpu.pc() == poll);
+    CHECK(cpu.state().npc == poll);
+    CHECK_FALSE(jit.ready(poll));
+}
+
+TEST_CASE("a linked Gekko store can rewrite the first block before the return jump") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    map_link_ram(cpu);
+    constexpr auto a = 0x80003000u, writer = a + 0x1000;
+    ram.write32(0x3000, li(3, 1));
+    ram.write32(0x3004, b(0xFFC));
+    ram.write32(0x4000, stw(5, 0, 4));
+    ram.write32(0x4004, b(-0x1004));
+    cpu.set_pc(writer);
+    cpu.set_gpr(4, a);
+    cpu.set_gpr(5, li(3, 1));
+    REQUIRE(jit.run(cpu, 2) == 2);
+    while (!jit.ready(writer)) {}
+    while (!jit.ready(a)) {}
+    cpu.set_gpr(5, li(3, 42));
+    std::uint32_t last = 0;
+    REQUIRE(jit.run_chain(cpu, 6, last) == 6);
+    CHECK(jit.linked_blocks() == 1);
+    CHECK(cpu.gpr(3) == 42);
+    CHECK(cpu.pc() == writer);
+    CHECK(last == a + 4);
+}
+
+TEST_CASE("Gekko native links reject colliding targets, cold slots and changed GQR0") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    map_link_ram(cpu);
+    cpu.set_msr(cpu.msr() | Gekko::kMsrFp);
+    cpu.set_spr(spr::kHid2, Gekko::kHid2Lsqe);
+    constexpr auto a = 0x80003000u, dest = a + 0x20;
+    ram.write32(0x3000, li(3, 1));
+    ram.write32(0x3004, b(28));
+    ram.write32(0x3020, psq_l(1, 0, 4, 0, 0));
+    ram.write32(0x3024, b(12));
+    ram.write32(0x43020, li(3, 99));
+    ram.write32(0x43024, b(12));
+    ram.write32(0x4000, 0x40000000);
+    cpu.set_gpr(4, 0x80004000);
+    cpu.set_pc(dest + 0x40000);
+    REQUIRE(jit.run(cpu, 2) == 2);
+    while (!jit.ready(dest)) {}
+    cpu.set_pc(a);
+    std::uint32_t last = 0;
+    REQUIRE(jit.run_chain(cpu, 4, last) == 4);
+    CHECK(cpu.gpr(3) == 1);
+    CHECK(cpu.ps0(1) == 2.0);
+    CHECK(jit.linked_blocks() == 0);
+    cpu.set_pc(a);
+    cpu.set_gqr(0, 4u << 16);
+    REQUIRE(jit.run_chain(cpu, 4, last) == 2);
+    CHECK(cpu.pc() == dest);
+    CHECK(last == a + 4);
+    cpu.set_pc(a);
+    cpu.set_gqr(0, 0);
+    REQUIRE(jit.run_chain(cpu, 4, last) == 2);
+    CHECK(jit.linked_blocks() == 0);
+}
+
+TEST_CASE("Gekko JIT alternating memory and paired blocks preserve results at an event boundary") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    cpu.set_pc(0x3000);
+    cpu.set_msr(Gekko::kMsrFp | Gekko::kMsrDr);
+    cpu.set_spr(spr::kDbat0u, 0x800001FFu);
+    cpu.set_spr(spr::kDbat0l, 2);
+    cpu.set_gpr(4, 0x80004000);
+    cpu.set_ps(1, 1.0, 2.0);
+    ram.write32(0x3000, ps_add(2, 2, 1));
+    ram.write32(0x3004, stfs(2, 0, 4));
+    ram.write32(0x3008, b(8)); // Force a block boundary independently of store policy.
+    ram.write32(0x3010, addi(5, 5, 1));
+    ram.write32(0x3014, b(-20));
+    while (!jit.ready(0x3000)) {}
+    while (!jit.ready(0x3010)) {}
+    std::uint32_t last = 0;
+    REQUIRE(jit.run_chain(cpu, 29, last) == 28);
+    CHECK(cpu.pc() == 0x3010);
+    CHECK(last == 0x3008);
+    CHECK(cpu.gpr(5) == 5);
+    CHECK(cpu.ps1(2) == 12.0);
+    CHECK(ram.read32(0x4000) == 0x40C00000);
+}
+
+TEST_CASE("Gekko JIT handles paired cancellation, overflow, denormals and aliased destinations") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    const std::array code{ps_add(1, 1, 2), ps_sub(2, 2, 1), ps_muls0(3, 2, 3),
+                          ps_muls1(4, 1, 2), ps_mul(5, 3, 4), fsub(6, 1, 2),
+                          fadds(7, 3, 4), fmul(8, 2, 1), b(8)};
+    std::uint32_t at = 0x3000;
+    for (auto word : code) {
+        ram.write32(at, word);
+        at += 4;
+    }
+    for (std::uint32_t mode : {0u, Gekko::kFpscrNi, Gekko::kFpscrVe, 3u}) {
+        for (double value : {0.0, -0.0, 0x1p-145, 0x1p-126, 0x1p127, 0x1p-1024, 3.125, -0.125,
+                             std::bit_cast<double>(0x7FF0000000000000ull)}) {
+            Gekko cpu(ram), ref(ram);
+            cpu.set_pc(0x3000);
+            cpu.set_fpscr(mode);
+            cpu.set_msr(Gekko::kMsrFp);
+            cpu.set_ps(1, value, value);
+            cpu.set_ps(2, -value, value);
+            cpu.set_ps(3, 0.3, -17.0);
+            ref.state() = cpu.state();
+            for (std::size_t i = 0; i < code.size(); ++i) ref.step();
+            REQUIRE(jit.run(cpu, 16) == code.size());
+            CHECK(cpu.fpscr() == ref.fpscr());
+            for (int i = 1; i <= 8; ++i) {
+                CHECK(std::bit_cast<std::uint64_t>(cpu.ps0(i)) == std::bit_cast<std::uint64_t>(ref.ps0(i)));
+                CHECK(std::bit_cast<std::uint64_t>(cpu.ps1(i)) == std::bit_cast<std::uint64_t>(ref.ps1(i)));
+            }
+        }
+    }
+}
+
+TEST_CASE("Gekko chains through a single branch, including the last cycle before an event") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1(), 1);
+    Gekko cpu(ram);
+    cpu.set_pc(0x3000);
+    ram.write32(0x3000, addi(3, 3, 1));
+    ram.write32(0x3004, b(12));
+    ram.write32(0x3010, b(-16));
+    while (!jit.ready(0x3000)) {}
+    while (!jit.ready(0x3010)) {}
+    std::uint32_t last = 0;
+    REQUIRE(jit.run_chain(cpu, 9, last) == 9);
+    CHECK(last == 0x3010);
+    CHECK(cpu.pc() == 0x3000);
+    CHECK(cpu.gpr(3) == 3);
+    ram.write32(0x3010, b(8));
+    REQUIRE(jit.run_chain(cpu, 3, last) == 3);
+    CHECK(cpu.pc() == 0x3018);
+    CHECK(cpu.state().npc == 0x3018);
+}
+
+TEST_CASE("Gekko chains variable rotates, carry subtraction, leading zeros and negation") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    const std::array code{rlwnm(4, 3, 4, 29, 5, true), subfc(6, 5, 4, false, true),
+                          cntlzw(7, 6), neg(8, 6, false, true)};
+    std::uint32_t at = 0x3000;
+    for (auto word : code) {
+        ram.write32(at, word);
+        at += 4;
+    }
+    for (auto shift : {0u, 1u, 31u, 33u, 0xFFFFFFFFu}) {
+        for (auto rhs : {0u, 0x80000000u, 0xFFFFFFFFu}) {
+            Gekko cpu(ram), ref(ram);
+            cpu.set_pc(0x3000);
+            cpu.set_gpr(3, 0x80000000u);
+            cpu.set_gpr(4, shift);
+            cpu.set_gpr(5, rhs);
+            cpu.state().xer = 0xA0000000u;
+            ref.state() = cpu.state();
+            for (std::size_t i = 0; i < code.size(); ++i) ref.step();
+            REQUIRE(jit.run(cpu, 4) == 4);
+            CHECK(cpu.state().gpr == ref.state().gpr);
+            CHECK(cpu.state().xer == ref.state().xer);
+            CHECK(cpu.state().cr == ref.state().cr);
+        }
+    }
+}
+
+TEST_CASE("Gekko JIT reads MSR only in supervisor mode") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    ram.write32(0x3000, mfmsr(3));
+    ram.write32(0x3004, b(-4));
+    cpu.set_pc(0x3000);
+    cpu.set_msr(Gekko::kMsrEe);
+    REQUIRE(jit.run(cpu, 2) == 2);
+    CHECK(cpu.gpr(3) == Gekko::kMsrEe);
+    cpu.set_msr(Gekko::kMsrPr);
+    CHECK(jit.run(cpu, 2) == 0);
+    CHECK(cpu.gpr(3) == Gekko::kMsrEe);
+}
+
+TEST_CASE("Gekko JIT leaves short blocks to the interpreter when requested") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1(), 3);
+    Gekko cpu(ram);
+    cpu.set_pc(0x3000);
+    ram.write32(0x3000, li(3, 42));
+    ram.write32(0x3004, b(8));
+    CHECK(jit.run(cpu, 16) == 0);
+    CHECK(cpu.pc() == 0x3000);
+    CHECK(cpu.gpr(3) == 0);
+    CHECK(jit.code_bytes() == 0);
+    cpu.set_pc(0x3010);
+    ram.write32(0x3010, li(3, 42));
+    ram.write32(0x3014, addi(3, 3, 1));
+    ram.write32(0x3018, b(8));
+    REQUIRE(jit.run(cpu, 16) == 3);
+    CHECK(cpu.gpr(3) == 43);
+    CHECK(jit.blocks() == 1);
+    CHECK(jit.short_blocks() == 0);
+}
+
+TEST_CASE("Gekko JIT supports indexed and update forms with signed halfwords and aliasing") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    cpu.set_msr(Gekko::kMsrFp | Gekko::kMsrDr);
+    cpu.set_spr(spr::kDbat0u, 0x800001FFu);
+    cpu.set_spr(spr::kDbat0l, 2);
+    cpu.set_pc(0x3000);
+    cpu.set_gpr(4, 0x80004000u);
+    cpu.set_gpr(5, 4);
+    ram.write32(0x4004, 0xBEEF0011);
+    const std::array code{lwzux(6, 4, 5), lhax(7, 0, 4), stwu(4, 4, 4), lwzu(8, -4, 4),
+                          lha(9, 0, 4), lfsx(1, 4, 5), stfsx(1, 4, 5), stwux(6, 4, 5), b(4)};
+    std::uint32_t at = 0x3000;
+    for (auto w : code) {
+        ram.write32(at, w);
+        at += 4;
+    }
+    REQUIRE(jit.run(cpu, code.size()) == code.size());
+    CHECK(cpu.gpr(4) == 0x80004008);
+    CHECK(cpu.gpr(6) == 0xBEEF0011);
+    CHECK(cpu.gpr(7) == 0xFFFFBEEF);
+    CHECK(cpu.gpr(8) == 0xBEEF0011);
+    CHECK(cpu.gpr(9) == 0xFFFFBEEF);
+    CHECK(ram.read32(0x4008) == 0xBEEF0011);
+    CHECK(cpu.ps0(1) == static_cast<double>(std::bit_cast<float>(0x80004004u)));
+    cpu.set_pc(0x3000);
+    cpu.set_gpr(4, 0x80FFFFFCu);
+    CHECK(jit.run(cpu, code.size()) == 0);
+    CHECK(cpu.gpr(4) == 0x80FFFFFCu);
+    cpu.set_gpr(4, 0x80004001u);
+    CHECK(jit.run(cpu, code.size()) == 0);
+    CHECK(cpu.gpr(4) == 0x80004001u);
+}
+
+TEST_CASE("Gekko JIT groups floating stores but never runs overwritten code") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    cpu.set_msr(Gekko::kMsrFp | Gekko::kMsrDr);
+    cpu.set_spr(spr::kDbat0u, 0x800001FFu);
+    cpu.set_spr(spr::kDbat0l, 2);
+    cpu.set_ps(1, 2.5, 0.0);
+    cpu.set_gpr(4, 0x80004000);
+    cpu.set_pc(0x3000);
+    ram.write32(0x3000, stfs(1, 0, 4));
+    ram.write32(0x3004, stfs(1, 4, 4));
+    ram.write32(0x3008, lfs(2, 4, 4));
+    ram.write32(0x300C, b(4));
+    REQUIRE(jit.run(cpu, 4) == 4);
+    CHECK(cpu.ps0(2) == 2.5);
+    CHECK(ram.read32(0x4000) == 0x40200000);
+    cpu.set_pc(0x3000);
+    cpu.set_gpr(4, 0x80003004);
+    CHECK(jit.run(cpu, 4) == 0);
+    CHECK(cpu.pc() == 0x3000);
+    cpu.step();
+    CHECK(ram.read32(0x3004) == 0x40200000);
+}
+
+TEST_CASE("Gekko JIT validates both BATs, word-aligned pairs and code page crossings") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    cpu.set_msr(Gekko::kMsrDr | Gekko::kMsrFp);
+    cpu.set_spr(spr::kHid2, Gekko::kHid2Lsqe);
+    cpu.state().dbat = {0x800001FF, 2, 0xC0001FFF, 42, 0x810000FF, 0x01000002};
+    cpu.set_ps(1, 1, 2);
+    ram.write32(0x3000, psq_st(1, 0, 4, 0, 0));
+    ram.write32(0x3004, psq_l(2, 0, 4, 0, 0));
+    cpu.set_pc(0x3000);
+    cpu.set_gpr(4, 0x81000004);
+    REQUIRE(jit.run(cpu, 2) == 2);
+    CHECK(cpu.ps1(2) == 2);
+    CHECK(ram.read32(0x1000004) == 0x3F800000);
+    cpu.set_pc(0x3000);
+    cpu.state().dbat[5] = 0x01000001;
+    CHECK(jit.run(cpu, 2) == 0);
+    cpu.state().dbat[5] = 0x01000002;
+    cpu.state().dbat[2] = 0x810000FF;
+    CHECK(jit.run(cpu, 2) == 0);
+    cpu.state().dbat[2] = 0xC0001FFF;
+    cpu.set_gpr(4, 0x817FFFFC);
+    CHECK(jit.run(cpu, 2) == 0);
+    cpu.set_gpr(4, 0x80002FFC);
+    CHECK(jit.run(cpu, 2) == 0);
+    CHECK(ram.read32(0x3000) == psq_st(1, 0, 4, 0, 0));
+}
+
+TEST_CASE("Gekko JIT shifts, sign extension, multiply and privileged cache hints match the interpreter") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    const std::array code{srawi(4, 3, 7, true), extsh(5, 4), extsb(6, 3), x_form(31, 7, 5, 6, 235),
+                          nor(8, 6, 7), x_form(31, 0, 0, 3, 470), b(4)};
+    for (unsigned i = 0; i < code.size(); ++i) ram.write32(0x3000 + 4 * i, code[i]);
+    for (auto value : {0u, 0x80000000u, 0x80000001u, 0xFFFF8081u, 0x0001FF07u}) {
+        Gekko cpu(ram), ref(ram);
+        cpu.set_pc(0x3000);
+        cpu.set_gpr(3, value);
+        cpu.set_xer(Gekko::kXerSo | Gekko::kXerCa);
+        ref.state() = cpu.state();
+        for (unsigned i = 0; i < code.size(); ++i) ref.step();
+        REQUIRE(jit.run(cpu, 16) == code.size());
+        CHECK(cpu.state().gpr == ref.state().gpr);
+        CHECK(cpu.xer() == ref.xer());
+        CHECK(cpu.cr() == ref.cr());
+        cpu.set_pc(0x3000);
+        cpu.set_msr(Gekko::kMsrPr);
+        CHECK(jit.run(cpu, 16) == 0);
+    }
+}
+
+TEST_CASE("Gekko JIT guards all words in a register transfer and reloads overwritten registers") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    cpu.set_msr(Gekko::kMsrDr);
+    cpu.state().dbat = {0x800001FF, 2};
+    cpu.set_gpr(4, 0x80004000);
+    cpu.set_gpr(30, 0xABCDEF12);
+    cpu.set_gpr(31, 0x98765432);
+    cpu.set_pc(0x3000);
+    const std::array code{stmw(30, 0, 4), li(31, 2), lmw(30, 0, 4), rlwimi(30, 31, 0, 0, 15, true),
+                          mfcr(7), b(4)};
+    for (unsigned i = 0; i < code.size(); ++i) ram.write32(0x3000 + 4 * i, code[i]);
+    REQUIRE(jit.run(cpu, 10) == code.size());
+    CHECK(cpu.gpr(30) == 0x9876EF12);
+    CHECK(cpu.gpr(31) == 0x98765432);
+    CHECK(cpu.gpr(7) == 0x80000000);
+    cpu.set_pc(0x3000);
+    cpu.set_gpr(4, 0x80002FFC);
+    CHECK(jit.run(cpu, 10) == 0);
+    cpu.set_gpr(4, 0x80FFFFFC);
+    CHECK(jit.run(cpu, 10) == 0);
+}
+
+TEST_CASE("Gekko paired arithmetic matches both lanes and flags at the single normal boundary") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    for (auto word : {ps_add(1, 1, 3), ps_mul(2, 1, 2), ps_madds0(2, 1, 2, 3),
+                      ps_msub(3, 1, 2, 3), ps_nmadd(1, 1, 2, 3), ps_nmsub(2, 1, 2, 3)}) {
+        ram.write32(0x3000, word | 1u); // Rc also copies exception summaries to CR1.
+        ram.write32(0x3004, b(4));
+        for (auto mode : {0u, Gekko::kFpscrNi}) {
+            for (double x : {0.0, -0.0, 0x1p-149, 0x1.ffffffp-127, -0x1p-126, 0x1p-1024,
+                             0x1.0000008p0, 0x1p128, std::bit_cast<double>(0x7FF0000000000099ull)}) {
+                Gekko cpu(ram), ref(ram);
+                cpu.set_pc(0x3000);
+                cpu.set_msr(Gekko::kMsrFp);
+                cpu.set_fpscr(mode);
+                cpu.set_cr(0xABCDEFFF);
+                cpu.set_ps(1, x, 1.0);
+                cpu.set_ps(2, 1.0, -x);
+                cpu.set_ps(3, -0.0, 0.0);
+                ref.state() = cpu.state();
+                ref.step();
+                ref.step();
+                REQUIRE(jit.run(cpu, 2) == 2);
+                const int d = (word >> 21) & 31;
+                CHECK(std::bit_cast<std::uint64_t>(cpu.ps0(d)) == std::bit_cast<std::uint64_t>(ref.ps0(d)));
+                CHECK(std::bit_cast<std::uint64_t>(cpu.ps1(d)) == std::bit_cast<std::uint64_t>(ref.ps1(d)));
+                CHECK(cpu.fpscr() == ref.fpscr());
+                CHECK(cpu.cr() == ref.cr());
+            }
+        }
+    }
+}
+
+TEST_CASE("Gekko JIT fused operations preserve rounding, aliased sources and exception flags") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    const std::array code{ps_madds0(4, 1, 2, 3), ps_madds1(5, 1, 2, 3), ps_nmadd(6, 1, 2, 3),
+                          fmadd(7, 1, 2, 3), fmadds(1, 1, 2, 3), b(4)};
+    for (unsigned i = 0; i < code.size(); ++i) ram.write32(0x3000 + 4 * i, code[i]);
+    for (unsigned rn = 0; rn < 4; ++rn) {
+        for (double c : {1.0, -0.125, 1.0e80, std::bit_cast<double>(0x7FF0000000000042ull)}) {
+            Gekko cpu(ram), ref(ram);
+            cpu.set_pc(0x3000);
+            cpu.set_msr(Gekko::kMsrFp);
+            cpu.state().fpscr = rn;
+            cpu.set_ps(1, 1.0, -2.0);
+            cpu.set_ps(2, c, 1.5);
+            cpu.set_ps(3, 0x1p-24, -0.5);
+            ref.state() = cpu.state();
+            for (unsigned i = 0; i < code.size(); ++i) ref.step();
+            REQUIRE(jit.run(cpu, 16) == code.size());
+            for (int i = 1; i <= 7; ++i) {
+                CHECK(std::bit_cast<std::uint64_t>(cpu.ps0(i)) == std::bit_cast<std::uint64_t>(ref.ps0(i)));
+                CHECK(std::bit_cast<std::uint64_t>(cpu.ps1(i)) == std::bit_cast<std::uint64_t>(ref.ps1(i)));
+            }
+            CHECK(cpu.state().fpscr == ref.state().fpscr);
+        }
+    }
+}
+
+TEST_CASE("a native branch observes a new CR field after a floating compare") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    cpu.set_msr(Gekko::kMsrFp);
+    cpu.set_gpr(3, 0);
+    ram.write32(0x3000, cmpwi(0, 3, 0));
+    ram.write32(0x3004, fcmpu(0, 1, 2));
+    ram.write32(0x3008, bc(12, 2, -8));
+    for (double input : {1.0, 2.0}) {
+        cpu.set_pc(0x3000);
+        cpu.set_ps(1, input, 0);
+        cpu.set_ps(2, 2.0, 0);
+        REQUIRE(jit.run(cpu, 3) == 3);
+        CHECK(cpu.pc() == (input == 2.0 ? 0x3000u : 0x300Cu));
+        CHECK(cpu.state().npc == cpu.pc());
+    }
+}
+
+TEST_CASE("Gekko JIT forward exits retire only executed instructions and preserve LR") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    const std::array code{d_form(11, 0, 3, 0), bc(12, 2, 12, true), li(4, 42), b(4)};
+    for (unsigned i = 0; i < code.size(); ++i) ram.write32(0x3000 + 4 * i, code[i]);
+    for (unsigned input : {0u, 1u}) {
+        Gekko cpu(ram);
+        cpu.set_pc(0x3000);
+        cpu.set_gpr(3, input);
+        REQUIRE(jit.run(cpu, 4) == (input ? 4 : 2));
+        CHECK(cpu.pc() == 0x3010);
+        CHECK(cpu.state().npc == cpu.pc());
+        CHECK(cpu.lr() == 0x3008);
+        CHECK(cpu.gpr(4) == (input ? 42 : 0));
+    }
+}
+
+TEST_CASE("Gekko JIT single helpers preserve exceptional bits and fill the correct second lane") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram), ref(ram);
+    for (auto* c : {&cpu, &ref}) {
+        c->set_msr(Gekko::kMsrFp | Gekko::kMsrDr);
+        c->set_spr(spr::kDbat0u, 0x800001FFu);
+        c->set_spr(spr::kDbat0l, 2);
+        c->set_spr(spr::kHid2, Gekko::kHid2Lsqe);
+    }
+    ram.write32(0x3000, psq_l(1, 0, 4, 1, 0));
+    ram.write32(0x3004, lfs(2, 0, 4));
+    ram.write32(0x3008, psq_l(3, 0, 4, 0, 0));
+    ram.write32(0x300C, psq_st(1, 8, 4, 1, 0));
+    ram.write32(0x3010, stfs(2, 16, 4));
+    ram.write32(0x3014, psq_st(3, 20, 4, 0, 0));
+    for (auto bits : {0x80000000u, 0x7F800001u, 1u, 0x7F7FFFFFu, 0xFF800000u, 0x00800000u,
+                      0x007FFFFFu, 0xFFA12345u, 0x3F800000u}) {
+        for (auto base : {0x4000u, 0x5000u}) {
+            ram.write32(base, bits);
+            ram.write32(base + 4, bits == 0x3F800000u ? 0xFF800001u : 0xC0000000u);
+            ram.write32(base + 12, 0xDEADBEEFu);
+        }
+        cpu.set_pc(0x3000);
+        ref.set_pc(0x3000);
+        cpu.set_gpr(4, 0x80004000);
+        ref.set_gpr(4, 0x80005000);
+        REQUIRE(jit.run(cpu, 6) == 6);
+        for (int i = 0; i < 6; ++i) ref.step();
+        for (int i = 1; i <= 3; ++i) {
+            CHECK(std::bit_cast<std::uint64_t>(cpu.ps0(i)) == std::bit_cast<std::uint64_t>(ref.ps0(i)));
+            CHECK(std::bit_cast<std::uint64_t>(cpu.ps1(i)) == std::bit_cast<std::uint64_t>(ref.ps1(i)));
+        }
+        for (unsigned off = 8; off < 28; off += 4) CHECK(ram.read32(0x4000 + off) == ram.read32(0x5000 + off));
+    }
+}
+
+TEST_CASE("Gekko JIT scalar and PSQ stores match the interpreter across all double exponents") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram), ref(ram);
+    map_link_ram(cpu);
+    cpu.set_msr(cpu.msr() | Gekko::kMsrFp);
+    cpu.set_spr(spr::kHid2, Gekko::kHid2Lsqe);
+    ram.write32(0x3000, stfs(1, 0, 4));
+    ram.write32(0x3004, psq_st(1, 4, 4, 1, 0));
+    ram.write32(0x3008, psq_st(1, 8, 4, 0, 0));
+    ram.write32(0x300C, b(4));
+    for (std::uint64_t exp = 0; exp < 2048; ++exp) {
+        for (auto sign : {0ULL, 1ULL << 63}) {
+            const auto a = sign | (exp << 52) | 0x0007654321ABCDEFULL;
+            const auto b_bits = ~a;
+            cpu.set_pc(0x80003000);
+            cpu.set_ps(1, std::bit_cast<double>(a), std::bit_cast<double>(b_bits));
+            cpu.set_gpr(4, 0x80004FF4);  // Pair crosses a page boundary.
+            ref.state() = cpu.state();
+            ref.set_gpr(4, 0x80006FF4);
+            for (int i = 0; i < 3; ++i) ref.step();
+            REQUIRE(jit.run(cpu, 4) == 4);
+            for (unsigned i = 0; i < 16; i += 4)
+                CHECK(ram.read32(0x4FF4 + i) == ram.read32(0x6FF4 + i));
+        }
+    }
+}
+
+TEST_CASE("Gekko paired stores preserve signs, flush tiny values and truncate arbitrary doubles") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram), ref(ram);
+    map_link_ram(cpu);
+    cpu.set_msr(cpu.msr() | Gekko::kMsrFp);
+    cpu.set_spr(spr::kHid2, Gekko::kHid2Lsqe);
+    ram.write32(0x3000, psq_st(1, 0, 4, 0, 0));
+    ram.write32(0x3004, b(4));
+    constexpr std::uint64_t bits[]{0, 0x8000000000000000ULL, 1, 0xB80FFFFFFFFFFFFFULL,
+        0x3810000000000000ULL, 0x3FF000001FFFFFFFULL, 0x400123456789ABCDULL,
+        0x7FEFFFFFFFFFFFFFULL, 0xFFF0000000000000ULL, 0x7FF123456789FFFFULL};
+    for (auto a : bits) {
+        for (auto b : bits) {
+            cpu.set_pc(0x80003000);
+            cpu.set_ps(1, std::bit_cast<double>(a), std::bit_cast<double>(b));
+            cpu.set_gpr(4, 0x80004004);
+            ref.state() = cpu.state();
+            ref.set_gpr(4, 0x80005004);
+            ref.step();
+            REQUIRE(jit.run(cpu, 2) == 2);
+            CHECK(ram.read32(0x4004) == ram.read32(0x5004));
+            CHECK(ram.read32(0x4008) == ram.read32(0x5008));
+        }
+    }
+}
+
+TEST_CASE("Gekko chains quantized transfers with live formats and guards the executing page") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    cpu.set_fastmem(ram.mem1());
+    cpu.set_msr(Gekko::kMsrFp | Gekko::kMsrDr);
+    cpu.set_spr(spr::kDbat0u, 0x800001FFu);
+    cpu.set_spr(spr::kDbat0l, 2);
+    cpu.set_spr(spr::kHid2, Gekko::kHid2Lsqe);
+    ram.write32(0x3000, psq_lu(1, 2, 4, 0, 5));
+    ram.write32(0x3004, psq_stu(1, 8, 4, 0, 6));
+    ram.write32(0x3008, addi(5, 4, 1));
+    cpu.set_pc(0x3000);
+    cpu.set_gpr(4, 0x80004000);
+    ram.write32(0x4002, 0xFFFC0300);
+    cpu.set_gqr(5, 0x01070000); // signed halfwords divided by two
+    cpu.set_gqr(6, 6); // signed bytes, saturated
+    REQUIRE(jit.run(cpu, 3) == 3);
+    CHECK(cpu.ps0(1) == -2.0);
+    CHECK(cpu.ps1(1) == 384.0);
+    CHECK(ram.read16(0x400A) == 0xFE7F);
+    CHECK(cpu.gpr(5) == 0x8000400B);
+    cpu.set_pc(0x3000);
+    cpu.set_gpr(4, 0x80004000);
+    cpu.set_gqr(5, 4u << 16);
+    cpu.set_gqr(6, 5);
+    REQUIRE(jit.run(cpu, 3) == 3);
+    CHECK(ram.read32(0x400A) == 0x00FF00FC);
+    cpu.set_pc(0x3000);
+    cpu.set_gpr(4, 0x80002FF4);
+    CHECK(jit.run(cpu, 3) == 1);
+    CHECK(cpu.pc() == 0x3004);
+    CHECK(cpu.gpr(4) == 0x80002FF6);
+    CHECK(ram.read32(0x3000) == psq_lu(1, 2, 4, 0, 5));
+    cpu.set_pc(0x3000);
+    cpu.set_gqr(5, 2u << 16); // reserved type must fault in the interpreter
+    CHECK(jit.run(cpu, 3) == 0);
+    CHECK(cpu.gpr(4) == 0x80002FF6);
+}
+
+TEST_CASE("Gekko JIT guards floating memory operations and paired quantization") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    cpu.set_pc(0x3000);
+    cpu.set_msr(Gekko::kMsrFp | Gekko::kMsrDr);
+    cpu.set_spr(spr::kDbat0u, 0x800001FFu);
+    cpu.set_spr(spr::kDbat0l, 2);
+    cpu.set_gpr(4, 0x80004008);
+    ram.write32(0x4000, 0x3F800000);
+    ram.write32(0x4004, 0xC0000000);
+    ram.write32(0x3000, psq_l(1, -8, 4, 0, 0));
+    ram.write32(0x3004, lfs(2, -4, 4));
+    ram.write32(0x3008, ps_add(3, 1, 2));
+    ram.write32(0x300C, psq_st(3, 0, 4, 0, 0));
+    CHECK(jit.run(cpu, 4) == 0);
+    cpu.set_spr(spr::kHid2, Gekko::kHid2Lsqe);
+    cpu.set_gqr(0, 4u << 16);
+    CHECK(jit.run(cpu, 4) == 0);
+    cpu.set_gqr(0, 0);
+    REQUIRE(jit.run(cpu, 4) == 4);
+    CHECK(ram.read32(0x4008) == 0xBF800000);
+    CHECK(ram.read32(0x400C) == 0xC0800000);
+    ram.write32(0x3010, lfd(5, -8, 4));
+    ram.write32(0x3014, stfd(5, 0, 4));
+    REQUIRE(jit.run(cpu, 2) == 2);
+    CHECK(ram.read64(0x4008) == ram.read64(0x4000));
+}

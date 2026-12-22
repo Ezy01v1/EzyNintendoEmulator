@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "gc/gx/deferred_copies.hpp"
 #include "gc/gx/efb_encode.hpp"
 #include "gc/gx/gx_state.hpp"
 
@@ -68,7 +69,7 @@ void check_even(Rect src, std::uint32_t dest) {
 
 // A copy of `rect` to a texture (efb_encode.hpp), with the copy registers.
 void copy_to_texture(const State& state, Backend& backend, std::span<std::uint8_t> mem1, std::uint32_t copy, Rect rect,
-                     std::uint32_t at) {
+                     std::uint32_t at, Mem1Writes writes, DeferredCopies* deferred) {
     TextureCopy tc;
     tc.format = efb_copy_format(copy, at);
     tc.efb_format = state.bp(kBpZControl) & 7;
@@ -86,15 +87,27 @@ void copy_to_texture(const State& state, Backend& backend, std::span<std::uint8_
     tc.clamp_bottom = (copy >> 1 & 1) != 0;
     const TextureCopySize size = texture_copy_size(tc, rect);
     if (size.padded_width == 0 || size.padded_height == 0) return;  // a half-size copy of one pixel
-    const Rect area = texture_copy_area(tc, rect);
-    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(area.width) * static_cast<std::size_t>(area.height));
-    if (tc.efb_format == kZ24) {
-        backend.read_depth(area, pixels);
-    } else {
-        backend.read_color(area, pixels);
+    if (deferred) {
+        const std::uint32_t dest = state.bp(kBpDest) << 5, stride = state.bp(kBpStride) << 5;
+        const std::size_t span = std::size_t{stride} * static_cast<unsigned>(size.padded_height);  // more than enough
+        if (const auto bytes = deferred->defer_texture(tc, rect, dest, stride)) {
+            writes.note(dest, bytes);
+            return;
+        }
+        if (dest < mem1.size()) deferred->prepare_write(dest, std::min(span, mem1.size() - dest));
     }
-    encode_efb_copy(tc.format, sample_texture_copy(tc, rect, area, pixels), size.padded_width, size.padded_height, mem1,
-                    state.bp(kBpDest) << 5, state.bp(kBpStride) << 5);
+    const Rect area = texture_copy_area(tc, rect);
+    const auto scratch = [](std::vector<std::uint32_t>& buffer, int w, int h) {
+        const auto count = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+        if (buffer.size() < count) buffer.resize(count);
+        return std::span(buffer).first(count);
+    };
+    const auto pixels = backend.read_texture_pixels(area, tc.efb_format == kZ24,
+                                                    scratch(backend.readback_pixels, area.width, area.height));
+    auto texels = scratch(backend.filtered_texels, size.padded_width, size.padded_height);
+    sample_texture_into(tc, rect, area, pixels, texels);
+    encode_efb_copy(tc.format, texels, size.padded_width, size.padded_height, mem1,
+                    state.bp(kBpDest) << 5, state.bp(kBpStride) << 5, writes);
 }
 
 // ClearScreen (BPFunctions.cpp) for the copy's rectangle.
@@ -126,6 +139,24 @@ std::uint32_t xfb_copy_rows(int src_height, float y_scale) {
     return static_cast<std::uint32_t>(1.0f + static_cast<float>(src_height - 1) * y_scale);
 }
 
+std::array<std::uint32_t, 256> xfb_levels(float gamma, std::uint32_t filter_sum) {
+    // Copy filter (all of it on the row itself) and gamma, per 8-bit channel.
+    std::array<std::uint32_t, 256> level{};
+    for (std::uint32_t c = 0; c < 256; ++c) {
+        std::uint32_t v = std::min<std::uint32_t>(((c * filter_sum) >> 6) & 0x1FF, 255);
+        if (gamma != 1.0f) {
+            v = static_cast<std::uint32_t>(std::round(std::pow(static_cast<float>(v) / 255.0f, 1.0f / gamma) * 255.0f));
+        }
+        level[c] = v;
+    }
+    return level;
+}
+
+int xfb_source_row(std::uint32_t row, float y_scale, int height) {
+    const float at = (static_cast<float>(row) + 0.5f) / y_scale;
+    return at >= static_cast<float>(height) ? height - 1 : static_cast<int>(at);
+}
+
 void write_xfb_copy(std::span<std::uint8_t> mem1, std::uint32_t dest, std::uint32_t stride_bytes, Rect src,
                     float y_scale, std::span<const std::uint32_t> rgba, float gamma, std::uint32_t filter_sum) {
     check_even(src, dest);
@@ -138,20 +169,10 @@ void write_xfb_copy(std::span<std::uint8_t> mem1, std::uint32_t dest, std::uint3
     const auto width = static_cast<std::uint32_t>(src.width);
     check_xfb_area(mem1.size(), dest, stride_bytes, rows, 2 * width);
 
-    // Copy filter (all of it on the row itself) and gamma, per 8-bit channel.
-    std::array<std::int64_t, 256> level{};
-    for (std::uint32_t c = 0; c < 256; ++c) {
-        std::uint32_t v = std::min<std::uint32_t>(((c * filter_sum) >> 6) & 0x1FF, 255);
-        if (gamma != 1.0f) {
-            v = static_cast<std::uint32_t>(std::round(std::pow(static_cast<float>(v) / 255.0f, 1.0f / gamma) * 255.0f));
-        }
-        level[c] = v;
-    }
-
+    const auto level = xfb_levels(gamma, filter_sum);
     for (std::uint32_t row = 0; row < rows; ++row) {
         // WriteSwizzler: the source row is floor((row + 0.5) / y_scale), clamped.
-        const float at = (static_cast<float>(row) + 0.5f) / y_scale;
-        const int src_row = at >= static_cast<float>(src.height) ? src.height - 1 : static_cast<int>(at);
+        const int src_row = xfb_source_row(row, y_scale, src.height);
         const std::uint32_t* in = rgba.data() + static_cast<std::size_t>(src_row) * width;
         std::uint8_t* out = mem1.data() + dest + std::size_t{row} * stride_bytes;
         for (std::uint32_t x = 0; x < width; x += 2) {
@@ -172,7 +193,8 @@ void write_xfb_copy(std::span<std::uint8_t> mem1, std::uint32_t dest, std::uint3
 }
 
 void efb_copy(const State& state, Backend& backend, std::span<std::uint8_t> mem1, std::uint32_t copy,
-              std::uint32_t at) {
+              std::uint32_t at, Mem1Writes writes, DeferredCopies* deferred) {
+    if (deferred) deferred->begin_copy();
     const std::uint32_t xy = state.bp(kBpSrcXY), wh = state.bp(kBpSrcWH);
     const int x = static_cast<int>(xy & 0x3FF), y = static_cast<int>((xy >> 10) & 0x3FF);
     if (x >= kEfbWidth || y >= kEfbHeight) return;  // Dolphin: not a sane rectangle, ignored
@@ -204,11 +226,18 @@ void efb_copy(const State& state, Backend& backend, std::span<std::uint8_t> mem1
         check_even(rect, dest);
         check_xfb_area(mem1.size(), dest, stride, xfb_copy_rows(rect.height, y_scale),
                        2 * static_cast<std::uint32_t>(rect.width));
-        std::vector<std::uint32_t> pixels(static_cast<std::size_t>(rect.width) * static_cast<std::size_t>(rect.height));
-        backend.read_color(rect, pixels);
-        write_xfb_copy(mem1, dest, stride, rect, y_scale, pixels, gamma, filter_sum);
+        const auto rows = xfb_copy_rows(rect.height, y_scale);
+        const auto bytes = std::size_t{rows - 1} * stride + 2u * static_cast<unsigned>(rect.width);
+        writes.note(dest, bytes);
+        const bool later = deferred && deferred->defer_xfb(rect, dest, stride, y_scale, gamma, filter_sum);
+        if (deferred && !later) deferred->prepare_write(dest, bytes);
+        if (!later && !backend.read_xfb(rect, mem1.subspan(dest), stride, y_scale, gamma, filter_sum)) {
+            std::vector<std::uint32_t> pixels(static_cast<std::size_t>(rect.width) * static_cast<std::size_t>(rect.height));
+            backend.read_color(rect, pixels);
+            write_xfb_copy(mem1, dest, stride, rect, y_scale, pixels, gamma, filter_sum);
+        }
     }
-    if (!(copy & kToXfb) && stride != 0) copy_to_texture(state, backend, mem1, copy, rect, at);
+    if (!(copy & kToXfb) && stride != 0) copy_to_texture(state, backend, mem1, copy, rect, at, writes, deferred);
     if (copy & kClear) clear_screen(state, backend, rect);
 }
 

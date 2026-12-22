@@ -69,6 +69,13 @@ std::uint64_t Memory::read_io(std::uint32_t paddr, int bytes) {
     throw BusError(std::to_string(bytes * 8) + "-bit read of the unmapped physical address " + hex32(paddr), paddr);
 }
 
+bool Memory::try_gather(std::uint32_t paddr, std::uint32_t value, unsigned bytes) noexcept {
+    if (!pipe_ || paddr - kPipeBase >= kPipeSize || (bytes != 1 && bytes != 4)) return false;
+    std::uint8_t data[4];
+    store_be(data, value, static_cast<int>(bytes));
+    return pipe_->try_partial({data, bytes});
+}
+
 void Memory::write_io(std::uint32_t paddr, std::uint64_t value, int bytes) {
     if (paddr >= kMmioBase && paddr < kMmioEnd) {
         if (bytes == 2 || bytes == 4) {
@@ -109,19 +116,31 @@ std::uint64_t Memory::read64(std::uint32_t paddr) {
     return read_io(paddr, 8);
 }
 void Memory::write8(std::uint32_t paddr, std::uint8_t value) {
-    if (std::uint8_t* p = ram(paddr, 1)) *p = value;
+    if (std::uint8_t* p = ram(paddr, 1)) {
+        if (paddr < kMem1Size) mem1_writes().note(paddr, 1);
+        *p = value;
+    }
     else write_io(paddr, value, 1);
 }
 void Memory::write16(std::uint32_t paddr, std::uint16_t value) {
-    if (std::uint8_t* p = ram(paddr, 2)) store_be(p, value, 2);
+    if (std::uint8_t* p = ram(paddr, 2)) {
+        if (paddr < kMem1Size) mem1_writes().note(paddr, 2);
+        store_be(p, value, 2);
+    }
     else write_io(paddr, value, 2);
 }
 void Memory::write32(std::uint32_t paddr, std::uint32_t value) {
-    if (std::uint8_t* p = ram(paddr, 4)) store_be(p, value, 4);
+    if (std::uint8_t* p = ram(paddr, 4)) {
+        if (paddr < kMem1Size) mem1_writes().note(paddr, 4);
+        store_be(p, value, 4);
+    }
     else write_io(paddr, value, 4);
 }
 void Memory::write64(std::uint32_t paddr, std::uint64_t value) {
-    if (std::uint8_t* p = ram(paddr, 8)) store_be(p, value, 8);
+    if (std::uint8_t* p = ram(paddr, 8)) {
+        if (paddr < kMem1Size) mem1_writes().note(paddr, 8);
+        store_be(p, value, 8);
+    }
     else write_io(paddr, value, 8);
 }
 

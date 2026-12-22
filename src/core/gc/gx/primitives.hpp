@@ -12,6 +12,14 @@ namespace ezy::gc::gx {
 // BP 0x00 GenMode bits 14-15 (BPMemory.h CullMode).
 enum class CullMode : std::uint8_t { None, Back, Front, All };
 
+struct PrimitiveRange {
+    std::uint8_t primitive;
+    std::size_t count;
+};
+std::vector<ClipVertex> assemble_batch(std::span<const PrimitiveRange> ranges,
+                                       std::span<const ClipVertex> vertices, CullMode cull,
+                                       std::vector<ClipVertex> out = {});
+
 // Turns a primitive's transformed vertices into a triangle list (3 vertices a triangle), as
 // Dolphin's IndexGenerator.cpp (master, read 2026-11-28) orders them, then culls on the CPU.
 // `primitive` is gx::Primitive (opcode bits 3-6). The vertices are those the loader actually

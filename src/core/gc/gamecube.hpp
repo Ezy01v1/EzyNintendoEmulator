@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <memory>
 #include <vector>
+#include <unordered_map>
 
 #include "gc/ai.hpp"
 #include "gc/di.hpp"
@@ -24,6 +25,8 @@
 namespace ezy::gc {
 
 class Disc;
+class GekkoJit;
+namespace gx { class DrawQueue; class DeferredCopies; }
 
 // What the runner prints. stats() fills it from the peripherals. The graphics FIFO's counts
 // are the last finished field's (run_field() returns as a field starts, so the field in
@@ -39,6 +42,17 @@ struct Stats {
     std::uint64_t gx_vertices_last_field = 0;
     std::uint64_t dsp_mails = 0;              // mails CPU->DSP (Dsp::mails_received())
     std::uint64_t fields = 0;
+};
+
+// Wall-clock time includes device work initiated by the guest instruction.
+struct InstructionProfile {
+    struct Sample {
+        std::uint64_t calls = 0, instructions = 0, ns = 0;
+        // Subset of the above that completed a 32-byte GX write-gather burst.
+        std::uint64_t burst_calls = 0, burst_ns = 0;
+    };
+    std::unordered_map<std::uint64_t, Sample> interpreted; // PC in high half, instruction in low half
+    Sample native, fallback, interrupt;
 };
 
 // The machine (design, "Runner y ezyemu"): the Gekko, MEM1, the scheduler and the
@@ -58,10 +72,21 @@ public:
     // Runs until the VI starts the next field. Throws GekkoError/BusError as the CPU does;
     // the machine stays inspectable (cpu().pc() is the instruction that failed).
     void run_field();
-    // One instruction (or the interrupt the Gekko takes instead) and the events it makes due:
-    // run_field()'s loop body, for the debugger's single step. Throws as run_field().
+    void run_profiled_field(InstructionProfile& profile);
+    // One instruction (or the interrupt the Gekko takes instead) and the events it makes due.
+    // The debugger uses this path even when run_field() runs native blocks.
     void step();
     void dispatch_events();
+    bool set_cpu_jit(bool enabled);
+    void set_threaded_gx(bool enabled);
+    // EFB copies stay on the GPU until something touches their bytes in MEM1. False if this
+    // system cannot do it.
+    bool set_deferred_copies(bool enabled);
+    [[nodiscard]] const gx::DeferredCopies* deferred_copies() const { return deferred_.get(); }
+    [[nodiscard]] const GekkoJit* cpu_jit() const { return cpu_jit_.get(); }
+    [[nodiscard]] std::uint64_t jit_instructions() const { return jit_instructions_; }
+    void set_idle_skip(bool enabled) { idle_skip_ = enabled; }
+    [[nodiscard]] std::uint64_t idle_instructions() const { return idle_instructions_; }
 
     // The picture the VI is showing: ARGB, the XFB's width (640 or less) and the frame's height
     // (see Vi::xfb_image).
@@ -98,6 +123,13 @@ public:
 
 private:
     GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> backend);
+    template<bool Profile> void execute_field(InstructionProfile* profile);
+    void record_pc(std::uint32_t pc);
+    void dispatch_due_events();
+    void retire(std::uint32_t cycles);
+    [[nodiscard]] std::uint64_t cycles_until_interrupt() const;
+    std::uint32_t run_jit_block(std::uint32_t& last);
+    void skip_idle_loop();
 
     std::unique_ptr<gx::Backend> backend_;  // before gx_, which points at it
     gx::TextureCache texture_cache_;
@@ -113,7 +145,13 @@ private:
     Exi exi_;
     Ai ai_;
     Dsp dsp_;  // after ai_: its AI DMA plays at the AI's rate
+    std::unique_ptr<GekkoJit> cpu_jit_;
+    std::uint64_t jit_instructions_ = 0;
+    bool idle_skip_ = false;
+    std::uint64_t idle_instructions_ = 0;
     GxFifo gx_;
+    std::unique_ptr<gx::DrawQueue> draws_;
+    std::unique_ptr<gx::DeferredCopies> deferred_;  // last: it uses draws_, the backend and MEM1
     std::uint64_t instructions_ = 0;
     std::uint64_t cycle_remainder_ = 0;  // CPU cycles not yet a whole time base tick
     std::vector<std::uint32_t> pc_trace_;  // a ring of set_pc_trace()'s depth

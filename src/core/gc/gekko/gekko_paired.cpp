@@ -8,6 +8,7 @@
 // VE/ZE are set, and sets FPRF from ps0 (ps1 for ps_sum1).
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -198,7 +199,9 @@ u32 quantized_size(Gekko& cpu, u32 w, u32 type) {
 // 2^scale (store) or 2^-scale (load), as a single like the hardware's scaling.
 float scale_factor(u32 field, bool load) {
     const int scale = static_cast<int>(field ^ 32u) - 32;
-    return std::ldexp(1.0f, load ? -scale : scale);
+    // Signed six-bit scales always give a normal binary32 power of two.
+    const auto exponent = static_cast<u32>(127 + (load ? -scale : scale));
+    return std::bit_cast<float>(exponent << 23);
 }
 
 // A memory value (in the low `size` bytes of raw) to a lane. Integers convert exactly to
@@ -329,6 +332,28 @@ void op_psq_stx(Gekko& cpu, u32 w) {
 }
 
 }  // namespace
+
+bool GekkoOps::try_psq(Gekko& cpu, std::uint32_t word, const std::uint8_t* ram,
+                       std::uint32_t code_page) noexcept {
+    // FP and LSQE are guarded at native entry. Check the live type before
+    // calling the shared conversions, which throw for reserved encodings.
+    const bool store = (word >> 26) >= 60;
+    const bool update = (word >> 26) & 1;
+    const auto index = d_gqr(word);
+    const auto type = (cpu.state().gqr[index] >> (store ? 0 : 16)) & 7u;
+    if ((type && type < 4) || cpu.data_ram_.data() != ram) return false;
+    const auto ea = psq_d_ea(cpu, word, update);
+    // Prove even the widest format is wholly in direct RAM. This also
+    // covers unaligned pairs, including stores starting below the code page.
+    const bool one = d_one(word);
+    if (one ? !direct<std::uint32_t>(cpu, ea) : !direct<std::uint64_t>(cpu, ea)) return false;
+    const auto offset = ea - 0x80000000u;
+    if (store && offset < code_page + 4096u && offset + (one ? 4u : 8u) > code_page) return false;
+    if (store) store_quantized(cpu, word, ea, one, index);
+    else load_quantized(cpu, word, ea, one, index);
+    if (update) cpu.state().gpr[static_cast<std::size_t>(ra(word))] = ea;
+    return true;
+}
 
 void install_paired_ops(GekkoDecodeTables& t) {
     t.primary[56] = needs_fp<op_psq_l<false>>;

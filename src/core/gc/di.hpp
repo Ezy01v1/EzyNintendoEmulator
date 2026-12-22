@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gc/mem1_writes.hpp"
+
 #include <array>
 #include <cstdint>
 #include <span>
@@ -49,6 +51,7 @@ class Scheduler;
 // end: nothing is copied and nothing is scheduled.
 class Di final : public MmioHandler {
 public:
+    void set_mem1_writes(Mem1Writes writes) { writes_ = writes; }
     static constexpr std::uint64_t kCommandCycles = 24300;  // 50 us at 486 MHz
     // How long a command with a DMA of `bytes` takes: 50 us + bytes / 3.1 MB/s, in CPU cycles.
     [[nodiscard]] static constexpr std::uint64_t read_cycles(std::uint32_t bytes) {
@@ -80,6 +83,7 @@ private:
     Scheduler& sched_;
     Pi& pi_;
     std::span<std::uint8_t> mem1_;
+    Mem1Writes writes_;
     Disc& disc_;
     std::uint32_t disr_ = 0, dicvr_ = 0, dimar_ = 0, dilength_ = 0, dicr_ = 0, diimmbuf_ = 0;
     std::array<std::uint32_t, 3> cmd_{};

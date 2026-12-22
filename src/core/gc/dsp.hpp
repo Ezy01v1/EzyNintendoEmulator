@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gc/mem1_writes.hpp"
+
 #include <cstdint>
 #include <deque>
 #include <optional>
@@ -76,6 +78,7 @@ class Scheduler;
 // the CPU reads the mail before it).
 class Dsp final : public MmioHandler {
 public:
+    void set_mem1_writes(Mem1Writes writes) { writes_ = writes; }
     static constexpr std::uint32_t kAramSize = 0x01000000;
     static constexpr std::uint64_t kAramCyclesPer32Bytes = 246;
     static constexpr std::uint64_t kAiDmaStartCycles = 200;
@@ -135,6 +138,7 @@ private:
     Scheduler& sched_;
     Pi& pi_;
     std::span<std::uint8_t> mem1_;
+    Mem1Writes writes_;
     const Ai& ai_;
     std::vector<std::uint8_t> aram_;
 

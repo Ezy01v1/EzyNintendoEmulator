@@ -1,0 +1,375 @@
+// EFB copies that stay on the GPU: the same texels, textures and MEM1 bytes as the CPU path.
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <random>
+#include <span>
+#include <vector>
+
+#include "gc/gx/deferred_copies.hpp"
+#include "gc/gx/efb_copy.hpp"
+#include "gc/gx/efb_encode.hpp"
+#include "gc/gx/gx_state.hpp"
+#include "gc/gx/texture_cache.hpp"
+#include "gc/gx_d3d11/d3d11_backend.hpp"
+
+using namespace ezy::gc;
+using gx::EfbCopyFormat;
+using gx::TextureFormat;
+
+namespace {
+constexpr gx::Rect kAll{0, 0, gx::kEfbWidth, gx::kEfbHeight};
+
+// Different colours and depths everywhere, on both sides of every edge the copies below use.
+void fill_efb(gx::Backend& b, unsigned seed) {
+    std::mt19937 rng(seed);
+    b.clear(kAll, rng(), rng() & 0xFFFFFF, true, true, true);
+    std::vector<std::uint32_t> noise(256 * 256);
+    for (auto& texel : noise) texel = rng();
+    gx::DrawState draw;
+    draw.textures[0] = b.texture({}, 256, 256, noise);
+    draw.pixel.texgens = 1;
+    draw.pixel.stage[0].texture = true;
+    draw.pixel.stage[0].color = 0x08FFF8;
+    draw.pixel.stage[0].alpha = 0x08FFC0;
+    draw.constants.texdims[0] = {256, 256, 256, 256};
+    draw.samplers[0].s = draw.samplers[0].t = gx::TextureWrap::Repeat;
+    draw.depth = {true, gx::CompareFunc::Always, true};
+    // The depth varies over the screen, up to 1.
+    constexpr float corners[6][2]{{-1, 1}, {1, 1}, {-1, -1}, {-1, -1}, {1, 1}, {1, -1}};
+    std::array<gx::ClipVertex, 6> v{};
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        const float x = corners[i][0], y = corners[i][1];
+        v[i].pos[0] = x, v[i].pos[1] = y, v[i].pos[2] = 0.5f + 0.3f * x - 0.2f * y, v[i].pos[3] = 1;
+        v[i].tex[0][0] = (x + 1) / 2 * 640 / 256, v[i].tex[0][1] = (1 - y) / 2 * 528 / 256, v[i].tex[0][2] = 1;
+    }
+    b.draw(draw, v);
+    for (int i = 0; i < 40; ++i) {
+        const int x = static_cast<int>(rng() % 600), y = static_cast<int>(rng() % 500);
+        b.clear({x, y, 1 + static_cast<int>(rng() % 40), 1 + static_cast<int>(rng() % 28)}, rng(), rng() & 0xFFFFFF, true, true, true);
+    }
+}
+
+std::vector<std::uint32_t> cpu_texels(gx::Backend& b, const gx::TextureCopy& copy, gx::Rect src) {
+    const auto area = gx::texture_copy_area(copy, src);
+    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(area.width * area.height));
+    if (copy.efb_format == 3) b.read_depth(area, pixels);
+    else b.read_color(area, pixels);
+    return gx::sample_texture_copy(copy, src, area, pixels);
+}
+
+// Every filter, format, scale and clamp the copy registers can ask for.
+void compare_texels(gx::Backend& b) {
+    std::vector<gx::Rect> rects{{0, 0, 608, 448}, {204, 164, 200, 120}, {637, 525, 3, 3}, {11, 501, 90, 27}, {0, 0, 2, 2}};
+    for (std::uint32_t format = 0; format < 4; ++format) {
+        for (unsigned bits = 0; bits < 16; ++bits) {
+            gx::TextureCopy copy;
+            copy.format = bits & 1 ? EfbCopyFormat::RGBA8 : EfbCopyFormat::R4;  // 4x4 or 8x8 padding
+            copy.efb_format = format;
+            copy.half = (bits & 2) != 0;
+            copy.clamp_top = copy.clamp_bottom = (bits & 4) != 0;
+            copy.intensity = (bits & 8) != 0;
+            if (bits & 4) copy.filter = {16, 32, 16};
+            if (bits & 8) copy.filter = {126, 189, 126}, copy.gamma = 2.2f;
+            for (const auto& src : rects) {
+                const auto expected = cpu_texels(b, copy, src);
+                if (expected.empty()) continue;
+                const auto ticket = b.begin_texture_copy(copy, src);
+                REQUIRE(ticket != 0);
+                std::vector<std::uint32_t> actual(expected.size());
+                b.read_copy(ticket, actual);
+                b.release_copy(ticket);
+                CAPTURE(format);
+                CAPTURE(bits);
+                CAPTURE(src.x);
+                CHECK((actual == expected));
+            }
+        }
+    }
+}
+
+// Draws `texture` one texel per pixel and reads it back.
+std::vector<std::uint32_t> show(gx::Backend& b, gx::TextureHandle texture, int w, int h) {
+    gx::DrawState draw;
+    draw.textures[0] = texture;
+    draw.pixel.texgens = 1;
+    draw.pixel.stage[0].texture = true;
+    draw.pixel.stage[0].color = 0x08FFF8;
+    draw.pixel.stage[0].alpha = 0x08FFC0;
+    const auto fw = static_cast<float>(w), fh = static_cast<float>(h);
+    draw.constants.texdims[0] = {w, h, w, h};
+    draw.viewport.width = fw, draw.viewport.height = fh;
+    constexpr float corners[6][2]{{-1, 1}, {1, 1}, {-1, -1}, {-1, -1}, {1, 1}, {1, -1}};
+    std::array<gx::ClipVertex, 6> v{};
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        v[i].pos[0] = corners[i][0], v[i].pos[1] = corners[i][1], v[i].pos[3] = 1;
+        v[i].tex[0][0] = (corners[i][0] + 1) / 2, v[i].tex[0][1] = (1 - corners[i][1]) / 2, v[i].tex[0][2] = 1;
+    }
+    b.draw(draw, v);
+    std::vector<std::uint32_t> out(static_cast<std::size_t>(w * h));
+    b.read_color({0, 0, w, h}, out);
+    return out;
+}
+
+void compare_textures(gx::Backend& b) {
+    using C = EfbCopyFormat;
+    using T = TextureFormat;
+    const std::vector<std::pair<C, std::vector<T>>> cases{
+        {C::R8_0x1, {T::I8}}, {C::RA4, {T::IA4, T::I8}}, {C::RA8, {T::IA8, T::RGB565}},
+        {C::RGB565, {T::RGB565, T::RGB5A3}}, {C::RGB5A3, {T::RGB5A3, T::IA8}}, {C::RGBA8, {T::RGBA8}}, {C::A8, {T::I8}},
+        {C::R8, {T::I8, T::IA4}}, {C::G8, {T::I8}}, {C::B8, {T::I8}}, {C::RG8, {T::IA8, T::RGB5A3}}, {C::GB8, {T::IA8}}};
+    unsigned seed = 100;
+    for (const auto& [format, textures] : cases) {
+        for (const auto texture : textures) {
+            fill_efb(b, seed++);
+            gx::TextureCopy copy;
+            copy.format = format;
+            copy.efb_format = 1;  // RGBA6: every channel, alpha included, varies
+            const gx::Rect src{33, 40, 64, 48};
+            const auto texels = cpu_texels(b, copy, src);
+            std::vector<std::uint8_t> bytes(gx::texture_size(texture, 64, 48));
+            gx::encode_efb_copy(format, texels, 64, 48, bytes, 0, static_cast<std::uint32_t>(bytes.size() / 12));
+            const auto decoded = gx::decode_texture(texture, 61, 47, bytes);
+            const auto ticket = b.begin_texture_copy(copy, src);
+            const auto gpu = b.copy_texture(ticket, format, texture, 61, 47);
+            REQUIRE(gpu.id != 0);
+            CAPTURE(static_cast<int>(format));
+            CAPTURE(static_cast<int>(texture));
+            CHECK((show(b, gpu, 61, 47) == show(b, b.texture({}, 61, 47, decoded), 61, 47)));
+            b.release_copy(ticket);
+        }
+    }
+}
+
+void compare_xfb(gx::Backend& b) {
+    for (const auto src : {gx::Rect{0, 0, 608, 448}, gx::Rect{3, 7, 602, 451}}) {
+        std::vector<std::uint8_t> expected(static_cast<std::size_t>(src.width * 2 * src.height));
+        REQUIRE(b.read_xfb(src, expected, static_cast<std::uint32_t>(src.width * 2), 1.0f, 1.7f, 64));
+        std::vector<std::uint32_t> actual(expected.size() / 4);
+        const auto ticket = b.begin_xfb_copy(src, 1.7f, 64);
+        REQUIRE(ticket != 0);
+        b.clear(kAll, 0, 0, true, true, true);  // the copy is of the EFB before this
+        b.read_copy(ticket, actual);
+        CHECK(std::ranges::equal(std::as_bytes(std::span(actual)), std::as_bytes(std::span(expected))));
+        b.release_copy(ticket);
+        fill_efb(b, 7);
+    }
+}
+
+// The same copy commands on two machines: one synchronous, one deferred.
+struct Pair {
+    std::unique_ptr<gx::Backend> sync = gx::make_d3d11_backend(true), async = gx::make_d3d11_backend(true);
+    std::vector<std::uint8_t> a = std::vector<std::uint8_t>(0x200000, 0xAA), b = a;
+    gx::State sa{a}, sb{b};
+    gx::DeferredCopies deferred{*async, b};
+
+    Pair() {
+        fill(1);
+        bp(0x53, 21u << 12 | 22u << 18);
+        bp(0x54, 21);
+        bp(0x4E, 256);
+    }
+    void fill(unsigned seed) { fill_efb(*sync, seed), fill_efb(*async, seed); }
+    void bp(std::uint8_t reg, std::uint32_t value) {
+        sa.load_bp(std::uint32_t{reg} << 24 | value);
+        sb.load_bp(std::uint32_t{reg} << 24 | value);
+    }
+    void copy(std::uint32_t dest, gx::Rect r, std::uint32_t stride, std::uint32_t command) {
+        bp(0x49, static_cast<std::uint32_t>(r.x | r.y << 10));
+        bp(0x4A, static_cast<std::uint32_t>((r.width - 1) | (r.height - 1) << 10));
+        bp(0x4B, dest >> 5);
+        bp(0x4D, stride >> 5);
+        gx::efb_copy(sa, *sync, a, command, 0);
+        gx::efb_copy(sb, *async, b, command, 0, {}, &deferred);
+    }
+    const gx::DeferredCopies::Counters& n() const { return deferred.counters(); }
+};
+constexpr std::uint32_t kRgb565 = 8u << 3, kXfb = 1u << 14;
+}  // namespace
+
+TEST_CASE("WARP deferred copies hold the texels of the CPU copy") {
+    auto b = gx::make_d3d11_backend(true);
+    fill_efb(*b, 1);
+    compare_texels(*b);
+    compare_xfb(*b);
+}
+TEST_CASE("WARP deferred copies decode to the texture MEM1 would give") {
+    auto b = gx::make_d3d11_backend(true);
+    compare_textures(*b);
+}
+// Run by hand (--no-skip): depends on this computer's GPU.
+TEST_CASE("hardware deferred copies match the CPU" * doctest::skip()) {
+    auto b = gx::make_d3d11_backend(false);
+    for (unsigned seed = 1; seed < 6; ++seed) {
+        fill_efb(*b, seed);
+        compare_texels(*b);
+    }
+    compare_xfb(*b);
+    compare_textures(*b);
+}
+
+TEST_CASE("a deferred copy reaches MEM1 on the first access") {
+    if (!gx::DeferredCopies::available()) return;
+    Pair p;
+    p.copy(0x20060, {204, 164, 200, 120}, 1600, kRgb565);
+    CHECK(p.n().deferred == 1);
+    CHECK(p.n().resolved == 0);
+    SUBCASE("a read") {
+        CHECK(static_cast<volatile std::uint8_t&>(p.b[0x21000]) == p.a[0x21000]);
+        CHECK(p.n().resolved == 1);
+    }
+    SUBCASE("a write keeps the rest of the copy") {
+        p.a[0x21001] = p.b[0x21001] = 0x5C;
+    }
+    SUBCASE("the EFB changes first") {
+        p.fill(9);
+    }
+    p.deferred.resolve_all();
+    CHECK((p.a == p.b));
+}
+
+TEST_CASE("data beside a deferred copy smaller than a page") {
+    if (!gx::DeferredCopies::available()) return;
+    Pair p;
+    p.copy(0x40060, {8, 40, 2, 2}, 64, 12u << 3);
+    SUBCASE("data beside it on the same page leaves it pending") {
+        p.a[0x40010] = 0x77;
+        auto& beside = static_cast<volatile std::uint8_t&>(p.b[0x40010]);
+        beside = 0x77;
+        CHECK(beside == 0x77);
+        CHECK(p.n().stepped == 2);
+        CHECK(p.n().resolved == 0);
+        // Close enough for a wide access to reach the copy.
+        CHECK(static_cast<volatile std::uint8_t&>(p.b[0x4005F]) == 0xAA);
+        CHECK(p.n().resolved == 1);
+    }
+    SUBCASE("busy data beside it resolves the copy") {
+        for (int i = 0; i < 100; ++i) CHECK(static_cast<volatile std::uint8_t&>(p.b[0x40010]) == 0xAA);
+        CHECK(p.n().stepped == 32);
+        CHECK(p.n().resolved == 1);
+    }
+    CHECK((p.a == p.b));
+}
+
+TEST_CASE("the shared pages at the edges of a deferred copy") {
+    if (!gx::DeferredCopies::available()) return;
+    Pair p;
+    // The vector's own offset in its page decides where the edges are.
+    const auto page = reinterpret_cast<std::uintptr_t>(p.b.data() + 0x20060) & 4095;
+    REQUIRE(page != 0);
+    p.copy(0x20060, {204, 164, 200, 120}, 1600, kRgb565);
+    auto& first = static_cast<volatile std::uint8_t&>(p.b[0x20060]);
+    SUBCASE("beside them nothing faults") {
+        p.a[0x20050] = 0x11;
+        static_cast<volatile std::uint8_t&>(p.b[0x20050]) = 0x11;
+        CHECK(p.n().faults == 0);
+    }
+    SUBCASE("written at the second end of field, once") {
+        p.deferred.end_field();
+        CHECK(first == 0xAA);
+        p.deferred.end_field();
+        CHECK(first == p.a[0x20060]);
+        p.deferred.end_field();
+        CHECK(p.n().edges == 1);
+        CHECK(p.n().resolved == 0);
+    }
+    SUBCASE("made exact on request") {
+        p.deferred.prepare_access(0x20000, 0x60);
+        CHECK(p.n().resolved == 0);
+        p.deferred.prepare_access(0x20000, 0x61);
+        CHECK(p.n().resolved == 1);
+        CHECK(first == p.a[0x20060]);
+    }
+    SUBCASE("the guest's newer bytes survive") {
+        SUBCASE("a resolve") {}
+        SUBCASE("a field end") { p.deferred.end_field(); }
+        p.a[0x20060] = 0x3D, first = 0x3D;
+        p.deferred.end_field();
+        p.deferred.end_field();
+    }
+    SUBCASE("and a later copy replaces them") {
+        p.a[0x20060] = 0x3D, first = 0x3D;
+        p.copy(0x20060, {204, 164, 200, 120}, 1600, kRgb565);
+    }
+    SUBCASE("a small copy on the edge page") {
+        p.copy(0x20040 - 0x40, {4, 4, 2, 2}, 64, 12u << 3);
+        p.fill(5);
+        p.copy(0x20060, {204, 164, 200, 120}, 1600, kRgb565);
+        p.deferred.end_field();
+        p.deferred.end_field();
+        CHECK(first == p.a[0x20060]);
+    }
+    p.deferred.resolve_all();
+    CHECK((p.a == p.b));
+}
+
+TEST_CASE("replaced, neighbouring and overlapping deferred copies") {
+    if (!gx::DeferredCopies::available()) return;
+    Pair p;
+    SUBCASE("the same place is never read back") {
+        for (unsigned i = 0; i < 4; ++i) {
+            p.copy(0x20000, {0, 0, 608, 448}, 1216, kXfb);
+            p.fill(20 + i);
+        }
+        CHECK(p.n().dropped == 3);
+        CHECK(p.n().resolved == 0);
+    }
+    SUBCASE("small copies share a page") {
+        for (std::uint32_t i = 0; i < 11; ++i)
+            p.copy(0x20F00 + 0x80 * i, {static_cast<int>(8 * i), 40, 2, 2}, 64, 12u << 3);
+        CHECK(p.n().deferred == 11);
+        CHECK(static_cast<volatile std::uint8_t&>(p.b[0x20F04]) == p.a[0x20F04]);
+        // The copies on the first page only; the second page is still protected.
+        CHECK(p.n().resolved == 2);
+    }
+    SUBCASE("another shape over part of it") {
+        p.copy(0x20000, {0, 0, 608, 448}, 1216, kXfb);
+        p.fill(30);
+        p.copy(0x24000, {16, 16, 64, 64}, 1024, kRgb565);
+        CHECK(p.n().resolved == 1);
+    }
+    SUBCASE("interleaved rows") {
+        p.copy(0x20000, {0, 0, 640, 200}, 2560, kXfb);
+        p.fill(31);
+        p.copy(0x20500, {0, 200, 640, 200}, 2560, kXfb);
+    }
+    SUBCASE("at the very end of MEM1") {
+        p.copy(0x200000 - 8 * 64, {0, 0, 32, 8}, 256, kRgb565);
+    }
+    SUBCASE("more than the limit") {
+        for (std::uint32_t i = 0; i < 80; ++i) p.copy(0x20000 + 0x1000 * i, {static_cast<int>(i), 0, 8, 8}, 64, kRgb565);
+    }
+    p.deferred.resolve_all();
+    CHECK((p.a == p.b));
+}
+
+TEST_CASE("the texture cache draws from a deferred copy without MEM1") {
+    if (!gx::DeferredCopies::available()) return;
+    Pair p;
+    gx::TextureCache sync(*p.sync), async(*p.async);
+    async.set_before_read([&](std::uint32_t at, std::size_t n) { p.deferred.prepare_access(at, n); });
+    async.set_resident([&](std::uint32_t at, TextureFormat f, int w, int h) { return p.deferred.texture(at, f, w, h); });
+    p.bp(0x88, 4u << 20 | 199u | 119u << 10);  // 200x120 RGB565
+    p.bp(0x94, 0x20000 >> 5);
+    for (unsigned i = 0; i < 3; ++i) {
+        p.copy(0x20000, {204, 164, 200, 120}, 1600, kRgb565);
+        CHECK((show(*p.sync, sync.get(p.sa, 0), 200, 120) == show(*p.async, async.get(p.sb, 0), 200, 120)));
+        CHECK(p.n().gpu_textures == i + 1);
+        CHECK(p.n().resolved == 0);
+        p.fill(40 + i);
+    }
+    // Once the guest writes to it, the texture comes from MEM1 again. The handle a draw took
+    // before that keeps its content until the next copy.
+    const auto before = async.get(p.sb, 0);
+    const auto old = show(*p.async, before, 200, 120);
+    p.a[0x24000] ^= 0xFF, p.b[0x24000] ^= 0xFF;
+    CHECK(p.n().resolved == 1);
+    CHECK((show(*p.async, before, 200, 120) == old));
+    CHECK((show(*p.sync, sync.get(p.sa, 0), 200, 120) == show(*p.async, async.get(p.sb, 0), 200, 120)));
+    CHECK(p.n().gpu_textures == 4);
+    p.deferred.resolve_all();
+    CHECK((p.a == p.b));
+}

@@ -175,6 +175,7 @@ void Exi::transfer(unsigned channel) {
         if (std::uint64_t{ch.mar} + ch.length > mem1_.size()) {
             transfer_error(channel, "DMA at " + hex32(ch.mar) + ", " + hex32(ch.length) + " bytes, runs past MEM1");
         }
+        if (rw == 0) writes_.note(ch.mar, ch.length);
         for (std::uint32_t i = 0; i < ch.length; ++i) {  // Dolphin's DMARead / DMAWrite, byte by byte
             std::uint8_t byte = rw == 0 ? 0 : mem1_[ch.mar + i];
             move_byte(byte);

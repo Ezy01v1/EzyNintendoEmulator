@@ -1,5 +1,6 @@
 #include "gc/gekko/gekko.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -42,11 +43,11 @@ BatResult bat_lookup(const std::array<std::uint32_t, 8>& bats, bool user, std::u
 
 [[noreturn]] void op_unimplemented(Gekko& cpu, std::uint32_t word) { cpu.unimplemented(word); }
 
-void op_table4(Gekko& cpu, std::uint32_t word) { gekko_decode_tables().op4[ppc_fields::xo10(word)](cpu, word); }
-void op_table19(Gekko& cpu, std::uint32_t word) { gekko_decode_tables().op19[ppc_fields::xo10(word)](cpu, word); }
-void op_table31(Gekko& cpu, std::uint32_t word) { gekko_decode_tables().op31[ppc_fields::xo10(word)](cpu, word); }
-void op_table59(Gekko& cpu, std::uint32_t word) { gekko_decode_tables().op59[ppc_fields::xo10(word)](cpu, word); }
-void op_table63(Gekko& cpu, std::uint32_t word) { gekko_decode_tables().op63[ppc_fields::xo10(word)](cpu, word); }
+void op_table4(Gekko& cpu, std::uint32_t word) { GekkoOps::tables(cpu).op4[ppc_fields::xo10(word)](cpu, word); }
+void op_table19(Gekko& cpu, std::uint32_t word) { GekkoOps::tables(cpu).op19[ppc_fields::xo10(word)](cpu, word); }
+void op_table31(Gekko& cpu, std::uint32_t word) { GekkoOps::tables(cpu).op31[ppc_fields::xo10(word)](cpu, word); }
+void op_table59(Gekko& cpu, std::uint32_t word) { GekkoOps::tables(cpu).op59[ppc_fields::xo10(word)](cpu, word); }
+void op_table63(Gekko& cpu, std::uint32_t word) { GekkoOps::tables(cpu).op63[ppc_fields::xo10(word)](cpu, word); }
 
 GekkoDecodeTables build_tables() {
     GekkoDecodeTables t;
@@ -91,6 +92,10 @@ Gekko::Gekko(CpuBus& bus, std::span<const std::uint8_t> instruction_ram)
     reset();
 }
 
+void Gekko::set_fastmem(std::span<std::uint8_t> ram) {
+    data_ram_ = ram.first(std::min<std::size_t>(ram.size(), kFullRamSize));
+}
+
 void Gekko::reset() {
     s_ = GekkoState{};
     s_.msr = kMsrIp;  // 750 manual, "Reset settings": MSR = 0x00000040
@@ -119,7 +124,9 @@ int Gekko::step() {
 
     std::uint32_t paddr = s_.pc;
     if ((s_.msr & kMsrIr) != 0) {
-        switch (bat_lookup(s_.ibat, (s_.msr & kMsrPr) != 0, s_.pc, false, paddr)) {
+        if (fast_ram_address(s_.ibat, s_.pc)) {
+            paddr = s_.pc & 0x0FFFFFFFu;
+        } else switch (bat_lookup(s_.ibat, (s_.msr & kMsrPr) != 0, s_.pc, false, paddr)) {
         case BatResult::Hit:
             break;
         case BatResult::Miss:
@@ -175,6 +182,10 @@ std::optional<std::uint32_t> Gekko::translate(std::uint32_t ea, bool instruction
 
 std::uint32_t Gekko::data_address(std::uint32_t ea, bool write) {
     if ((s_.msr & kMsrDr) == 0) return ea;
+    if (fast_ram_address(s_.dbat, ea)) return ea & 0x0FFFFFFFu;
+    // DBAT0 covers cached RAM, DBAT1 the uncached SDK alias including the GX pipe.
+    if ((ea >> 28) == 0xC && maps_fast_ram(s_.dbat) && s_.dbat[2] == 0xC0001FFFu && s_.dbat[3] == 0x2Au)
+        return ea & 0x0FFFFFFFu;
     std::uint32_t paddr = 0;
     const BatResult result = bat_lookup(s_.dbat, (s_.msr & kMsrPr) != 0, ea, write, paddr);
     if (result == BatResult::Hit) return paddr;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gc/mem1_writes.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -11,11 +13,14 @@
 
 #include "gc/gx/backend.hpp"
 #include "gc/gx/gx_state.hpp"
+#include "gc/gx/primitives.hpp"
 #include "gc/gx/vertex_loader.hpp"
 #include "gc/gx_vertex.hpp"
 #include "gc/mmio.hpp"
 
 namespace ezy::gc {
+
+namespace gx { class DeferredCopies; }
 
 class Pi;
 
@@ -139,6 +144,7 @@ struct GxCounters {
 // Any other offset (the bounding box and the performance counters) throws BusError.
 class GxFifo final : public WriteGatherPipe {
 public:
+    void set_mem1_writes(Mem1Writes writes) { writes_ = writes; }
     static constexpr std::uint32_t kBurst = 32;
 
     // `mem1` is MEM1 in guest order (Memory::mem1()); the PE and CP causes go to `pi`, the
@@ -147,6 +153,7 @@ public:
     GxFifo(const GxFifo&) = delete;
     GxFifo& operator=(const GxFifo&) = delete;
 
+    bool try_partial(std::span<const std::uint8_t> bytes) noexcept override;
     void write(std::span<const std::uint8_t> bytes) override;
     // The PI's FIFO reset (PI 0x18 bit 0, GXAbortFrame): the gathered bytes and the CP's
     // partial command are dropped (Dolphin's ResetGatherPipe and ResetVideoBuffer).
@@ -175,11 +182,19 @@ public:
     // which reads back black.
     void set_backend(gx::Backend* backend) { backend_ = backend ? backend : own_backend_.get(); }
     [[nodiscard]] gx::Backend& backend() { return *backend_; }
+    // Not owned; nullptr (the default) copies synchronously.
+    void set_deferred_copies(gx::DeferredCopies* deferred) { deferred_ = deferred; }
+    // MEM1 is stable within synchronous CP execution until the next EFB copy.
+    [[nodiscard]] std::uint64_t mem1_epoch() const { return mem1_epoch_; }
 
     using DrawSink = std::function<void(std::uint8_t primitive, std::uint8_t vat, std::vector<gx::LoadedVertex>&&)>;
     using BpSink = std::function<void(std::uint32_t)>;
     // See the class comment; an empty function removes the sink.
-    void set_draw_sink(DrawSink sink) { draw_sink_ = std::move(sink); }
+    void set_draw_fence(std::function<void()> fence) { fence_ = std::move(fence); }
+    // A consumer may exchange the vertex buffer for reusable storage.
+    using BatchSink = std::function<void(std::span<const gx::PrimitiveRange>, std::vector<gx::LoadedVertex>&)>;
+    void set_draw_sink(DrawSink sink) { draw_sink_ = std::move(sink); batch_sink_ = {}; }
+    void set_batch_sink(BatchSink sink) { batch_sink_ = std::move(sink); draw_sink_ = {}; }
     void set_bp_sink(BpSink sink) { bp_sink_ = std::move(sink); }
 
 private:
@@ -236,6 +251,8 @@ private:
 
     Pi& pi_;
     std::span<std::uint8_t> mem1_;
+    Mem1Writes writes_;
+    gx::DeferredCopies* deferred_ = nullptr;
     CpRegs cp_regs_{*this};
     PeRegs pe_regs_{*this};
 
@@ -254,7 +271,12 @@ private:
     gx::State state_;
     std::unique_ptr<gx::Backend> own_backend_ = gx::make_null_backend();
     gx::Backend* backend_ = own_backend_.get();
+    std::uint64_t mem1_epoch_ = 0;
     DrawSink draw_sink_;
+    BatchSink batch_sink_;
+    std::function<void()> fence_;
+    std::vector<gx::PrimitiveRange> ranges_;
+    std::vector<gx::LoadedVertex> batch_;
     BpSink bp_sink_;
 
     // PE

@@ -44,6 +44,7 @@ class WriteGatherPipe {
 public:
     virtual ~WriteGatherPipe() = default;
     virtual void write(std::span<const std::uint8_t> bytes) = 0;
+    virtual bool try_partial(std::span<const std::uint8_t>) noexcept { return false; }
 };
 
 }  // namespace ezy::gc

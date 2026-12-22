@@ -69,12 +69,6 @@ void finish_logic(Gekko& cpu, u32 w, u32 value) {
 }
 
 u32 rotl(u32 value, int amount) { return std::rotl(value, amount); }
-// The rotate mask from MB to ME (bit 0 = MSB), wrapping around when MB > ME.
-u32 rotate_mask(int mb_, int me_) {
-    const u32 from_mb = 0xFFFFFFFFu >> mb_;
-    const u32 to_me = 0xFFFFFFFFu << (31 - me_);
-    return mb_ <= me_ ? (from_mb & to_me) : (from_mb | to_me);
-}
 
 // ---- Arithmetic --------------------------------------------------------------------------
 
@@ -502,7 +496,8 @@ void op_supervisor_no_effect(Gekko& cpu, u32) { GekkoOps::require_supervisor(cpu
 
 // ---- System --------------------------------------------------------------------------------------
 
-void op_sc(Gekko& cpu, u32) { GekkoOps::raise(cpu, Gekko::Exception::Syscall); }
+// The syscall is the whole instruction. There is no partial operation to unwind.
+void op_sc(Gekko& cpu, u32) { cpu.enter_exception(Gekko::Exception::Syscall, cpu.pc() + 4); }
 void op_rfi(Gekko& cpu, u32) {
     GekkoOps::require_supervisor(cpu);
     // MSR bits 0, 5-9 and 16-31 come back from SRR1, then POW (bit 13) is cleared: Dolphin's

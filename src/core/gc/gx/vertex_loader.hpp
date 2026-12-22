@@ -67,6 +67,10 @@ struct LoadedVertex {
 std::vector<LoadedVertex> load_vertices(const State& state, std::uint8_t vat, std::span<const std::uint8_t> data,
                                         std::uint16_t count, std::span<const std::uint8_t> mem1);
 
+// Append one primitive to a display-list batch. Skipped indices do not count toward its range.
+void append_vertices(std::vector<LoadedVertex>& out, const State& state, std::uint8_t vat,
+                     std::span<const std::uint8_t> data, std::uint16_t count, std::span<const std::uint8_t> mem1);
+
 // The bytes the loader reads for one vertex of VAT group `vat`, from its own decoding plan. It
 // equals VertexFormat::vertex_size (load_vertices asserts it); throws GxError where that is
 // nullopt (a direct color of an undefined format, whose size is unknown).

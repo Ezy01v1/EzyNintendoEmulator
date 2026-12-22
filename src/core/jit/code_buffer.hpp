@@ -11,8 +11,9 @@ namespace ezy::jit {
 
 class IrBlock;
 struct Compiled;
+struct ThreadedAbi;
 
-using BlockFn = std::uint32_t (*)(Context*) noexcept;      // returns the id of the exit taken
+using BlockFn = std::uint32_t (*)(Context*) noexcept;      // returns the tag of the exit taken
 
 // Executable memory for compiled blocks, with a byte budget. When compile() reports
 // OutOfSpace the owner calls reset(), which frees every block at once.
@@ -31,7 +32,7 @@ public:
     void reset();
 
 private:
-    friend Compiled compile(const IrBlock& block, CodeBuffer& buffer);
+    friend Compiled compile(const IrBlock& block, CodeBuffer& buffer, ThreadedAbi abi);
     struct Impl;  // jit/code_buffer_impl.hpp, private to ezy_jit
     std::unique_ptr<Impl> impl_;
 };

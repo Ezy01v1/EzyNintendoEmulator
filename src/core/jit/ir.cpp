@@ -24,7 +24,7 @@ void check_bytes(Type type, unsigned bytes) {
 
 }  // namespace
 
-std::vector<Inst>& IrBuilder::ops() { return region_ == kBody ? body_ : exit_ops_[region_]; }
+std::vector<Inst>& IrBuilder::ops() { return region_ == kBody ? body_ : exit_ops_[region_].ops; }
 
 void IrBuilder::push(Inst inst) {
     if (region_ == kBody && terminated_) fail("jit IR: no op may follow the body's exit");
@@ -102,6 +102,12 @@ Value IrBuilder::convert(Op op, Type to, Value v) {
     return define({.op = op, .type = to, .a = v.id});
 }
 
+Value IrBuilder::order_bits(Value a, Value b, bool is_unsigned) {
+    if (use(a) != Type::I32 || use(b) != Type::I32) fail("jit IR: order_bits needs I32 operands");
+    return define({.op = Op::OrderBits, .type = Type::I32, .aux = static_cast<std::uint8_t>(is_unsigned),
+                   .a = a.id, .b = b.id});
+}
+
 Value IrBuilder::compare(Cond cond, Value a, Value b) {
     if (cond > Cond::GeU) fail("jit IR: unknown condition");
     if (use(a) != use(b)) fail("jit IR: compared values must have the same type");
@@ -125,6 +131,25 @@ Value IrBuilder::overflow(Op add_or_sub, Value a, Value b) {
 Value IrBuilder::carry_add(Value a, Value b) {
     if (use(a) != use(b)) fail("jit IR: carry operands must have the same type");
     return define({.op = Op::CarryAdd, .type = Type::I32, .a = a.id, .b = b.id});
+}
+
+Value IrBuilder::add_offset(Value base, std::uint32_t displacement) {
+    if (use(base) != Type::I32) fail("jit IR: an address base is I32");
+    if (displacement == 0) return base;
+    return define({.op = Op::AddOffset, .type = Type::I32, .a = base.id, .imm = displacement});
+}
+
+void IrBuilder::guard_ram(Value paddr, unsigned bytes, std::uint32_t limit, ExitId slow) {
+    check_exit(slow);
+    if (region_ != kBody) fail("jit IR: an exit region cannot jump");
+    if (use(paddr) != Type::I32) fail("jit IR: a physical address is I32");
+    check_bytes(Type::I64, bytes);
+    auto& info = exits_[slow];
+    info.first_jump = std::min(info.first_jump, static_cast<std::uint32_t>(body_.size()));
+    // After checking alignment, round the exclusive bound down instead of adding
+    // the width to the address (which could wrap).
+    const std::uint64_t end = limit & ~(bytes - 1u);
+    push({.op = Op::GuardRam, .aux = static_cast<std::uint8_t>(bytes), .a = paddr.id, .imm = (end << 32) | slow});
 }
 
 Value IrBuilder::load_ram(Type type, Value paddr, unsigned bytes) {
@@ -157,6 +182,18 @@ Value IrBuilder::note_ram_write(Value paddr, unsigned bytes) {
     return define({.op = Op::NoteRamWrite, .type = Type::I32, .aux = static_cast<std::uint8_t>(bytes), .a = paddr.id});
 }
 
+void IrBuilder::widen_singles(std::uint32_t offset, Value bits, SingleLayout layout) {
+    if (offset > 0x7FFF'FFF0u || use(bits) != Type::I64 || layout > SingleLayout::AppendOne)
+        fail("jit IR: invalid single expansion");
+    push({.op = Op::WidenSingles, .aux = static_cast<std::uint8_t>(layout), .a = bits.id, .imm = offset});
+}
+
+Value IrBuilder::pack_singles(std::uint32_t offset, SingleStore format) {
+    const auto limit = format == SingleStore::Pair ? 0x7FFF'FFF0u : 0x7FFF'FFF8u;
+    if (offset > limit || format > SingleStore::Pair) fail("jit IR: invalid single store");
+    return define({.op = Op::PackSingles, .type = Type::I64, .aux = static_cast<std::uint8_t>(format), .imm = offset});
+}
+
 Value IrBuilder::call(Helper helper, Value a, Value b, Value c) {
     if (helper == nullptr) fail("jit IR: null helper");
     if (use(a) != Type::I64 || use(b) != Type::I64 || use(c) != Type::I64) fail("jit IR: helper arguments are I64");
@@ -165,8 +202,12 @@ Value IrBuilder::call(Helper helper, Value a, Value b, Value c) {
 }
 
 ExitId IrBuilder::add_exit() {
+    return add_exit(static_cast<ExitId>(exits_.size()));
+}
+
+ExitId IrBuilder::add_exit(std::uint32_t tag) {
     exits_.emplace_back();
-    exit_ops_.emplace_back();
+    exit_ops_.push_back({{}, tag});
     return static_cast<ExitId>(exits_.size() - 1);
 }
 
