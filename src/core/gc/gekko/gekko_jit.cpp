@@ -1,5 +1,6 @@
 #include "gc/gekko/gekko_jit.hpp"
 
+#include <chrono>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -806,6 +807,7 @@ void GekkoJit::resolve(Dispatch& slot, std::uint32_t physical, bool full_ram) {
 }
 
 const jit::Block& GekkoJit::compile(std::uint32_t physical, bool full_ram) {
+    const auto started = std::chrono::steady_clock::now();
     if (cache_.arena_bytes() >= kArenaBudget) flush();
     const auto bytes = std::min(ram_.size() - physical,
                                 static_cast<std::size_t>(kPageBytes - (physical & (kPageBytes - 1))));
@@ -850,7 +852,11 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, bool full_ram) {
             block.min_cycles = compiled;
         }
     }
-    return cache_.insert(block, builder.exits(), std::span(words).first(block.words));
+    const auto& stored = cache_.insert(block, builder.exits(), std::span(words).first(block.words));
+    ++compiled_;
+    compile_ns_ += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - started).count());
+    return stored;
 }
 
 std::uint32_t GekkoJit::run(Gekko& cpu, std::uint64_t cycle_limit) {

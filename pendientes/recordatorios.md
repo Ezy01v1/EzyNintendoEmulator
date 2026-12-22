@@ -1753,6 +1753,18 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
 - El LTCG incremental volvió a compilar mal ezy_gc_tests. Borrar los .iobj y
   .ipdb de Release y enlazar con _LINK_=/LTCG antes de medir.
 
+### GameCube · Fases 6 y 7 (2026-12-22)
+
+- Fase 6: bucles especializados para los formatos de vértice habituales.
+  load_vertices 2,45 → 2,21 ms por campo, resultado idéntico a la fase 4.
+- Fase 7: los tirones de la carrera eran sobre todo shaders nuevos. Caché en
+  disco (--gc-shader-cache, activa por defecto). p99 de 49 a 44 ms y máximo
+  de 75 a 49–60 ms. La primera aparición de cada efecto aún da un tirón.
+- --gc-field-log reparte el tiempo de cada campo. Usarlo antes de optimizar.
+- En ventana, 28,74 campos/s (48 %). Siguiente: convertir el XFB en la GPU
+  (2,7 ms), las esperas de las copias de 2×2 (2,45 ms) y las cadenas JIT.
+  Compilar los shaders en paralelo suavizaría la primera pasada.
+
 ## Pendientes al retomar GameCube
 
 1. Alcanzar simultáneamente el 80 % de velocidad y 30 fps estables con

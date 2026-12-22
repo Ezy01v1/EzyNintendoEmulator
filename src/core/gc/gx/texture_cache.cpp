@@ -106,6 +106,7 @@ TextureHandle TextureCache::lookup(const State& state, unsigned unit, std::uint6
         }
     }
 
+    ScopedTimer timer(backend_.profile, &Profile::new_texture);
     const TextureKey key{address, image, palette_reg, content_hash(bytes, palette), levels};
     auto decoded = decode_texture(format, width(image), height(image), bytes, palette, tlut);
     auto offset = texture_size(format, width(image), height(image));

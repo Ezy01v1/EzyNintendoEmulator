@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -22,6 +23,8 @@ namespace ezy::gc::gx {
 //   shader passes the position, both colour channels and the eight texture coordinates; its
 //   pixel shader is generated from the DrawState's PixelShaderKey (hlsl_gen.hpp) and cached
 //   per key, with PixelConstants in constant buffer b0 and texture map i in t<i>/s<i>.
+//   With a `shader_cache` file (shader_cache.hpp) the ones compiled in earlier runs are created
+//   with the device, and new ones are added to it.
 // - Draw: viewport (with its depth range), scissor, depth (enable, function, update), the
 //   textures the TEV stages sample (a sampling stage without a texture throws BackendError),
 //   and the BlendState: dual-source blending (the 8-bit TEV alpha is the second output) with
@@ -34,7 +37,8 @@ namespace ezy::gc::gx {
 //   depth; the blend write mask picks RGB and/or alpha, the depth test is ALWAYS with writes
 //   only when depth is cleared.
 // - Errors: any failed HRESULT throws BackendError with d3d11_error_message.
-[[nodiscard]] std::unique_ptr<Backend> make_d3d11_backend(bool warp, bool anisotropic = false);
+[[nodiscard]] std::unique_ptr<Backend> make_d3d11_backend(bool warp, bool anisotropic = false,
+                                                         const std::filesystem::path& shader_cache = {});
 
 // The message of a failed Direct3D call `call` (an HRESULT `hr`): the call and the HRESULT in
 // hex; for DXGI_ERROR_DEVICE_REMOVED and DXGI_ERROR_DEVICE_RESET (a lost device), also the

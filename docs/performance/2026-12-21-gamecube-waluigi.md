@@ -184,3 +184,38 @@ En ventana, A–B–B–A con el mismo ejecutable, SHA-256 `28B6A84B97E54FFD4797
 En conjunto, 26,00 → 29,17 campos/s (+12,2 %), de 38,46 a 34,28 ms por campo. Las dos pasadas B superan a las dos A en los tres tramos y en todos los percentiles. Para el 80 % faltan 13,4 ms por campo. Solo se probó esta demo.
 
 **Compilación.** Con LTCG incremental `ezy_gc_tests` falló en seis comprobaciones ajenas al cambio. Con el mismo código, tras borrar los `.iobj`/`.ipdb` y enlazar con `_LINK_=/LTCG`, pasaron las 13 suites. Medir solo con enlaces completos.
+
+## Fase 6: lectura de vértices (2026-12-22)
+
+Los formatos están muy concentrados. Hasta el campo 4800, casi todos los vértices usan índices de 16 bits, posición XYZ flotante y, como mucho, una normal (s16 o flotante), un color RGBA8888 y una coordenada s16. El formato cambia poco entre llamadas, así que una caché de formatos mayor no ayudaría. [vertex_loader.cpp](../../src/core/gc/gx/vertex_loader.cpp) tiene ahora un bucle por combinación. Los demás formatos siguen en el lector general.
+
+En un banco aislado, el tiempo por vértice bajó de 16,5–27,3 a 12,9–17,9 ns (−22 a −40 %). En la carrera sin ventana, `load_vertices` pasó de 2,45 a 2,21 ms por campo (una pasada de cada versión). Una prueba compara cada bucle con el lector general, incluidos vértices omitidos y errores al final de MEM1. Las 21 capturas, los contadores y el estado final coincidieron con la fase 4.
+
+No se trasladó la transformación a la GPU. El hilo de dibujo ocupa unos 10,6 ms por campo en paralelo y el productor solo lo espera unos 1,5.
+
+## Fase 7: tirones (2026-12-22)
+
+`--gc-field-log archivo.csv`, junto con `--gc-benchmark`, registra por campo el tiempo de emulación, imagen, subida, interfaz y presentación, y los shaders, bloques JIT, texturas y esperas de ese campo. En los campos 4601–5250:
+
+- Los diez campos más lentos (51,0–80,4 ms) contienen todos algún shader de píxel nuevo. En el tramo aparecieron quince, de unos 12 a 19 ms cada uno.
+- Después vienen ráfagas de bloques JIT nuevos, de 6 a 7 ms.
+- SDL no causa tirones: 0,15 ms de subida y 0,27 de presentación de media. Obtener la imagen del XFB cuesta 2,68 ms por campo de forma constante.
+
+Los shaders compilados se guardan ahora en disco y se crean al arrancar ([shader_cache.hpp](../../src/core/gc/gx_d3d11/shader_cache.hpp)). La clave es el HLSL generado más la versión del compilador. Por defecto el archivo es `gc-shaders.bin` en la carpeta `ezyemu` del usuario. `--gc-shader-cache <archivo|off>` lo cambia o lo desactiva. **La primera vez que aparece un efecto el tirón sigue ocurriendo.**
+
+### Ventana, orden C–A–B–B–A–C
+
+C es la fase 5 (`28B6A84B…`). A y B son el mismo ejecutable de la fase 7 (`3F86CCBA98CDDE4B81EBE59001900FED19910748303D50652848845A63A7D1CE`), con la caché de shaders desactivada y ya llena. Todas usan `--gc-async-copies`.
+
+| Pasada | Campos/s | Velocidad | p50 ms | p95 ms | p99 ms | Máx. ms | En 33,33 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| C1 fase 5 | 28,55 | 47,63 % | 34,69 | 40,95 | 50,34 | 75,82 | 237/650 |
+| A1 sin caché | 28,54 | 47,61 % | 34,64 | 41,42 | 49,40 | 75,04 | 237/650 |
+| B1 con caché | 28,72 | 47,92 % | 34,60 | 40,49 | 44,57 | 59,86 | 248/650 |
+| B2 con caché | 28,77 | 48,00 % | 34,65 | 40,87 | 43,82 | 48,72 | 248/650 |
+| A2 sin caché | 28,53 | 47,59 % | 34,73 | 41,21 | 48,77 | 74,86 | 235/650 |
+| C2 fase 5 | 27,94 | 46,61 % | 35,42 | 41,91 | 50,73 | 74,78 | 190/650 |
+
+La caché baja el p99 de unos 49 a 44 ms y el máximo de 75 a 49–60 ms en las dos parejas. La velocidad media apenas cambia: 28,24 (C), 28,53 (A) y 28,74 (B) campos/s. La ganancia de la fase 6 en ventana (+1,0 %) es menor que la diferencia entre C1 y C2, así que no queda confirmada ahí.
+
+El objetivo de 30 imágenes por segundo estables y el 80 % no se alcanzan. Faltan unos 13,9 ms por campo. Candidatos: el tiempo de las cadenas JIT, los 2,68 ms de convertir el XFB en la CPU y los 2,45 ms de esperas por las copias de profundidad de 2×2.

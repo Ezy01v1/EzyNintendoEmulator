@@ -23,7 +23,8 @@ public:
     [[nodiscard]] static std::unique_ptr<GameCubeSystem> create(const std::filesystem::path& disc,
                                                                bool cpu_jit = false, bool idle_skip = false,
                                                                bool threaded_gx = false, bool anisotropic = false,
-                                                               bool async_copies = false);
+                                                               bool async_copies = false,
+                                                               const std::filesystem::path& shader_cache = {});
 
     [[nodiscard]] std::string_view name() const override { return "GameCube"; }
     [[nodiscard]] int screen_width() const override { return kScreenWidth; }
@@ -43,15 +44,16 @@ public:
     void handle_gamepad_axis(SDL_GamepadAxis axis, std::int16_t value) override;
     void render(std::span<std::uint32_t> argb_pixels) const override;
     [[nodiscard]] gc::Image native_image() const { return gc_->xfb(); }
+    [[nodiscard]] gc::GameCube& machine() { return *gc_; }  // until the next reset
     [[nodiscard]] bool sound_active() const override { return false; }
 
     void draw_debug_windows() override;
 
 private:
     GameCubeSystem(std::filesystem::path disc, std::unique_ptr<gc::GameCube> gc, bool cpu_jit, bool idle_skip, bool threaded_gx, bool anisotropic,
-                   bool async_copies)
+                   bool async_copies, std::filesystem::path shader_cache)
         : disc_(std::move(disc)), gc_(std::move(gc)), cpu_jit_(cpu_jit), idle_skip_(idle_skip), threaded_gx_(threaded_gx), async_copies_(async_copies),
-          anisotropic_(anisotropic) {}
+          anisotropic_(anisotropic), shader_cache_(std::move(shader_cache)) {}
 
     // Runs `body`, catching the machine's errors into stop_reason_.
     template <typename F>
@@ -65,6 +67,7 @@ private:
     bool threaded_gx_ = false;
     bool async_copies_ = false;
     bool anisotropic_ = false;
+    std::filesystem::path shader_cache_;  // empty: none
     std::string stop_reason_;  // empty while running
     std::uint16_t key_buttons_ = 0, pad_buttons_ = 0;  // PadState::buttons layout
     std::uint8_t stick_keys_ = 0, c_keys_ = 0;         // up, down, left, right held

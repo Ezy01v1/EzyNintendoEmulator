@@ -33,6 +33,10 @@ public:
     [[nodiscard]] std::uint64_t linked_blocks() const { return linked_blocks_ + chain_.links; }
     [[nodiscard]] std::uint64_t threaded_links() const { return chain_.links; }
 
+    // Translations made and their time.
+    [[nodiscard]] std::uint64_t compiled() const { return compiled_; }
+    [[nodiscard]] std::uint64_t compile_ns() const { return compile_ns_; }
+
     // Run consecutive hot blocks without tracing. last receives the final instruction PC.
     [[nodiscard]] std::uint32_t run_chain(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last);
 
@@ -53,6 +57,7 @@ private:
     template<bool Chain>
     std::uint32_t execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last);
 
+    std::uint64_t compiled_ = 0, compile_ns_ = 0;
     static constexpr std::uint8_t kThreshold = 192;
     std::array<std::uint8_t, 256 * 1024> visits_{};
     const jit::Block& compile(std::uint32_t physical, bool full_ram);

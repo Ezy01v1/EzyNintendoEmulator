@@ -28,6 +28,9 @@ struct Profile {
     Sample efb_copy;
     Sample efb_map;
     Sample xfb_map;
+    Sample shader;          // first uses of a pixel shader (the drawing thread)
+    Sample shader_compile;  // of those, the ones that had to be compiled
+    Sample new_texture;  // textures decoded and created after a cache miss
     Sample copy_map;  // reads of deferred copies, wherever the access came from
 };
 

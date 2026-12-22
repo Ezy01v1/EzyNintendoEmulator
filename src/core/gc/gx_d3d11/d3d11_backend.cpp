@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -20,6 +21,7 @@
 #include "gc/gx/efb_copy.hpp"
 #include "gc/gx/efb_encode.hpp"
 #include "gc/gx_d3d11/hlsl_gen.hpp"
+#include "gc/gx_d3d11/shader_cache.hpp"
 
 namespace ezy::gc::gx {
 
@@ -297,7 +299,7 @@ D3D11_LOGIC_OP logic_op(std::uint8_t mode) {
 
 class D3d11Backend final : public Backend {
 public:
-    D3d11Backend(bool warp, bool anisotropic);
+    D3d11Backend(bool warp, bool anisotropic, const std::filesystem::path& shader_cache);
 
     void draw(const DrawState& state, std::span<const ClipVertex> triangles) override;
     void clear(Rect rect, std::uint32_t rgba, std::uint32_t z, bool color, bool alpha, bool depth) override;
@@ -410,12 +412,14 @@ private:
     std::map<int, ComPtr<ID3D11BlendState>> blend_states_;
     std::map<std::uint32_t, ComPtr<ID3D11BlendState>> gx_blend_states_;
     std::unordered_map<PixelShaderKey, ComPtr<ID3D11PixelShader>> pixel_shaders_;
+    std::optional<d3d11::ShaderCache> shader_cache_;
+    std::map<d3d11::ShaderCache::Key, ComPtr<ID3D11PixelShader>> cached_shaders_;  // from earlier runs
     std::vector<ComPtr<ID3D11ShaderResourceView>> textures_;
     const bool anisotropic_;
     std::map<TextureSampler, ComPtr<ID3D11SamplerState>> samplers_;
 };
 
-D3d11Backend::D3d11Backend(bool warp, bool anisotropic) : anisotropic_(anisotropic) {
+D3d11Backend::D3d11Backend(bool warp, bool anisotropic, const std::filesystem::path& shader_cache) : anisotropic_(anisotropic) {
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
     check(D3D11CreateDevice(nullptr, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
                             D3D11_SDK_VERSION, &device_, nullptr, &context_),
@@ -542,6 +546,16 @@ D3d11Backend::D3d11Backend(bool warp, bool anisotropic) : anisotropic_(anisotrop
 
     context_->OMSetRenderTargets(1, rtv_.GetAddressOf(), dsv_.Get());
     context_->RSSetState(rasterizer_.Get());
+
+    if (!shader_cache.empty()) {
+        shader_cache_.emplace(shader_cache);
+        for (const auto& [id, code] : shader_cache_->entries()) {
+            // One the device refuses is left out, and compiled if it is needed.
+            ComPtr<ID3D11PixelShader> shader;
+            if (SUCCEEDED(device_->CreatePixelShader(code.data(), code.size(), nullptr, &shader)))
+                cached_shaders_.emplace(id, std::move(shader));
+        }
+    }
 }
 
 ID3D11DepthStencilState* D3d11Backend::depth_state(bool enable, D3D11_COMPARISON_FUNC func, bool write) {
@@ -619,9 +633,21 @@ ID3D11BlendState* D3d11Backend::blend_state(const BlendState& b) {
 ID3D11PixelShader* D3d11Backend::pixel_shader(const PixelShaderKey& key) {
     auto& slot = pixel_shaders_[key];
     if (!slot) {
+        ScopedTimer timer(profile, &Profile::shader);
         try {
-            const auto code = d3d11::compile_pixel_shader(d3d11::generate_pixel_shader(key));
+            const auto hlsl = d3d11::generate_pixel_shader(key);
+            d3d11::ShaderCache::Key id{};
+            if (shader_cache_) {
+                id = d3d11::ShaderCache::key_of(hlsl);
+                if (const auto it = cached_shaders_.find(id); it != cached_shaders_.end()) {
+                    slot = it->second;
+                    return slot.Get();
+                }
+            }
+            ScopedTimer compiling(profile, &Profile::shader_compile);
+            const auto code = d3d11::compile_pixel_shader(hlsl);
             check(device_->CreatePixelShader(code.data(), code.size(), nullptr, &slot), "CreatePixelShader (GX TEV)");
+            if (shader_cache_) shader_cache_->add(id, code);
         } catch (...) {
             pixel_shaders_.erase(key);
             throw;
@@ -1133,8 +1159,8 @@ void D3d11Backend::release_texture(TextureHandle handle) noexcept {
 
 }  // namespace
 
-std::unique_ptr<Backend> make_d3d11_backend(bool warp, bool anisotropic) {
-    return std::make_unique<D3d11Backend>(warp, anisotropic);
+std::unique_ptr<Backend> make_d3d11_backend(bool warp, bool anisotropic, const std::filesystem::path& shader_cache) {
+    return std::make_unique<D3d11Backend>(warp, anisotropic, shader_cache);
 }
 
 }  // namespace ezy::gc::gx

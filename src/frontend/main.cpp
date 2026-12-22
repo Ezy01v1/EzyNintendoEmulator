@@ -21,6 +21,7 @@
 #include "beeper.hpp"
 #include "chip8_system.hpp"
 #include "debugger.hpp"
+#include "field_log.hpp"
 #include "gamecube_system.hpp"
 #include "gameboy_system.hpp"
 #include "gba_system.hpp"
@@ -45,6 +46,18 @@ std::optional<std::vector<std::uint8_t>> read_file(const char* path) {
     return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(file), {});
 }
 
+// The file --gc-shader-cache names, or the default one; empty if there is to be none.
+std::filesystem::path shader_cache_path(const std::string& option) {
+    if (option == "off") return {};
+    if (!option.empty()) return option;
+    char* folder = SDL_GetPrefPath("", "ezyemu");
+    if (!folder) return {};
+    // SDL's paths are UTF-8.
+    const std::string utf8 = std::string(folder) + "gc-shaders.bin";
+    SDL_free(folder);
+    return std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
+}
+
 struct Options {
     ezy::frontend::GameBoySettings gb;
     bool n64_gfx_hle = false;
@@ -54,6 +67,8 @@ struct Options {
     bool async_copies = false;
     bool gc_anisotropic = false;
     unsigned warmup = 0, benchmark = 0;
+    std::string gc_field_log;
+    std::string gc_shader_cache;  // empty: the user's folder; "off": none
     bool n64_vi_raw = false;
 };
 
@@ -68,6 +83,10 @@ std::optional<Options> parse_options(int argc, char* argv[]) {
             options.n64_gfx_hle = true;
         } else if (arg == "--cpu-jit") {
             options.cpu_jit = true;
+        } else if (arg == "--gc-shader-cache" && i + 1 < argc) {
+            options.gc_shader_cache = argv[++i];
+        } else if (arg == "--gc-field-log" && i + 1 < argc) {
+            options.gc_field_log = argv[++i];
         } else if (arg == "--gc-benchmark" && i + 2 < argc) {
             const auto number = [](const std::string& text, unsigned& value) {
                 const auto* end = text.data() + text.size();
@@ -171,6 +190,9 @@ int main(int argc, char* argv[]) {
                      "  --gc-async-copies        GameCube: keep EFB copies on the GPU until the game reads them (experimental)\n"
                      "  --gc-dual-core           GameCube: run vertex transforms and drawing on a worker thread\n"
                      "  --gc-benchmark N M       GameCube: time M field presentations after N warmup fields, then exit\n"
+                     "  --gc-shader-cache <file|off>  GameCube: where compiled shaders are kept between runs\n"
+                     "                          (default: gc-shaders.bin in the user's ezyemu folder)\n"
+                     "  --gc-field-log <file>    GameCube: with --gc-benchmark, write where each field's time went as CSV\n"
                      "  --[no-]gc-idle-skip     GameCube: skip validated polling loops (default on)\n"
                      "  --vi-raw                N64: show the raw framebuffer instead of the VI's filtered\n"
                      "                          output (antialias, divot, gamma at 640x480)\n";
@@ -181,13 +203,17 @@ int main(int argc, char* argv[]) {
     if (!options) return 1;
     std::unique_ptr<System> system;
     const bool gamecube = is_disc_image(lower_extension(argv[1]));
+    if (!options->gc_field_log.empty() && !options->benchmark) {
+        std::cerr << "--gc-field-log requires --gc-benchmark\n";
+        return 1;
+    }
     if (options->benchmark && !gamecube) {
         std::cerr << "--gc-benchmark requires a GameCube disc\n";
         return 1;
     }
     if (gamecube) {
         system = ezy::frontend::GameCubeSystem::create(argv[1], options->cpu_jit, options->gc_idle_skip, options->threaded_gx,
-                                                        options->gc_anisotropic, options->async_copies);
+                                                        options->gc_anisotropic, options->async_copies, shader_cache_path(options->gc_shader_cache));
     } else if (const auto rom = read_file(argv[1])) {
         system = create_system(argv[1], *rom, std::move(*options));
     }
@@ -254,6 +280,11 @@ int main(int argc, char* argv[]) {
         std::uint64_t changed = 0, last_change = previous;
         double longest_gap_ms = 0;
         std::size_t changes_on_time = 0;
+        std::optional<ezy::frontend::FieldLog> field_log;
+        if (!options->gc_field_log.empty())
+            field_log.emplace(options->gc_field_log, static_cast<ezy::frontend::GameCubeSystem&>(*system).machine());
+        using Step = ezy::frontend::FieldLog;
+        const auto mark = [&](Step::Step step) { if (field_log) field_log->mark(step); };
         bool running = true;
         while (running) {
             bool advanced = false;
@@ -320,6 +351,7 @@ int main(int argc, char* argv[]) {
                 }
                 if (accumulator >= frame_seconds) accumulator = 0.0;
             }
+            mark(Step::Emulate);  // with the events and any wait for the field's time
             // GameCube advances one NTSC field per step. Use the unrounded rate
             // for speed so the displayed integer field count doesn't bias it.
             if (const double elapsed = static_cast<double>(now - fps_window_start) / counter_freq; elapsed >= 1.0) {
@@ -359,6 +391,7 @@ int main(int argc, char* argv[]) {
             } else {
                 system->render(pixels);
             }
+            mark(Step::Image);
             if (!texture || width != texture_width || height != texture_height) {
                 if (texture) SDL_DestroyTexture(texture);
                 texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, width, height);
@@ -372,6 +405,7 @@ int main(int argc, char* argv[]) {
                 break;
             }
 
+            mark(Step::Upload);
             ImGui_ImplSDLRenderer3_NewFrame();
             ImGui_ImplSDL3_NewFrame();
             ImGui::NewFrame();
@@ -381,7 +415,10 @@ int main(int argc, char* argv[]) {
             SDL_SetRenderDrawColor(renderer, 24, 24, 28, 255);
             SDL_RenderClear(renderer);
             ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
+            mark(Step::Interface);
             const bool shown = SDL_RenderPresent(renderer);
+            mark(Step::Present);
+            if (field_log && advanced) field_log->end_field();
             if (options->benchmark) {
                 if (!shown || !system->stop_reason().empty()) {
                     std::cerr << "Presentation benchmark interrupted at " << presented << " fields\n";
@@ -412,7 +449,8 @@ int main(int argc, char* argv[]) {
                     last_present = end;
                     if (presented % 500 == 0) std::cout << "Presented " << presented << std::endl;
                     if (presented == std::uint64_t{options->warmup} + options->benchmark) {
-                        benchmark_complete = true;
+                        benchmark_complete = !field_log || field_log->save();
+                        if (!benchmark_complete) std::cerr << "Could not write " << options->gc_field_log << '\n';
                         const double seconds = static_cast<double>(end - start) / counter_freq;
                         const double tail_ms = 1000.0 * static_cast<double>(end - last_change) / counter_freq;
                         std::cout << "Changed game images: " << changed << "/" << options->benchmark
