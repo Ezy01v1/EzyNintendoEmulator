@@ -6,6 +6,12 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#if defined(_MSC_VER)
+#include <stdlib.h>
+#endif
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace ezy::gc::gx {
 
@@ -34,7 +40,13 @@ struct Attr {
     }
 };
 
+struct Plan;
+struct Reader;
+// Decodes a whole primitive of one format into vertices that hold the defaults. See fast_load.
+using LoadLoop = void (*)(const Plan&, Reader&, LoadedVertex*&, std::size_t count);
+
 struct Plan {
+    LoadLoop fast = nullptr;
     bool pos_matrix = false;
     bool tex_matrix[8]{};
     std::uint8_t tex_matrix_count = 0;
@@ -65,6 +77,8 @@ float normal_scale(std::uint32_t format) {
 Attr component_attr(std::uint32_t mode, std::uint32_t format, unsigned components, float scale) {
     return {mode, format, components, scale, components * component_bytes(format)};
 }
+
+LoadLoop fast_loop(const Plan& plan);
 
 Plan make_plan(const State& state, std::uint8_t vat) {
     const VertexFormat& vf = state.vertex_format();
@@ -122,6 +136,7 @@ Plan make_plan(const State& state, std::uint8_t vat) {
         if (p.tex[i].mode != kNotPresent) p.tex_count = static_cast<std::uint8_t>(i + 1);
         p.size += p.tex[i].stream_bytes();
     }
+    p.fast = fast_loop(p);
     return p;
 }
 
@@ -255,6 +270,123 @@ struct Reader {
         components(fetch(array, i, 0, attr.bytes), attr, attr.components, out);
     }
 };
+
+// The formats nearly all of a race's vertices use: every attribute by a 16-bit index, an XYZ
+// float position, and at most one s16 or float normal, one RGBA8888 color and one s16 ST
+// coordinate. Any matrix index bytes may come first. The attributes, their order, the checks and
+// the arithmetic are those of the general loop in append_vertices.
+enum class FastNormal { None, S16, Float };
+
+struct Array {
+    const Reader& reader;
+    unsigned id;
+    std::uint32_t bytes;
+    std::uint64_t base = reader.state.array_base(id), stride = reader.state.array_stride(id);
+    // The last start at which `bytes` fit; negative if none does.
+    std::int64_t last = static_cast<std::int64_t>(reader.mem1.size()) - static_cast<std::int64_t>(bytes);
+    const std::uint8_t* data = reader.mem1.data();
+
+    const std::uint8_t* at(std::uint32_t i) const {
+        const auto start = base + i * stride;
+        if (static_cast<std::int64_t>(start) > last) invalid_index(id, i, bytes, static_cast<std::uint32_t>(start));
+        return data + start;
+    }
+};
+
+// Two or three big-endian components, reading and writing no byte past them.
+template <unsigned N>
+void load_s16(const std::uint8_t* q, float scale, float* out) {
+#if defined(_M_X64) || defined(__SSE2__)
+    std::int32_t two;
+    std::memcpy(&two, q, 4);
+    auto v = _mm_cvtsi32_si128(two);
+    if constexpr (N == 3) {
+        std::uint16_t third;
+        std::memcpy(&third, q + 4, 2);
+        v = _mm_insert_epi16(v, third, 2);
+    }
+    v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+    v = _mm_srai_epi32(_mm_unpacklo_epi16(v, v), 16);
+    const auto f = _mm_mul_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(scale));
+    _mm_storel_pi(reinterpret_cast<__m64*>(out), f);
+    if constexpr (N == 3) _mm_store_ss(out + 2, _mm_movehl_ps(f, f));
+#else
+    for (unsigned i = 0; i < N; ++i) out[i] = static_cast<float>(static_cast<std::int16_t>(be16(q + 2 * i))) * scale;
+#endif
+}
+void load_floats3(const std::uint8_t* q, float* out) {
+#if defined(_MSC_VER)
+    // Integer moves: a NaN keeps its bits, as in be_float.
+    std::uint64_t xy;
+    unsigned long z;
+    std::memcpy(&xy, q, 8);
+    std::memcpy(&z, q + 8, 4);
+    xy = std::rotl(std::uint64_t{_byteswap_uint64(xy)}, 32);  // x back in the low half
+    z = _byteswap_ulong(z);
+    std::memcpy(out, &xy, 8);
+    std::memcpy(out + 2, &z, 4);
+#else
+    for (unsigned i = 0; i < 3; ++i) out[i] = be_float(q + 4 * i);
+#endif
+}
+
+template <FastNormal Normal, bool Color, bool Tex>
+void fast_load(const Plan& plan, Reader& r, LoadedVertex*& v, std::size_t count) {
+    const Array positions{r, array::kPosition, 12};
+    const Array normals{r, array::kNormal, Normal == FastNormal::Float ? 12u : 6u};
+    const Array colors{r, array::kColor0, 4};
+    const Array coords{r, array::kTexCoord0, 4};
+    const float normal_scale = plan.normal.scale, tex_scale = plan.tex[0].scale;
+    const auto matrix_bytes = plan.size - 2u * (1 + (Normal != FastNormal::None) + Color + Tex);
+    const std::uint8_t* q = r.cursor;
+    // A skipped vertex leaves no gap: `v` only advances past the ones kept.
+    for (; count > 0; --count, q += plan.size) {
+        const std::uint8_t* index = q + matrix_bytes;
+        const auto position = be16(index);
+        if (position == 0xFFFF) continue;
+        if (matrix_bytes) {
+            const std::uint8_t* m = q;
+            if (plan.pos_matrix) v->pos_matrix = *m++ & 0x3F;
+            for (unsigned i = 0; i < plan.tex_matrix_count; ++i)
+                if (plan.tex_matrix[i]) v->tex_matrix[i] = *m++ & 0x3F;
+        }
+        load_floats3(positions.at(position), v->pos);
+        if constexpr (Normal != FastNormal::None) {
+            const auto* n = normals.at(be16(index += 2));
+            if constexpr (Normal == FastNormal::Float) load_floats3(n, v->normal);
+            else load_s16<3>(n, normal_scale, v->normal);
+        }
+        if constexpr (Color) std::memcpy(&v->color[0], colors.at(be16(index += 2)), 4);
+        if constexpr (Tex) {
+            load_s16<2>(coords.at(be16(index += 2)), tex_scale, v->tex[0]);
+        }
+        ++v;
+    }
+    r.cursor = q;
+}
+
+LoadLoop fast_loop(const Plan& p) {
+    // color() gives the four bytes in memory order.
+    if constexpr (std::endian::native != std::endian::little) return nullptr;
+    const auto indexed = [](const Attr& attr) { return attr.mode == kIndex16; };
+    if (!indexed(p.pos) || p.pos.format < 4 || p.pos.components != 3) return nullptr;
+    auto normal = FastNormal::None;
+    if (p.normal.mode != kNotPresent) {
+        if (!indexed(p.normal) || p.nbt || (p.normal.format != kS16 && p.normal.format < 4)) return nullptr;
+        normal = p.normal.format == kS16 ? FastNormal::S16 : FastNormal::Float;
+    }
+    if (p.color_count > 1 || p.tex_count > 1) return nullptr;
+    const bool color = p.color_count == 1, tex = p.tex_count == 1;
+    if (color && (!indexed(p.color[0]) || p.color[0].format != 5)) return nullptr;
+    if (tex && (!indexed(p.tex[0]) || p.tex[0].format != kS16 || p.tex[0].components != 2)) return nullptr;
+    const auto pick = [&]<FastNormal N>() -> LoadLoop {
+        if (color) return tex ? &fast_load<N, true, true> : &fast_load<N, true, false>;
+        return tex ? &fast_load<N, false, true> : &fast_load<N, false, false>;
+    };
+    if (normal == FastNormal::S16) return pick.template operator()<FastNormal::S16>();
+    if (normal == FastNormal::Float) return pick.template operator()<FastNormal::Float>();
+    return pick.template operator()<FastNormal::None>();
+}
 }  // namespace
 
 std::uint32_t loader_vertex_size(const State& state, std::uint8_t vat) { return make_plan(state, vat).size; }
@@ -298,8 +430,16 @@ void append_vertices(std::vector<LoadedVertex>& out, const State& state, std::ui
         const std::uint32_t word = i < 4 ? ind_a : ind_b, shift = i < 4 ? 6 * (i + 1) : 6 * (i - 4);
         defaults.tex_matrix[i] = static_cast<std::uint8_t>(word >> shift & 0x3F);
     }
-    if (out.empty()) out.reserve(count);
     Reader r{state, mem1, data.data()};
+    if (plan.fast) {
+        const auto before = out.size();
+        out.resize(before + count, defaults);
+        auto* v = out.data() + before;
+        plan.fast(plan, r, v, count);
+        out.resize(static_cast<std::size_t>(v - out.data()));  // without the skipped ones
+        return;
+    }
+    if (out.empty()) out.reserve(count);
     for (std::uint32_t n = 0; n < count; ++n) {
         const std::uint8_t* const start = r.cursor;
         auto& v = out.emplace_back(defaults);
