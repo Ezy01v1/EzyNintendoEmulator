@@ -60,7 +60,14 @@ Dsp::Dsp(Scheduler& scheduler, Pi& pi, std::span<std::uint8_t> mem1, const Ai& a
       ai_(ai),
       aram_(kAramSize, 0),
       control_(kHalt | kInit),
-      zelda_([this](std::uint32_t mail, bool interrupt) { push_mail(mail, interrupt); }) {
+      zelda_([this](std::uint32_t mail, bool interrupt) { push_mail(mail, interrupt); }),
+      ax_(mem1, aram_,
+          [this](std::uint32_t mail, std::uint64_t cycles) {
+              if (!cycles) return push_mail(mail, true);
+              mail_due_ = mail;
+              sched_.schedule_in(EventType::DspMail, cycles);
+          },
+          [this] { start_program(Program::Rom); }) {
     start_program(Program::Rom);
 }
 
@@ -96,23 +103,28 @@ void Dsp::update_irq() {
 void Dsp::start_program(Program program) {
     program_ = program;
     mails_out_.clear();  // Dolphin's SetUCode: ClearPending()
+    sched_.cancel(EventType::DspMail);
     rom_parameter_ = 0;
     if (program == Program::Rom) push_mail(kRomReady);
     if (program == Program::InitCode) push_mail(kInitCodeMail);
 }
 
 void Dsp::boot_microcode() {
-    if (std::uint64_t{upload_.iram_mmem_address} + upload_.iram_length > mem1_.size()) {
+    // The DSP's DMA drops the bits past the physical address: some games send 0x8xxxxxxx.
+    const std::uint32_t image = upload_.iram_mmem_address & 0x3FFFFFFF;
+    if (std::uint64_t{image} + upload_.iram_length > mem1_.size()) {
         throw BusError("DSP microcode IRAM image at " + hex32(upload_.iram_mmem_address) + " runs past MEM1",
                        kBase + 0x02);
     }
-    upload_.crc = microcode_crc(mem1_.subspan(upload_.iram_mmem_address, upload_.iram_length));
-    if (upload_.crc != ZeldaMicrocode::kCrc) {
+    upload_.crc = microcode_crc(mem1_.subspan(image, upload_.iram_length));
+    runs_ax_ = AxMicrocode::known(upload_.crc);
+    if (!runs_ax_ && upload_.crc != ZeldaMicrocode::kCrc) {
         throw BusError("DSP microcode with CRC " + hex32(upload_.crc) + " is not modeled", kBase + 0x02);
     }
     microcode_ = upload_;
     start_program(Program::Microcode);  // Dolphin's BootUCode
-    zelda_.start();
+    if (runs_ax_) ax_.start(upload_.crc);
+    else zelda_.start();
 }
 
 void Dsp::receive_mail(std::uint32_t mail) {
@@ -120,7 +132,8 @@ void Dsp::receive_mail(std::uint32_t mail) {
     mail_log_.push_back(mail);
     if (mail_log_.size() > kMailLogSize) mail_log_.pop_front();
     if (program_ == Program::Microcode) {
-        zelda_.receive(mail);
+        if (runs_ax_) ax_.receive(mail);
+        else zelda_.receive(mail);
         return;
     }
     if (program_ != Program::Rom) return;  // ROM init code: it never reads the mailbox (Dolphin: HLE ignores it too), hardware-faithful
@@ -210,6 +223,8 @@ void Dsp::on_aram_dma_done() {
     update_irq();
 }
 
+void Dsp::on_mail_due() { push_mail(mail_due_, true); }
+
 std::uint64_t Dsp::ai_block_cycles() const { return 8 * Ai::kCpuHz / ai_.dma_sample_rate(); }
 
 void Dsp::latch_ai_dma() {
@@ -219,6 +234,7 @@ void Dsp::latch_ai_dma() {
                        kBase + 0x36);
     }
     ai_blocks_left_ = static_cast<std::uint16_t>(blocks);
+    ai_at_ = ai_start_;
 }
 
 void Dsp::on_ai_dma_start() {
@@ -228,7 +244,19 @@ void Dsp::on_ai_dma_start() {
 
 void Dsp::on_ai_dma_block(std::uint64_t when) {
     if (!(ai_control_ & kAiEnable)) return;
-    if (ai_blocks_left_ != 0) --ai_blocks_left_;  // one block played (Dolphin's UpdateAudioDMA)
+    if (ai_blocks_left_ != 0) {  // one block played (Dolphin's UpdateAudioDMA)
+        --ai_blocks_left_;
+        if (collect_) {
+            const auto sample = [&](std::size_t at) {
+                return static_cast<std::int16_t>(static_cast<std::uint16_t>(mem1_[at] << 8 | mem1_[at + 1]));
+            };
+            for (std::size_t at = ai_at_; at < std::size_t{ai_at_} + 32; at += 4) {  // right comes first
+                samples_.push_back(sample(at + 2));
+                samples_.push_back(sample(at));
+            }
+        }
+        ai_at_ += 32;
+    }
     if (ai_blocks_left_ == 0) {  // the buffer is done: latch the registers again
         latch_ai_dma();
         control_ |= kAid;

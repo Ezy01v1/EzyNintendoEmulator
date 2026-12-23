@@ -72,6 +72,23 @@ std::vector<char> encode_bmp(const ezy::gc::Image& img) {
     return out;
 }
 
+// 16-bit stereo.
+bool write_wav(const std::string& path, std::span<const std::int16_t> samples, std::uint32_t rate) {
+    std::vector<char> out;
+    const auto text = [&](std::string_view t) { out.insert(out.end(), t.begin(), t.end()); };
+    const auto put = [&](std::uint32_t value, int bytes) {
+        for (int i = 0; i < bytes; ++i) out.push_back(static_cast<char>(value >> (8 * i)));
+    };
+    const auto size = static_cast<std::uint32_t>(samples.size_bytes());
+    text("RIFF"), put(36 + size, 4), text("WAVEfmt "), put(16, 4), put(1, 2), put(2, 2);
+    put(rate, 4), put(rate * 4, 4), put(4, 2), put(16, 2), text("data"), put(size, 4);
+    for (const std::int16_t s : samples) put(static_cast<std::uint16_t>(s), 2);
+    std::ofstream file(path, std::ios::binary);
+    file.write(out.data(), static_cast<std::streamsize>(out.size()));
+    file.close();
+    return static_cast<bool>(file);
+}
+
 bool parse_int(const char* text, int& value) {
     const char* end = text + std::strlen(text);
     const auto [ptr, ec] = std::from_chars(text, end, value);
@@ -133,7 +150,8 @@ int usage() {
     std::cerr << "Usage: ezy_gc_runner <disc.iso|.gcm> --fields N [--stats-every N]\n"
               << "       [--screenshot out.bmp [--screenshot-every N [--screenshot-from N]]]\n"
               << "       [--profile out.csv [--profile-from N]] [--gx-profile-from N]\n"
-              << "       [--trace N] [--dump-end] [--gx-warp] [--cpu-jit] [--gc-idle-skip] [--gc-dual-core] [--gc-async-copies] [--gc-anisotropic]\n";
+              << "       [--trace N] [--dump-end] [--gx-warp] [--cpu-jit] [--gc-idle-skip] [--gc-dual-core] [--gc-async-copies] [--gc-anisotropic]\n"
+              << "       [--wav out.wav]\n";
     return 2;
 }
 
@@ -143,7 +161,7 @@ int main(int argc, char* argv[]) {
     if (argc < 2) return usage();
     int fields = 600, trace = 64, stats_every = 60, screenshot_every = 0, screenshot_from = 0;
     int profile_from = 0, gx_profile_from = 0;
-    std::string screenshot, profile_path;
+    std::string screenshot, profile_path, wav;
     bool dump_end = false, gx_warp = false, cpu_jit = false, idle_skip = false, threaded_gx = false, anisotropic = false;
     bool async_copies = false;
     for (int i = 2; i < argc; ++i) {
@@ -178,6 +196,8 @@ int main(int argc, char* argv[]) {
             if (!parse_int(argv[++i], screenshot_every) || screenshot_every <= 0) return usage();
         } else if (arg == "--screenshot-from" && i + 1 < argc) {
             if (!parse_int(argv[++i], screenshot_from) || screenshot_from <= 0) return usage();
+        } else if (arg == "--wav" && i + 1 < argc) {
+            wav = argv[++i];
         } else if (arg == "--screenshot" && i + 1 < argc) {
             screenshot = argv[++i];
         } else {
@@ -216,6 +236,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     gc->set_pc_trace(static_cast<std::size_t>(trace));
+    gc->dsp().collect_samples(!wav.empty());
 
     // Writes the XFB the VI shows as a BMP.
     auto save_xfb = [&](const std::string& path) {
@@ -296,6 +317,10 @@ int main(int argc, char* argv[]) {
     if (cpu_jit) std::cerr << "Gekko JIT instructions: " << gc->jit_instructions() << '\n';
     if (idle_skip) std::cerr << "Gekko skipped polling instructions: " << gc->idle_instructions() << '\n';
     if (dump_end) dump_state(*gc);
+    if (!wav.empty() && !write_wav(wav, gc->dsp().samples(), gc->ai().dma_sample_rate())) {
+        std::cerr << "Could not write " << wav << '\n';
+        return 1;
+    }
     if (!screenshot.empty() && !save_xfb(screenshot)) return 1;
     if (periodic_capture_failed) return 1;
     return report.exit_code;

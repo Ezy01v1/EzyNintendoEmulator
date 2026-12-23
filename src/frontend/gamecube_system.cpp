@@ -134,6 +134,23 @@ void GameCubeSystem::guarded(F&& body) {
 
 void GameCubeSystem::run_frame() {
     guarded([this] { gc_->run_field(); });
+    collect_audio();
+}
+
+void GameCubeSystem::collect_audio() {
+    gc::Dsp& dsp = gc_->dsp();
+    const auto in = dsp.samples();
+    const double step = static_cast<double>(gc_->ai().dma_sample_rate()) / kAudioRate;
+    for (std::size_t i = 0; i < in.size(); i += 2) {
+        const std::array<float, 2> next = {static_cast<float>(in[i]) / 32768.0f, static_cast<float>(in[i + 1]) / 32768.0f};
+        for (; audio_phase_ < 1.0; audio_phase_ += step) {
+            for (std::size_t side = 0; side < 2; ++side)
+                audio_.push_back(last_sample_[side] + static_cast<float>(audio_phase_) * (next[side] - last_sample_[side]));
+        }
+        audio_phase_ -= 1.0;
+        last_sample_ = next;
+    }
+    dsp.clear_samples();
 }
 
 void GameCubeSystem::step_instruction() {
@@ -148,6 +165,7 @@ void GameCubeSystem::reset() {
             machine->set_threaded_gx(threaded_gx_);
             machine->set_deferred_copies(async_copies_);
             gc_ = std::move(machine);
+            gc_->dsp().collect_samples(true);
             stop_reason_.clear();
         }
     } catch (const gc::gx::BackendError& e) {

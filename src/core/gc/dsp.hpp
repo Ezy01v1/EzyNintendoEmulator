@@ -8,6 +8,7 @@
 #include <span>
 #include <vector>
 
+#include "gc/dsp_ax.hpp"
 #include "gc/dsp_zelda.hpp"
 #include "gc/mmio.hpp"
 
@@ -58,7 +59,7 @@ class Scheduler;
 //             One block (8 stereo samples) is consumed every 8 samples of the AI's DMA rate
 //             (121,500 cycles at 32 kHz; EventType::AiDmaBlock); when the buffer runs out the
 //             registers are latched again and AID rises. A buffer past MEM1 throws when it is
-//             latched. The samples are not played (no audio output in this sub-project).
+//             latched. The samples it plays can be collected (collect_samples()).
 //
 // The DSP HLE (Dolphin's DSPHLE): a reset starts the DSP ROM, which queues 0x8071FEED (no
 // interrupt: __DSP_boot_task polls for it). Clearing INIT (the SDK's __OSInitAudioSystem)
@@ -69,8 +70,8 @@ class Scheduler;
 // 0x80F3A001 then the main-memory address of IRAM, 0x80F3C002 the IRAM address, 0x80F3A002 the
 // IRAM length, 0x80F3B002 the DRAM length, 0x80F3D001 the start vector, which boots it (see
 // microcode()). The booted microcode is identified as Dolphin's UCodeFactory does, by the
-// HashEctor CRC of its IRAM image in main memory; only MKDD's (ZeldaMicrocode, dsp_zelda.hpp)
-// is modeled, and any other stops emulation at the mail that boots it, naming the CRC. From
+// HashEctor CRC of its IRAM image in main memory; the SDK's AX (AxMicrocode, dsp_ax.hpp) and
+// MKDD's (ZeldaMicrocode, dsp_zelda.hpp) are modeled, and any other stops emulation at the mail that boots it, naming the CRC. From
 // then on the microcode takes the mails (every one is still logged).
 //
 // DSP->CPU mails can carry the DSP interrupt (Dolphin's CMailHandler::PushMail): DSPINT rises
@@ -78,7 +79,10 @@ class Scheduler;
 // the CPU reads the mail before it).
 class Dsp final : public MmioHandler {
 public:
-    void set_mem1_writes(Mem1Writes writes) { writes_ = writes; }
+    void set_mem1_writes(Mem1Writes writes) {
+        writes_ = writes;
+        ax_.set_mem1_writes(writes);
+    }
     static constexpr std::uint32_t kAramSize = 0x01000000;
     static constexpr std::uint64_t kAramCyclesPer32Bytes = 246;
     static constexpr std::uint64_t kAiDmaStartCycles = 200;
@@ -103,6 +107,14 @@ public:
     void on_aram_dma_done();
     void on_ai_dma_start();
     void on_ai_dma_block(std::uint64_t when);
+    // Handler of EventType::DspMail.
+    void on_mail_due();
+
+    // What the AI DMA plays, while on: pairs of left and right, at the AI's DMA rate, until
+    // cleared. Off at the start.
+    void collect_samples(bool on) { collect_ = on; }
+    [[nodiscard]] std::span<const std::int16_t> samples() const { return samples_; }
+    void clear_samples() { samples_.clear(); }
 
     [[nodiscard]] std::span<std::uint8_t> aram() { return aram_; }
     [[nodiscard]] std::span<const std::uint8_t> aram() const { return aram_; }
@@ -162,6 +174,9 @@ private:
     MicrocodeUpload upload_;
     std::optional<MicrocodeUpload> microcode_;
     ZeldaMicrocode zelda_;
+    AxMicrocode ax_;
+    bool runs_ax_ = false;          // which of the two is the microcode
+    std::uint32_t mail_due_ = 0;    // what EventType::DspMail sends
 
     // ARAM controller and DMA.
     std::uint16_t ar_info_ = 0, ar_refresh_ = 156;
@@ -172,6 +187,9 @@ private:
     std::uint32_t ai_start_ = 0;
     std::uint16_t ai_control_ = 0;
     std::uint16_t ai_blocks_left_ = 0;
+    std::uint32_t ai_at_ = 0;  // the block playing
+    bool collect_ = false;
+    std::vector<std::int16_t> samples_;
 };
 
 }  // namespace ezy::gc

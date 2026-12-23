@@ -20,6 +20,7 @@ enum class EventType : std::uint8_t {
     AiDmaStart,  // the AI DMA latched its buffer, 200 cycles after it was enabled (AID)
     AiDmaBlock,  // the AI DMA consumed one 32-byte block
     AiSample,    // the AI sample counter reaches AIIT (AIINT)
+    DspMail,     // the DSP answers a command list
     Count,
 };
 

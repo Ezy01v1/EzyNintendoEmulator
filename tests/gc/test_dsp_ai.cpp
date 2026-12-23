@@ -46,6 +46,7 @@ struct AudioRig {
                 case EventType::AiDmaStart: dsp.on_ai_dma_start(); break;
                 case EventType::AiDmaBlock: dsp.on_ai_dma_block(due.when); break;
                 case EventType::AiSample: ai.on_event(); break;
+                case EventType::DspMail: dsp.on_mail_due(); break;
                 default: break;
             }
         });

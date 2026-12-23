@@ -413,6 +413,7 @@ void GameCube::dispatch_events() {
             case EventType::AiDmaStart: dsp_.on_ai_dma_start(); break;
             case EventType::AiDmaBlock: dsp_.on_ai_dma_block(due->when); break;
             case EventType::AiSample: ai_.on_event(); break;
+            case EventType::DspMail: dsp_.on_mail_due(); break;
             case EventType::Count: break;
         }
     }
