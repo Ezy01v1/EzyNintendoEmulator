@@ -202,7 +202,7 @@ void DeferredCopies::begin_copy() {
 }
 
 void DeferredCopies::add(Pending p) {
-    ++counters_.deferred;
+    p.serial = ++counters_.deferred;
     const auto pages = guarded(p);
     page_steps_[pages.first] = page_steps_[pages.last] = 0;
     const auto old = std::ranges::find_if(pending_, [&](const Pending& o) { return o.same_place(p); });
@@ -331,6 +331,23 @@ TextureHandle DeferredCopies::texture(std::uint32_t address, TextureFormat forma
     p.texture_height = height;
     if (p.texture.id) ++counters_.gpu_textures;
     return p.texture;
+}
+
+SharedPicture DeferredCopies::show(std::uint32_t address, std::uint32_t stride, int width, int height) {
+    const auto it = std::ranges::find_if(pending_, [&](const Pending& p) {
+        return p.xfb && p.dest == address && p.stride == stride && p.width * 2 == width && p.y_scale == 1 &&
+               std::cmp_greater_equal(p.rows, height);
+    });
+    if (it == pending_.end() || height <= 0) return {};
+    // The edges are not protected: the guest may have drawn there since.
+    const auto all = mem1_.subspan(it->dest, it->bytes());
+    if (!it->head.empty() && !std::ranges::equal(it->head, all.first(it->head.size()))) return {};
+    if (!it->tail.empty() && !std::ranges::equal(it->tail, all.last(it->tail.size()))) return {};
+    if (fence_) fence_();
+    auto picture = backend_.show_copy(it->ticket, height);
+    if (picture.handle) ++counters_.shown;
+    picture.id = it->serial;
+    return picture;
 }
 
 void DeferredCopies::render(const Pending& p, std::span<std::uint8_t> out, std::uint32_t at) {

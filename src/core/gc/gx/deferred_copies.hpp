@@ -42,6 +42,7 @@ public:
         std::uint64_t stepped = 0;        // of those, beside a copy: it stayed pending
         std::uint64_t edges = 0;          // copies whose edges end_field() wrote
         std::uint64_t gpu_textures = 0;   // draws' textures taken from a copy without MEM1
+        std::uint64_t shown = 0;          // pictures shown from a copy without MEM1
     };
 
     DeferredCopies(Backend& backend, std::span<std::uint8_t> mem1);
@@ -70,6 +71,10 @@ public:
     // stays valid until the next begin_copy().
     TextureHandle texture(std::uint32_t address, TextureFormat format, int width, int height);
 
+    // The picture of `height` rows of `width` pixels at `address`, if it is exactly the start of
+    // a pending XFB copy whose bytes nobody has changed; an empty one otherwise.
+    SharedPicture show(std::uint32_t address, std::uint32_t stride, int width, int height);
+
     // Writes everything pending and removes every protection.
     void resolve_all();
     void check();
@@ -84,6 +89,7 @@ public:
 private:
     struct Pending {
         std::uint32_t ticket = 0;
+        std::uint64_t serial = 0;
         bool xfb = false;
         EfbCopyFormat format{};
         std::uint32_t dest = 0, stride = 0, row_bytes = 0, rows = 0;

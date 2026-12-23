@@ -99,7 +99,10 @@ TEST_CASE("WARP: a second run takes its pixel shaders from the cache") {
     }
     // Bytecode that Direct3D refuses is compiled again.
     std::vector<ShaderCache::Key> keys;
-    for (const auto& [key, code] : ShaderCache(file.path).entries()) keys.push_back(key);
+    {
+        const ShaderCache cache(file.path);
+        for (const auto& [key, code] : cache.entries()) keys.push_back(key);
+    }
     REQUIRE(keys.size() == 2);
     std::filesystem::remove(file.path);
     for (const auto& key : keys) ShaderCache(file.path).add(key, std::vector<std::uint8_t>(64, 0xCD));

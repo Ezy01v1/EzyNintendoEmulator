@@ -206,6 +206,22 @@ void decode_row(const std::uint8_t* p, std::uint32_t* out, int width) {
 }  // namespace
 #endif
 
+Vi::Scanout Vi::scanout() const {
+    const int acv = active_lines();
+    if (acv == 0) return {};
+    const int wpl = (regs_[0x48 / 2] >> 8) & 0x7F;
+    const int width = wpl == 0 ? kXfbWidth : wpl * 16;
+    const std::uint32_t units = regs_[0x48 / 2] & 0xFFu;
+    const std::uint32_t stride = units == 0 ? 2 * static_cast<std::uint32_t>(width) : units * 32;
+    const std::uint32_t top = xfb_top(), bottom = xfb_bottom();
+    if (interlaced()) {
+        if (bottom <= top || (bottom - top) * 2 != stride) return {};
+        return {top, stride / 2, width, acv * 2};
+    }
+    if (acv <= 240) return {};  // each line is shown twice
+    return {top, stride, width, acv};
+}
+
 Image Vi::xfb_image(std::span<const std::uint8_t> ram) const {
     const int acv = active_lines() == 0 ? 480 : active_lines();
     const bool interlaced_mode = interlaced();

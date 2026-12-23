@@ -25,6 +25,7 @@
 #include "gamecube_system.hpp"
 #include "gameboy_system.hpp"
 #include "gba_system.hpp"
+#include "gpu_screen.hpp"
 #include "n64_system.hpp"
 #include "system.hpp"
 
@@ -243,6 +244,8 @@ int main(int argc, char* argv[]) {
     SDL_Texture* texture = nullptr;
     int texture_width = 0, texture_height = 0;
     const bool filtered = gamecube && options->gc_anisotropic;
+    std::optional<ezy::frontend::GpuScreen> gpu_screen;
+    if (filtered) gpu_screen.emplace(renderer);
     bool video_error = false;
 
     IMGUI_CHECKVERSION();
@@ -277,6 +280,7 @@ int main(int argc, char* argv[]) {
         std::vector<double> field_ms;
         std::vector<std::uint32_t> prior_image;
         int prior_width = 0, prior_height = 0;
+        std::uint64_t prior_picture = 0;  // SharedPicture::id, 0 for one read by the CPU
         std::uint64_t changed = 0, last_change = previous;
         double longest_gap_ms = 0;
         std::size_t changes_on_time = 0;
@@ -381,7 +385,15 @@ int main(int argc, char* argv[]) {
             }
 
             int width = system->screen_width(), height = system->screen_height();
-            if (filtered) {
+            SDL_Texture* screen = nullptr;  // the picture, if it never leaves the GPU
+            std::uint64_t picture = 0;
+            if (gpu_screen) {
+                const auto shared = static_cast<ezy::frontend::GameCubeSystem&>(*system).machine().shared_xfb();
+                screen = gpu_screen->texture(shared);
+                if (screen) picture = shared.id;
+            }
+            if (screen) {
+            } else if (filtered) {
                 // Scale the actual XFB to the 4:3 viewport in one GPU pass. An
                 // intermediate nearest-neighbour resize duplicates rows and columns.
                 auto img = static_cast<ezy::frontend::GameCubeSystem&>(*system).native_image();
@@ -392,14 +404,14 @@ int main(int argc, char* argv[]) {
                 system->render(pixels);
             }
             mark(Step::Image);
-            if (!texture || width != texture_width || height != texture_height) {
+            if (!screen && (!texture || width != texture_width || height != texture_height)) {
                 if (texture) SDL_DestroyTexture(texture);
                 texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, width, height);
                 texture_width = width;
                 texture_height = height;
                 if (texture) SDL_SetTextureScaleMode(texture, filtered ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
             }
-            if (!texture || !SDL_UpdateTexture(texture, nullptr, pixels.data(), width * static_cast<int>(sizeof(std::uint32_t)))) {
+            if (!screen && (!texture || !SDL_UpdateTexture(texture, nullptr, pixels.data(), width * static_cast<int>(sizeof(std::uint32_t))))) {
                 std::cerr << "Screen upload failed: " << SDL_GetError() << '\n';
                 video_error = true;
                 break;
@@ -409,14 +421,16 @@ int main(int argc, char* argv[]) {
             ImGui_ImplSDLRenderer3_NewFrame();
             ImGui_ImplSDL3_NewFrame();
             ImGui::NewFrame();
-            ezy::frontend::draw_debugger(*system, run, texture);
+            ezy::frontend::draw_debugger(*system, run, screen ? screen : texture);
             ImGui::Render();
 
             SDL_SetRenderDrawColor(renderer, 24, 24, 28, 255);
             SDL_RenderClear(renderer);
+            const bool locked = screen && gpu_screen->lock();
             ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
             mark(Step::Interface);
             const bool shown = SDL_RenderPresent(renderer);
+            if (locked) gpu_screen->unlock();
             mark(Step::Present);
             if (field_log && advanced) field_log->end_field();
             if (options->benchmark) {
@@ -431,7 +445,9 @@ int main(int argc, char* argv[]) {
                         field_ms.push_back(1000.0 * static_cast<double>(end - last_present) / counter_freq);
                         // Compare the game image before the debugger overlay. A
                         // static image is a repeat even if the VI kept running.
-                        if (prior_width != width || prior_height != height || pixels != prior_image) {
+                        // A picture that stayed on the GPU counts as new if its copy is.
+                        if (picture != prior_picture ||
+                            (!picture && (prior_width != width || prior_height != height || pixels != prior_image))) {
                             const double gap = 1000.0 * static_cast<double>(end - last_change) / counter_freq;
                             longest_gap_ms = std::max(longest_gap_ms, gap);
                             if (gap <= 1000.0 / 30.0) ++changes_on_time;
@@ -439,7 +455,8 @@ int main(int argc, char* argv[]) {
                             last_change = end;
                         }
                     }
-                    if (presented >= options->warmup) {
+                    prior_picture = picture;
+                    if (!picture && presented >= options->warmup) {
                         prior_width = width;
                         prior_height = height;
                         // The filtered path obtains a fresh native image on each pass.
@@ -486,6 +503,7 @@ int main(int argc, char* argv[]) {
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();
 
+    gpu_screen.reset();
     SDL_DestroyTexture(texture);
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);

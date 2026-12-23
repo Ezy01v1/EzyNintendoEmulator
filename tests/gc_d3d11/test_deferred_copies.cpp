@@ -1,4 +1,10 @@
 // EFB copies that stay on the GPU: the same texels, textures and MEM1 bytes as the CPU path.
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <d3d11.h>
+#include <dxgi.h>
+#include <wrl/client.h>
+
 #include <doctest/doctest.h>
 
 #include <algorithm>
@@ -15,6 +21,7 @@
 #include "gc/gx/gx_state.hpp"
 #include "gc/gx/texture_cache.hpp"
 #include "gc/gx_d3d11/d3d11_backend.hpp"
+#include "gc/vi.hpp"
 
 using namespace ezy::gc;
 using gx::EfbCopyFormat;
@@ -318,10 +325,13 @@ TEST_CASE("replaced, neighbouring and overlapping deferred copies") {
         CHECK(p.n().resolved == 0);
     }
     SUBCASE("small copies share a page") {
+        // Two of them before the end of a host page, wherever the vector starts in one.
+        const auto end = 0x21000u - static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p.b.data()) & 0xFE0u);
+        const auto first = end - 0x100;
         for (std::uint32_t i = 0; i < 11; ++i)
-            p.copy(0x20F00 + 0x80 * i, {static_cast<int>(8 * i), 40, 2, 2}, 64, 12u << 3);
+            p.copy(first + 0x80 * i, {static_cast<int>(8 * i), 40, 2, 2}, 64, 12u << 3);
         CHECK(p.n().deferred == 11);
-        CHECK(static_cast<volatile std::uint8_t&>(p.b[0x20F04]) == p.a[0x20F04]);
+        CHECK(static_cast<volatile std::uint8_t&>(p.b[first + 4]) == p.a[first + 4]);
         // The copies on the first page only; the second page is still protected.
         CHECK(p.n().resolved == 2);
     }
@@ -373,3 +383,77 @@ TEST_CASE("the texture cache draws from a deferred copy without MEM1") {
     p.deferred.resolve_all();
     CHECK((p.a == p.b));
 }
+
+// The picture for the window, opened by a second device as SDL's renderer does.
+namespace {
+void compare_shown(bool warp) {
+    using Microsoft::WRL::ComPtr;
+    const auto b = gx::make_d3d11_backend(warp);
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    REQUIRE(SUCCEEDED(D3D11CreateDevice(nullptr, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                        D3D11_SDK_VERSION, &device, nullptr, &context)));
+    std::vector<std::uint8_t> ram(4 << 20);
+    gx::DeferredCopies copies(*b, ram);
+    constexpr std::uint32_t at = 0x10760, stride = 1216;
+    for (unsigned round = 0; round < 3; ++round) {
+        fill_efb(*b, 900 + round);
+        copies.begin_copy();
+        REQUIRE(copies.defer_xfb({0, 0, 608, 448}, at, stride, 1.0f, round ? 1.0f : 1.7f, 64));
+        CHECK(copies.show(at + 32, stride, 608, 448).handle == nullptr);
+        CHECK(copies.show(at, stride, 640, 448).handle == nullptr);
+        CHECK(copies.show(at, stride, 608, 449).handle == nullptr);
+        const auto picture = copies.show(at, stride, 608, 440);
+        if (!picture.handle) {
+            MESSAGE("this device cannot share textures");
+            return;
+        }
+        CHECK(picture.width == 608);
+        CHECK(picture.height == 440);
+        ComPtr<ID3D11Texture2D> shared, staging;
+        ComPtr<IDXGIKeyedMutex> lock;
+        const auto opened = device->OpenSharedResource(picture.handle, IID_PPV_ARGS(&shared));
+        if (warp && FAILED(opened)) {
+            MESSAGE("WARP devices do not share textures");
+            return;
+        }
+        REQUIRE(SUCCEEDED(opened));
+        REQUIRE(SUCCEEDED(shared.As(&lock)));
+        D3D11_TEXTURE2D_DESC desc;
+        shared->GetDesc(&desc);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = desc.MiscFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        REQUIRE(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &staging)));
+        REQUIRE(lock->AcquireSync(0, 1000) == S_OK);
+        context->CopyResource(staging.Get(), shared.Get());
+        REQUIRE(SUCCEEDED(lock->ReleaseSync(0)));
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        REQUIRE(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)));
+        copies.prepare_access(at, stride * 448);
+        std::size_t wrong = 0;
+        for (std::size_t y = 0; y < 440; ++y) {
+            const auto* row = static_cast<const std::uint8_t*>(mapped.pData) + y * mapped.RowPitch;
+            for (std::size_t x = 0; x < 608; ++x) {
+                const auto* p = ram.data() + at + y * stride + (x & ~std::size_t{1}) * 2;
+                const auto argb = yuv_to_argb(p[(x & 1) * 2], p[1], p[3]);
+                wrong += row[4 * x] != ((argb >> 16) & 255) || row[4 * x + 1] != ((argb >> 8) & 255) ||
+                         row[4 * x + 2] != (argb & 255) || row[4 * x + 3] != 255;
+            }
+        }
+        context->Unmap(staging.Get(), 0);
+        CHECK(wrong == 0);
+        // Written to MEM1: from now on the bytes are the guest's.
+        CHECK(copies.show(at, stride, 608, 440).handle == nullptr);
+    }
+    CHECK(copies.counters().shown == 3);
+    // An edge byte the guest changed is not in the copy.
+    copies.begin_copy();
+    REQUIRE(copies.defer_xfb({0, 0, 608, 448}, at, stride, 1.0f, 1.0f, 64));
+    ram[at] ^= 1;
+    CHECK(copies.show(at, stride, 608, 448).handle == nullptr);
+}
+}  // namespace
+
+TEST_CASE("a shown copy is the picture the VI decodes from MEM1") { compare_shown(true); }
+TEST_CASE("hardware: a shown copy is the picture the VI decodes from MEM1" * doctest::skip()) { compare_shown(false); }

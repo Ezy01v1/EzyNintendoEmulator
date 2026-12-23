@@ -126,6 +126,14 @@ struct DrawState {
     bool operator==(const DrawState&) const = default;
 };
 
+// A picture on the GPU: an R8G8B8A8 texture with a keyed mutex (key 0) behind a DXGI shared
+// handle. The handle stays valid, for the same texture, until a picture of another size.
+struct SharedPicture {
+    void* handle = nullptr;
+    int width = 0, height = 0;
+    std::uint64_t id = 0;  // differs between copies
+};
+
 // The graphics device behind the GX (design, "Piezas": interfaz GxBackend). The core
 // (ezy_gc) only knows this interface; the Direct3D 11 one lives in ezy_gc_d3d11. Any failure
 // throws BackendError.
@@ -175,6 +183,9 @@ public:
                                        int /*h*/) {
         return {};
     }
+    // Decodes the first `height` rows of an XFB copy to RGB, as Vi::xfb_image does, in a texture
+    // another device of this process can open. An empty picture if that is not supported.
+    virtual SharedPicture show_copy(std::uint32_t /*ticket*/, int /*height*/) { return {}; }
     // No queued draw may still use the ticket's texture.
     virtual void release_copy(std::uint32_t /*ticket*/) noexcept {}
     // Creates a texture from key.levels tightly packed mip levels, starting at w x h.

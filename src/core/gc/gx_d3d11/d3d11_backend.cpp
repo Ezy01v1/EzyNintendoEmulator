@@ -203,6 +203,23 @@ void cs_decode(uint3 id : SV_DispatchThreadID) {
     }
     decoded[id.xy] = o;
 }
+
+// Vi::xfb_image's picture: yuv_to_argb in the same integers.
+RWTexture2D<unorm float4> shown : register(u0);
+cbuffer ShowParams : register(b4) { uint2 sh_size; uint2 sh_pad; };
+float4 rgb_of(int y, int u, int v) {
+    int c = 298 * (y - 16) + 128, d = u - 128, e = v - 128;
+    int3 rgb = clamp(int3(c + 409 * e, c - 100 * d - 208 * e, c + 516 * d) >> 8, 0, 255);
+    return float4(float3(rgb) / 255.0, 1);
+}
+[numthreads(8, 8, 1)]
+void cs_show(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= sh_size)) return;
+    uint t = copied.Load(int3(id.xy, 0));
+    int u = (t >> 8) & 255, v = t >> 24;
+    shown[uint2(2 * id.x, id.y)] = rgb_of(t & 255, u, v);
+    shown[uint2(2 * id.x + 1, id.y)] = rgb_of((t >> 16) & 255, u, v);
+}
 )";
 
 struct CopyParams {
@@ -315,6 +332,7 @@ public:
     std::uint32_t begin_texture_copy(const TextureCopy& copy, Rect src) override;
     void read_copy(std::uint32_t ticket, std::span<std::uint32_t> out) override;
     TextureHandle copy_texture(std::uint32_t ticket, EfbCopyFormat copy, TextureFormat format, int w, int h) override;
+    SharedPicture show_copy(std::uint32_t ticket, int height) override;
     void release_copy(std::uint32_t ticket) noexcept override;
     TextureHandle texture(const TextureKey& key, int w, int h, std::span<const std::uint32_t> rgba8) override;
     void release_texture(TextureHandle handle) noexcept override;
@@ -362,6 +380,12 @@ private:
     ComPtr<ID3D11ComputeShader> cs_texture_, cs_decode_;
     ComPtr<ID3D11ShaderResourceView> depth_view_;
     ComPtr<ID3D11Buffer> texture_copy_params_, decode_params_;
+    ComPtr<ID3D11ComputeShader> cs_show_;
+    ComPtr<ID3D11Buffer> show_params_;
+    ComPtr<ID3D11UnorderedAccessView> shown_target_;
+    ComPtr<IDXGIKeyedMutex> shown_lock_;
+    SharedPicture shown_{};
+    bool share_picture(int width, int height);
     std::uint32_t copy_slot(UINT width, UINT height);
     CopySlot& used_slot(std::uint32_t ticket);
     TextureHandle add_view(ComPtr<ID3D11ShaderResourceView> view);
@@ -1095,6 +1119,63 @@ TextureHandle D3d11Backend::copy_texture(std::uint32_t ticket, EfbCopyFormat cop
     dispatch(cs_decode_.Get(), (params.width + 7) / 8, (params.height + 7) / 8, {slot.image_view.Get(), nullptr},
              slot.texture_target.Get());
     return slot.texture;
+}
+
+bool D3d11Backend::share_picture(int width, int height) {
+    if (shown_.width == width && shown_.height == height) return shown_.handle != nullptr;
+    shown_ = {nullptr, width, height, 0};
+    shown_lock_.Reset();
+    shown_target_.Reset();
+    // A device or format that cannot share gives no picture, which is not an error.
+    if (!cs_show_) {
+        const auto cs = compile("cs_show", "cs_5_0");
+        check(device_->CreateComputeShader(cs->GetBufferPointer(), cs->GetBufferSize(), nullptr, &cs_show_),
+              "CreateComputeShader (picture)");
+        D3D11_BUFFER_DESC cb{};
+        cb.ByteWidth = 16;
+        cb.Usage = D3D11_USAGE_DEFAULT;
+        cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        check(device_->CreateBuffer(&cb, nullptr, &show_params_), "CreateBuffer (picture params)");
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(width);
+    desc.Height = static_cast<UINT>(height);
+    desc.MipLevels = desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11UnorderedAccessView> target;
+    ComPtr<IDXGIKeyedMutex> lock;
+    ComPtr<IDXGIResource> resource;
+    HANDLE handle = nullptr;
+    if (FAILED(device_->CreateTexture2D(&desc, nullptr, &texture)) ||
+        FAILED(device_->CreateUnorderedAccessView(texture.Get(), nullptr, &target)) || FAILED(texture.As(&lock)) ||
+        FAILED(texture.As(&resource)) || FAILED(resource->GetSharedHandle(&handle)))
+        return false;
+    shown_target_ = std::move(target);
+    shown_lock_ = std::move(lock);
+    shown_.handle = handle;
+    return handle != nullptr;
+}
+
+SharedPicture D3d11Backend::show_copy(std::uint32_t ticket, int height) {
+    submit();
+    const auto& slot = used_slot(ticket);
+    if (height <= 0 || static_cast<UINT>(height) > slot.height) return {};
+    if (!share_picture(static_cast<int>(slot.width) * 2, height)) return {};
+    // The other device only holds it while it presents. S_OK, not a success code: a timeout is one.
+    if (shown_lock_->AcquireSync(0, 100) != S_OK) return {};
+    const std::array<UINT, 4> params{slot.width, static_cast<UINT>(height), 0, 0};
+    context_->UpdateSubresource(show_params_.Get(), 0, nullptr, params.data(), 0, 0);
+    context_->CSSetConstantBuffers(4, 1, show_params_.GetAddressOf());
+    dispatch(cs_show_.Get(), (slot.width + 7) / 8, (params[1] + 7) / 8, {slot.image_view.Get(), nullptr},
+             shown_target_.Get());
+    check(shown_lock_->ReleaseSync(0), "ReleaseSync (picture)");
+    context_->Flush();
+    return shown_;
 }
 
 void D3d11Backend::release_copy(std::uint32_t ticket) noexcept {
