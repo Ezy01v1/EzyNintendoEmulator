@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "gc/gx/efb_copy.hpp"
+#include "gc/gx/host_access.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -27,10 +28,11 @@ namespace {
 constexpr std::size_t kPage = 4096;
 // More than any frame makes; also bounds the per-page counts and the GPU images held.
 constexpr std::size_t kMaxPending = 64;
-// The widest access made to MEM1 (an AVX copy). The fault only gives its first byte.
+// The widest access made to MEM1 (an AVX copy), for one of unknown width.
 constexpr std::size_t kMaxAccess = 32;
-// A step costs two exceptions, some microseconds; reading a copy back, a wait for the GPU.
-constexpr std::uint8_t kMaxSteps = 32;
+// A step costs two exceptions, some microseconds; reading a copy back, a wait for the GPU, which
+// can take milliseconds.
+constexpr std::uint8_t kMaxSteps = 250;
 
 #ifdef _WIN32
 std::mutex registry_mutex;
@@ -57,9 +59,17 @@ LONG CALLBACK handle_fault(EXCEPTION_POINTERS* info) {
         std::lock_guard lock(registry_mutex);
         owners = registry;
     }
+    // A write or a read, not an instruction fetch.
+    const auto access = record.ExceptionInformation[0] <= 1
+                            ? decode_host_access(reinterpret_cast<const std::uint8_t*>(info->ContextRecord->Rip)) : HostAccess{};
     for (auto* owner : owners) {
-        const auto result = owner->on_fault(record.ExceptionInformation[1]);
+        const auto address = record.ExceptionInformation[1];
+        const auto result = owner->on_fault(address, access.bytes, access.length != 0);
         if (result == DeferredCopies::Fault::NotOurs) continue;
+        if (result == DeferredCopies::Fault::ByHand) {
+            run_host_access(access, owner->unprotected(address), &info->ContextRecord->Rax);
+            info->ContextRecord->Rip += access.length;
+        }
         if (result == DeferredCopies::Fault::Step) {
             stepping = owner;
             info->ContextRecord->EFlags |= kTrapFlag;
@@ -452,7 +462,7 @@ void DeferredCopies::resolve_all() {
     resolve([](const Pending&) { return true; });
 }
 
-DeferredCopies::Fault DeferredCopies::on_fault(std::uintptr_t address) noexcept {
+DeferredCopies::Fault DeferredCopies::on_fault(std::uintptr_t address, std::size_t bytes, bool by_hand) noexcept {
     if (address < base_) return Fault::NotOurs;
     const auto page = (address - base_) / kPage;
     if (page >= page_refs_.size()) return Fault::NotOurs;
@@ -467,14 +477,23 @@ DeferredCopies::Fault DeferredCopies::on_fault(std::uintptr_t address) noexcept 
     }
     ++counters_.faults;
     const auto at = address - reinterpret_cast<std::uintptr_t>(mem1_.data());
+    // An access that comes from the page before faults at the first byte of this one.
+    if (!bytes || address % kPage == 0) bytes = kMaxAccess, by_hand = false;
     // Beside the copies, unless they can be written without waiting.
     const bool beside = std::ranges::none_of(pending_, [&](const Pending& p) {
-        return at < p.dest + p.bytes() && p.dest < at + kMaxAccess;
+        return at < p.dest + p.bytes() && p.dest < at + bytes;
     }) && std::ranges::any_of(pending_, [&](const Pending& p) {
         const auto pages = guarded(p);
         return pages.first <= page && page <= pages.last && !backend_.copy_fetched(p.ticket);
     });
     try {
+        // Nothing else of the access can be on a protected page.
+        if (beside && by_hand && aliased_ && page_steps_[page] < kMaxSteps && address / kPage == (address + bytes - 1) / kPage) {
+            ++page_steps_[page];
+            ++counters_.stepped;
+            ++counters_.by_hand;
+            return Fault::ByHand;
+        }
         if (beside && page_steps_[page] < kMaxSteps && open_pages_.size() < open_pages_.capacity()) {
             protect({page, page}, true);
             open_pages_.push_back(page);

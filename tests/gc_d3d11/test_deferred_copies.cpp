@@ -13,8 +13,11 @@
 #include <memory>
 #include <random>
 #include <span>
+#include <cstring>
+#include <thread>
 #include <vector>
 
+#include "gc/guest_ram.hpp"
 #include "gc/gx/deferred_copies.hpp"
 #include "gc/gx/efb_copy.hpp"
 #include "gc/gx/efb_encode.hpp"
@@ -249,16 +252,94 @@ TEST_CASE("data beside a deferred copy smaller than a page") {
         CHECK(beside == 0x77);
         CHECK(p.n().stepped == 2);
         CHECK(p.n().resolved == 0);
-        // Close enough for a wide access to reach the copy.
+        // The last byte before it, and an access that reaches it.
         CHECK(static_cast<volatile std::uint8_t&>(p.b[0x4005F]) == 0xAA);
+        CHECK(p.n().resolved == 0);
+        CHECK(reinterpret_cast<volatile std::uint32_t&>(p.b[0x4005E]) != 0);
         CHECK(p.n().resolved == 1);
     }
     SUBCASE("busy data beside it resolves the copy") {
-        for (int i = 0; i < 100; ++i) CHECK(static_cast<volatile std::uint8_t&>(p.b[0x40010]) == 0xAA);
-        CHECK(p.n().stepped == 32);
+        for (int i = 0; i < 300; ++i) CHECK(static_cast<volatile std::uint8_t&>(p.b[0x40010]) == 0xAA);
+        CHECK(p.n().stepped == 250);
         CHECK(p.n().resolved == 1);
     }
     CHECK((p.a == p.b));
+}
+
+TEST_CASE("deferred copies with a second view of MEM1") {
+    if (!gx::DeferredCopies::available()) return;
+    constexpr std::size_t kSize = 0x200000;
+    GuestRam ram(kSize);
+    REQUIRE(!ram.alias().empty());
+    const auto sync = gx::make_d3d11_backend(true), async = gx::make_d3d11_backend(true);
+    std::vector<std::uint8_t> expected(kSize);
+    std::mt19937 random(4);
+    for (auto& byte : expected) byte = static_cast<std::uint8_t>(random());
+    std::ranges::copy(expected, ram.data());
+    gx::State sa{expected}, sb{ram.alias()};
+    gx::DeferredCopies deferred{*async, ram.bytes(), ram.alias()};
+    const auto bp = [&](std::uint8_t reg, std::uint32_t value) {
+        sa.load_bp(std::uint32_t{reg} << 24 | value);
+        sb.load_bp(std::uint32_t{reg} << 24 | value);
+    };
+    bp(0x53, 21u << 12 | 22u << 18);
+    bp(0x54, 21);
+    bp(0x4E, 256);
+    const auto copy = [&](std::uint32_t dest, gx::Rect r, std::uint32_t stride, std::uint32_t command) {
+        bp(0x49, static_cast<std::uint32_t>(r.x | r.y << 10));
+        bp(0x4A, static_cast<std::uint32_t>((r.width - 1) | (r.height - 1) << 10));
+        bp(0x4B, dest >> 5);
+        bp(0x4D, stride >> 5);
+        gx::efb_copy(sa, *sync, expected, command, 0);
+        gx::efb_copy(sb, *async, ram.bytes(), command, 0, {}, &deferred);
+    };
+    fill_efb(*sync, 5), fill_efb(*async, 5);
+    copy(0x40060, {8, 40, 2, 2}, 64, 12u << 3);
+    // Loads and stores beside it run without opening the page.
+    const auto check = [&]<typename T>(std::uint32_t at, T value) {
+        T was;
+        std::memcpy(&was, &expected[at], sizeof(T));
+        CHECK(reinterpret_cast<volatile T&>(ram.bytes()[at]) == was);
+        std::memcpy(&expected[at], &value, sizeof(T));
+        reinterpret_cast<volatile T&>(ram.bytes()[at]) = value;
+        CHECK(reinterpret_cast<volatile T&>(ram.bytes()[at]) == value);
+    };
+    check(0x40010u, std::uint8_t{0x91});
+    check(0x40014u, std::uint16_t{0x8123});
+    check(0x40018u, 0x89ABCDEFu);
+    check(0x40020u, 0xFEDCBA9876543210u);
+    check(0x40058u, 0x1122334455667788u);
+    CHECK(deferred.counters().by_hand > 10);
+    CHECK(deferred.counters().resolved == 0);
+    CHECK(static_cast<volatile std::uint8_t&>(ram.bytes()[0x40060]) == expected[0x40060]);
+    CHECK(deferred.counters().resolved == 1);
+    CHECK(std::ranges::equal(ram.bytes(), expected));
+
+    // Another thread asks for the copies while this one uses the same pages.
+    for (int round = 0; round < 60; ++round) {
+        fill_efb(*sync, static_cast<unsigned>(round)), fill_efb(*async, static_cast<unsigned>(round));
+        copy(0x50040, {0, 0, 2, 2}, 64, 12u << 3);
+        copy(0x60060, {204, 164, 200, 120}, 1600, kRgb565);
+        const auto before = expected;
+        std::thread other([&] {
+            deferred.prepare_access(0x50040, 4);
+            deferred.prepare_access(0x60060 + 64 * 1600 / 4, 4);
+        });
+        bool same = true;
+        for (std::uint32_t i = 0; i < 400; ++i) {
+            const auto at = i & 1 ? 0x50000u + random() % 0x1000 : 0x60000u + random() % 0xC000;
+            same = same && static_cast<volatile std::uint8_t&>(ram.bytes()[at]) == before[at];
+            // Beside the copies, also on their pages.
+            const auto own = 0x50800u + random() % 0x800;
+            expected[own] = static_cast<std::uint8_t>(i);
+            static_cast<volatile std::uint8_t&>(ram.bytes()[own]) = static_cast<std::uint8_t>(i);
+            if (at == own || (at >= 0x50800 && at < 0x51000)) same = true;
+        }
+        other.join();
+        CHECK(same);
+        deferred.resolve_all();
+        REQUIRE(std::ranges::equal(ram.bytes(), expected));
+    }
 }
 
 TEST_CASE("the shared pages at the edges of a deferred copy") {

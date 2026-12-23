@@ -44,6 +44,7 @@ public:
         std::uint64_t resolved = 0;       // written to MEM1 because of an access or an overlap
         std::uint64_t faults = 0;         // accesses that found a protected page
         std::uint64_t stepped = 0;        // of those, beside a copy: it stayed pending
+        std::uint64_t by_hand = 0;        // of those, without opening the page
         std::uint64_t edges = 0;          // copies whose edges end_field() wrote
         std::uint64_t gpu_textures = 0;   // draws' textures taken from a copy without MEM1
         std::uint64_t shown = 0;          // pictures shown from a copy without MEM1
@@ -83,9 +84,13 @@ public:
     [[nodiscard]] const Counters& counters() const { return counters_; }
 
     // For the fault handler, which runs on the faulting thread. After Step it must run one
-    // instruction and call end_step().
-    enum class Fault { NotOurs, Retry, Step };
-    Fault on_fault(std::uintptr_t address) noexcept;
+    // instruction and call end_step(). `bytes` is the width of the access at `address`, 0 if it is
+    // not known. After ByHand, only given if `by_hand`, it does the access itself, at unprotected().
+    enum class Fault { NotOurs, Retry, Step, ByHand };
+    Fault on_fault(std::uintptr_t address, std::size_t bytes = 0, bool by_hand = false) noexcept;
+    [[nodiscard]] std::uint8_t* unprotected(std::uintptr_t address) const {
+        return raw_.data() + (address - reinterpret_cast<std::uintptr_t>(mem1_.data()));
+    }
     void end_step() noexcept;
 
 private:
