@@ -32,7 +32,7 @@ void store_be(std::uint8_t* p, std::uint64_t value, int bytes) {
 
 }  // namespace
 
-Memory::Memory() : mem1_(kMem1Size, 0), locked_cache_(kLockedCacheSize, 0) {}
+Memory::Memory() : locked_cache_(kLockedCacheSize, 0) {}
 
 std::uint8_t* Memory::ram(std::uint32_t paddr, std::uint32_t bytes) {
     if (paddr < kMem1Size && kMem1Size - paddr >= bytes) return mem1_.data() + paddr;

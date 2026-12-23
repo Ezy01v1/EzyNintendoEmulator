@@ -322,6 +322,8 @@ public:
     D3d11Backend(bool warp, bool anisotropic, const std::filesystem::path& shader_cache);
 
     void draw(const DrawState& state, std::span<const ClipVertex> triangles) override;
+    void draw_indexed(const DrawState& state, std::span<const ClipVertex> vertices,
+                      std::span<const std::uint32_t> indices) override;
     void clear(Rect rect, std::uint32_t rgba, std::uint32_t z, bool color, bool alpha, bool depth) override;
     void read_color(Rect rect, std::span<std::uint32_t> rgba) override;
     bool read_xfb(Rect rect, std::span<std::uint8_t> dst, std::uint32_t stride,
@@ -424,11 +426,21 @@ private:
     ComPtr<ID3D11DepthStencilView> dsv_;
     ComPtr<ID3D11VertexShader> vs_draw_, vs_clear_;
     ComPtr<ID3D11PixelShader> ps_clear_;
-    ComPtr<ID3D11InputLayout> layout_;
-    ComPtr<ID3D11Buffer> vertices_, clear_constants_, pixel_constants_;
-    UINT vertex_capacity_ = 0, vertex_cursor_ = 0;
+    // By how many texture coordinates a vertex has here: only those the pixel shader reads. The
+    // others come from no_coords_, zeros.
+    std::array<ComPtr<ID3D11InputLayout>, 9> layouts_;
+    ComPtr<ID3D11Buffer> no_coords_, clear_constants_, pixel_constants_;
+    // Filled front to back, then again from the front in new storage. In bytes.
+    struct Stream {
+        ComPtr<ID3D11Buffer> buffer;
+        UINT capacity = 0, cursor = 0;
+        [[nodiscard]] bool fits(UINT bytes) const { return bytes <= capacity - cursor; }
+    };
+    Stream vertices_, indices_;
+    template <typename Fill> UINT append(Stream& stream, UINT bytes, UINT bind, Fill fill);
+    std::vector<std::uint32_t> sequence_;  // 0, 1, 2...
     DrawState pending_state_{};
-    UINT pending_vertices_ = 0;
+    UINT pending_indices_ = 0, pending_first_index_ = 0, pending_first_vertex_ = 0;  // the last in bytes
 
     // Only the raw EFB is cached. Every copy still applies its own filter,
     // format, stride and guest destination. Cleared on any raster write.
@@ -453,11 +465,11 @@ private:
 
     // The input assembler still points to the first vertex in this contiguous range.
     void submit() noexcept {
-        if (!pending_vertices_) return;
+        if (!pending_indices_) return;
         ScopedTimer timer(profile, &Profile::submit);
         invalidate_snapshots();
-        context_->Draw(pending_vertices_, 0);
-        pending_vertices_ = 0;
+        context_->DrawIndexed(pending_indices_, pending_first_index_, 0);
+        pending_indices_ = 0;
     }
     PixelConstants last_constants_{};
     bool constants_uploaded_ = false;
@@ -562,6 +574,7 @@ D3d11Backend::D3d11Backend(bool warp, bool anisotropic, const std::filesystem::p
     const auto ps_clear = compile("ps_clear", "ps_5_0");
     check(device_->CreatePixelShader(ps_clear->GetBufferPointer(), ps_clear->GetBufferSize(), nullptr, &ps_clear_),
           "CreatePixelShader (clear)");
+    static_assert(offsetof(ClipVertex, tex) == 48 && sizeof(ClipVertex) == 48 + 8 * 12);
     std::array<D3D11_INPUT_ELEMENT_DESC, 11> elements{};
     elements[0] = {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(ClipVertex, pos), D3D11_INPUT_PER_VERTEX_DATA, 0};
     for (UINT c = 0; c < 2; ++c) {
@@ -569,14 +582,21 @@ D3d11Backend::D3d11Backend(bool warp, bool anisotropic, const std::filesystem::p
                            static_cast<UINT>(offsetof(ClipVertex, color) + c * sizeof(ClipVertex::color[0])),
                            D3D11_INPUT_PER_VERTEX_DATA, 0};
     }
-    for (UINT t = 0; t < 8; ++t) {
-        elements[3 + t] = {"TEXCOORD", t, DXGI_FORMAT_R32G32B32_FLOAT, 0,
-                           static_cast<UINT>(offsetof(ClipVertex, tex) + t * sizeof(ClipVertex::tex[0])),
-                           D3D11_INPUT_PER_VERTEX_DATA, 0};
+    for (UINT coords = 0; coords < layouts_.size(); ++coords) {
+        for (UINT t = 0; t < 8; ++t) {
+            const bool present = t < coords;
+            elements[3 + t] = {"TEXCOORD", t, DXGI_FORMAT_R32G32B32_FLOAT, present ? 0u : 1u,
+                               present ? static_cast<UINT>(offsetof(ClipVertex, tex) + t * sizeof(ClipVertex::tex[0])) : 0u,
+                               D3D11_INPUT_PER_VERTEX_DATA, 0};
+        }
+        check(device_->CreateInputLayout(elements.data(), static_cast<UINT>(elements.size()), vs_draw->GetBufferPointer(),
+                                         vs_draw->GetBufferSize(), &layouts_[coords]),
+              "CreateInputLayout");
     }
-    check(device_->CreateInputLayout(elements.data(), static_cast<UINT>(elements.size()), vs_draw->GetBufferPointer(),
-                                     vs_draw->GetBufferSize(), &layout_),
-          "CreateInputLayout");
+    const std::array<float, 4> zeros{};
+    const D3D11_BUFFER_DESC zero_desc{sizeof(zeros), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA zero_data{zeros.data(), 0, 0};
+    check(device_->CreateBuffer(&zero_desc, &zero_data, &no_coords_), "CreateBuffer (absent coordinates)");
 
     D3D11_BUFFER_DESC cb{};
     cb.ByteWidth = sizeof(ClearConstants);
@@ -744,12 +764,63 @@ ID3D11SamplerState* D3d11Backend::sampler_state(const TextureSampler& sampler) {
 }
 
 void D3d11Backend::draw(const DrawState& state, std::span<const ClipVertex> triangles) {
-    if (triangles.size() % 3 != 0) {
-        throw BackendError("draw: " + std::to_string(triangles.size()) + " vertices are not whole triangles");
+    for (auto i = sequence_.size(); i < triangles.size(); ++i) sequence_.push_back(static_cast<std::uint32_t>(i));
+    draw_indexed(state, triangles, std::span(sequence_).first(triangles.size()));
+}
+
+// Makes room for `bytes` and has them written there. Gives where. The caller has submitted what
+// uses the stream if they do not fit after it.
+template <typename Fill>
+UINT D3d11Backend::append(Stream& stream, UINT bytes, UINT bind, Fill fill) {
+    if (bytes > stream.capacity) {
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth = std::max<UINT>(bytes, 4 * 1024 * 1024);
+        desc.Usage = D3D11_USAGE_DYNAMIC;
+        desc.BindFlags = bind;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        stream.buffer.Reset();
+        check(device_->CreateBuffer(&desc, nullptr, &stream.buffer), "CreateBuffer (geometry)");
+        stream.capacity = desc.ByteWidth;
+        stream.cursor = 0;
+    }
+    // DISCARD on wrap keeps queued draws on their old storage.
+    if (!stream.fits(bytes)) stream.cursor = 0;
+    const UINT at = stream.cursor;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    {
+        ScopedTimer timer(profile, &Profile::vertex_map);
+        check(context_->Map(stream.buffer.Get(), 0, at == 0 ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped),
+              "Map (geometry)");
+    }
+    fill(static_cast<std::uint8_t*>(mapped.pData) + at);
+    context_->Unmap(stream.buffer.Get(), 0);
+    stream.cursor += bytes;
+    return at;
+}
+
+namespace {
+// The vertices without the coordinates from `Coords` on.
+template <std::size_t Coords>
+void pack_vertices(std::uint8_t* to, std::span<const ClipVertex> vertices) {
+    constexpr auto stride = offsetof(ClipVertex, tex) + Coords * sizeof(ClipVertex::tex[0]);
+    for (const auto& v : vertices) {
+        std::memcpy(to, &v, stride);
+        to += stride;
+    }
+}
+constexpr auto kPackVertices = []<std::size_t... I>(std::index_sequence<I...>) {
+    return std::array{&pack_vertices<I>...};
+}(std::make_index_sequence<9>{});
+}  // namespace
+
+void D3d11Backend::draw_indexed(const DrawState& state, std::span<const ClipVertex> vertices,
+                                std::span<const std::uint32_t> indices) {
+    if (indices.size() % 3 != 0) {
+        throw BackendError("draw: " + std::to_string(indices.size()) + " vertices are not whole triangles");
     }
     // Nothing can be drawn into an empty viewport or scissor (Direct3D needs a viewport of
     // positive size; draw_state gives an empty scissor when the GX one covers no pixel).
-    if (triangles.empty() || state.viewport.width <= 0 || state.viewport.height <= 0 || state.scissor.width <= 0 ||
+    if (indices.empty() || state.viewport.width <= 0 || state.viewport.height <= 0 || state.scissor.width <= 0 ||
         state.scissor.height <= 0) {
         return;
     }
@@ -757,37 +828,23 @@ void D3d11Backend::draw(const DrawState& state, std::span<const ClipVertex> tria
         throw BackendError("draw: the pixel shader's logic-op output and the blend state's logic op disagree");
     }
 
-    const auto bytes = static_cast<UINT>(triangles.size_bytes());
+    const auto coords = std::min<std::size_t>(state.pixel.texgens, 8);
+    const auto stride = static_cast<UINT>(offsetof(ClipVertex, tex) + coords * sizeof(ClipVertex::tex[0]));
+    const auto vertex_bytes = static_cast<UINT>(vertices.size()) * stride, index_bytes = static_cast<UINT>(indices.size_bytes());
     if (!small_fetches_.empty()) poll_small_copies();
-    // Only append whole triangle lists. Submit before DISCARD or any pipeline change.
-    const bool append = pending_vertices_ && bytes <= vertex_capacity_ - vertex_cursor_ && state == pending_state_;
-    if (!append) submit();
-
-    if (bytes > vertex_capacity_) {
-        D3D11_BUFFER_DESC desc{};
-        desc.ByteWidth = std::max<UINT>(bytes, 1024 * 1024);
-        desc.Usage = D3D11_USAGE_DYNAMIC;
-        desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        vertices_.Reset();
-        check(device_->CreateBuffer(&desc, nullptr, &vertices_), "CreateBuffer (vertices)");
-        vertex_capacity_ = desc.ByteWidth;
-        vertex_cursor_ = 0;
-    }
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    // Append until the buffer fills. DISCARD on wrap keeps queued draws on their old storage.
-    if (bytes > vertex_capacity_ - vertex_cursor_) vertex_cursor_ = 0;
-    const UINT offset = vertex_cursor_;
-    const auto mode = offset == 0 ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE;
-    {
-        ScopedTimer timer(profile, &Profile::vertex_map);
-        check(context_->Map(vertices_.Get(), 0, mode, 0, &mapped), "Map (vertices)");
-    }
-    std::memcpy(static_cast<std::uint8_t*>(mapped.pData) + offset, triangles.data(), bytes);
-    vertex_cursor_ += bytes;
-    context_->Unmap(vertices_.Get(), 0);
-    if (append) {
-        pending_vertices_ += static_cast<UINT>(triangles.size());
+    // Only append whole triangle lists. Submit before DISCARD or any pipeline change. An equal
+    // state has the same stride.
+    const bool more = pending_indices_ && vertices_.fits(vertex_bytes) && indices_.fits(index_bytes) && state == pending_state_;
+    if (!more) submit();
+    const auto at = append(vertices_, vertex_bytes, D3D11_BIND_VERTEX_BUFFER,
+                           [&](std::uint8_t* to) { kPackVertices[coords](to, vertices); });
+    const auto base = more ? (at - pending_first_vertex_) / stride : 0;
+    const auto first = append(indices_, index_bytes, D3D11_BIND_INDEX_BUFFER, [&](std::uint8_t* to) {
+        auto* out = reinterpret_cast<std::uint32_t*>(to);
+        for (std::size_t i = 0; i < indices.size(); ++i) out[i] = indices[i] + base;
+    });
+    if (more) {
+        pending_indices_ += static_cast<UINT>(indices.size());
         return;
     }
     // The textures the shader reads, by texture map: those the stages sample and those the
@@ -831,14 +888,18 @@ void D3d11Backend::draw(const DrawState& state, std::span<const ClipVertex> tria
     context_->PSSetShaderResources(0, 8, views.data());
     context_->PSSetSamplers(0, 8, samplers.data());
     context_->PSSetConstantBuffers(0, 1, pixel_constants_.GetAddressOf());
-    const UINT stride = sizeof(ClipVertex);
-    context_->IASetInputLayout(layout_.Get());
-    context_->IASetVertexBuffers(0, 1, vertices_.GetAddressOf(), &stride, &offset);
+    ID3D11Buffer* const buffers[]{vertices_.buffer.Get(), no_coords_.Get()};
+    const UINT strides[]{stride, 0}, offsets[]{at, 0};
+    context_->IASetInputLayout(layouts_[coords].Get());
+    context_->IASetVertexBuffers(0, 2, buffers, strides, offsets);
+    context_->IASetIndexBuffer(indices_.buffer.Get(), DXGI_FORMAT_R32_UINT, 0);
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context_->VSSetShader(vs_draw_.Get(), nullptr, 0);
     context_->PSSetShader(ps, nullptr, 0);
     pending_state_ = state;
-    pending_vertices_ = static_cast<UINT>(triangles.size());
+    pending_indices_ = static_cast<UINT>(indices.size());
+    pending_first_index_ = first / sizeof(std::uint32_t);
+    pending_first_vertex_ = at;
 }
 
 void D3d11Backend::clear(Rect rect, std::uint32_t rgba, std::uint32_t z, bool color, bool alpha, bool depth) {

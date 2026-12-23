@@ -74,5 +74,9 @@ namespace ezy::gc::gx {
 // of a zero vector is NaN there); here a light exactly at the vertex uses the normal.
 std::vector<ClipVertex> transform(const State& state, std::span<const LoadedVertex> vertices,
                                   std::vector<ClipVertex> out = {});
+// The same a vertex and a component at a time: for hosts without SSE2, and for the tests to
+// compare with, bit for bit.
+std::vector<ClipVertex> transform_scalar(const State& state, std::span<const LoadedVertex> vertices,
+                                         std::vector<ClipVertex> out = {});
 
 }  // namespace ezy::gc::gx

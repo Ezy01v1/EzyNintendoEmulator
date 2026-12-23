@@ -4,7 +4,9 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -1008,6 +1010,106 @@ TEST_CASE("the render queue preserves strip boundaries, drains across wraps and 
     queue.push(xf, {}, gx::CullMode::None, invalid, vertices);
     CHECK_THROWS_AS(queue.drain(), gx::GxError);
     CHECK_THROWS_AS(queue.push(xf, {}, gx::CullMode::None, ranges, vertices), gx::GxError);
+}
+
+TEST_CASE("vertices decoded on another thread give the same triangles") {
+    struct Recorder final : gx::Backend {
+        std::vector<std::vector<gx::ClipVertex>> draws;
+        void draw(const gx::DrawState&, std::span<const gx::ClipVertex> t) override { draws.emplace_back(t.begin(), t.end()); }
+        void clear(gx::Rect, std::uint32_t, std::uint32_t, bool, bool, bool) override {}
+        void read_color(gx::Rect, std::span<std::uint32_t> p) override { std::ranges::fill(p, 0u); }
+        void read_depth(gx::Rect, std::span<std::uint32_t> p) override { std::ranges::fill(p, 0u); }
+        gx::TextureHandle texture(const gx::TextureKey&, int, int, std::span<const std::uint32_t>) override { return {1}; }
+    };
+    DiscBuilder builder;
+    const auto image = builder.write("gx_threads");
+    struct Machine {
+        Recorder* backend;
+        std::unique_ptr<GameCube> gc;
+    };
+    const auto make = [&](bool threaded) {
+        auto backend = std::make_unique<Recorder>();
+        auto* raw = backend.get();
+        auto gc = GameCube::create(image, std::move(backend));
+        REQUIRE(gc != nullptr);
+        auto& mem = gc->memory();
+        constexpr std::uint32_t kCp = 0x0C000000, kPi = 0x0C003000;
+        mem.write32(kPi + kPiFifoBase, 0x00100000);
+        mem.write32(kPi + kPiFifoEnd, 0x00107FE0);
+        mem.write32(kPi + kPiFifoWptr, 0x00100000);
+        for (const std::uint32_t reg : {kCpBase, kCpWptr, kCpRptr}) {
+            mem.write16(kCp + reg, 0x0000);
+            mem.write16(kCp + reg + 2, 0x0010);
+        }
+        mem.write16(kCp + kCpEnd, 0x7FE0);
+        mem.write16(kCp + kCpEnd + 2, 0x0010);
+        mem.write16(kCp + kCpHiMark, 0x4000);
+        mem.write16(kCp + kCpCtrl, kGpRead | kGpLink);
+        gc->set_threaded_gx(threaded);
+        return Machine{raw, std::move(gc)};
+    };
+    auto plain = make(false), threaded = make(true);
+    std::uint32_t seed = 1;
+    const auto random = [&](std::uint32_t n) { return (seed = seed * 1664525 + 1013904223) / 65536 % n; };
+    const auto f = [](float v) { return std::bit_cast<std::uint32_t>(v); };
+    Cmds setup;
+    setup.xf_values(0, {f(1), 0, 0, 0, 0, f(1), 0, 0, 0, 0, f(1), 0});
+    setup.xf_values(0x400, {f(1), 0, 0, 0, f(1), 0, 0, 0, f(1)});
+    setup.xf_values(0x101A, {f(320), f(-264), f(16777215), f(662), f(606), f(16777215)});
+    setup.xf_values(0x1020, {f(1), 0, f(1), 0, f(1), 0, 1});
+    // One lit channel, so the normals matter, also the remembered one.
+    setup.xf_values(0x1009, {1, 0, 0, 0xFFFFFFFF}).xf_values(0x100E, {1u << 1 | 1u << 2 | 2u << 7});
+    setup.xf_values(0x603, {0xFF804000}).xf_values(0x60A, {f(1), f(2), f(4)});
+    setup.cp(0x70, 1u | 4u << 1 | 4u << 10).cp(0xA0, 0x200000).cp(0xB0, 12).cp(0xA1, 0x210000).cp(0xB1, 12);
+    for (auto* m : {&plain, &threaded}) m->gc->gx().write(Cmds(setup).pad().b);
+    for (int round = 0; round < 60; ++round) {
+        // The arrays change as soon as the GX says it is done with the previous ones.
+        for (std::uint32_t at = 0; at < 0x20000; at += 4) {
+            const auto value = f(static_cast<float>(random(2001)) / 1000.0f - 1.0f);
+            if (at % 0x10000 < 0x1000)
+                for (auto* m : {&plain, &threaded}) m->gc->memory().write32(0x200000 + at, value);
+        }
+        Cmds list, commands;
+        const auto primitives = [&](Cmds& to, bool normals) {
+            for (auto n = 1 + random(12); n > 0; --n) {
+                const auto count = 3 + random(20);
+                to.u8(std::array{0x90u, 0x98u, 0xA0u, 0x80u}[random(4)]).u16(count);
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    to.u16(random(12) ? random(300) : 0xFFFF);
+                    if (normals) to.u16(random(300));
+                }
+            }
+        };
+        for (int part = 0; part < 6; ++part) {
+            const bool normals = random(3) != 0;
+            const auto cull = random(4) << 14;
+            for (auto* to : {&commands, &list}) {
+                to->bp(0x00, cull).cp(0x50, 3u << 9 | (normals ? 3u << 11 : 0u));
+                primitives(*to, normals);
+            }
+        }
+        list.pad();
+        for (std::uint32_t i = 0; i < list.b.size(); ++i)
+            for (auto* m : {&plain, &threaded}) m->gc->memory().write8(0x230000 + i, list.b[i]);
+        commands.call_dl(0x230000, static_cast<std::uint32_t>(list.b.size())).bp(0x45, 2).pad();
+        for (auto* m : {&plain, &threaded}) m->gc->gx().write(commands.b);
+    }
+    CHECK(threaded.gc->gx().counters().vertices == plain.gc->gx().counters().vertices);
+    CHECK(threaded.gc->gx().counters().primitives == plain.gc->gx().counters().primitives);
+    threaded.gc->set_threaded_gx(false);
+    CHECK(threaded.gc->gx().state().last_normal() == plain.gc->gx().state().last_normal());
+    REQUIRE(threaded.backend->draws.size() == plain.backend->draws.size());
+    CHECK(plain.backend->draws.size() > 200);
+    for (std::size_t i = 0; i < plain.backend->draws.size(); ++i) {
+        const auto &a = plain.backend->draws[i], &b = threaded.backend->draws[i];
+        REQUIRE(a.size() == b.size());
+        REQUIRE(std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0);
+    }
+
+    // An index outside MEM1 stops the machine by the time the GX says it is done.
+    threaded.gc->set_threaded_gx(true);
+    const auto broken = Cmds{}.bp(0x00, 0).cp(0x50, 3u << 9).cp(0xA0, 0x017FFFF0).u8(0x90).u16(3).u16(0).u16(9).u16(9).bp(0x45, 2).pad();
+    CHECK_THROWS_AS(threaded.gc->gx().write(broken.b), gx::GxError);
 }
 
 TEST_CASE("display lists batch adjacent primitives without joining strips or crossing state writes") {

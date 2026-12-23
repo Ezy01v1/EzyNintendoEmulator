@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 
 #if defined(_M_X64) || defined(__SSE2__)
 #include <emmintrin.h>
@@ -210,8 +212,8 @@ struct PositionTransform {
 
 }  // namespace
 
-std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> vertices,
-                                  std::vector<ClipVertex> out) {
+std::vector<ClipVertex> transform_scalar(const State& s, std::span<const LoadedVertex> vertices,
+                                         std::vector<ClipVertex> out) {
     out.clear();
     out.reserve(vertices.size());
 
@@ -376,5 +378,273 @@ std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> 
     }
     return out;
 }
+
+#if defined(_M_X64) || defined(__SSE2__)
+namespace {
+
+// A matrix by columns, so one output component per lane. Sums keep transform_scalar()'s order.
+struct Columns {
+    __m128 c[4];
+
+    // Rows of four words at these addresses, the fourth lane 0.
+    static Columns rows(const State& s, unsigned a, unsigned b, unsigned c) {
+        const auto row = [&](unsigned at) {
+            return _mm_castsi128_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s.xf_words() + at)));
+        };
+        auto r0 = row(a), r1 = row(b), r2 = row(c), r3 = _mm_setzero_ps();
+        _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+        return {{r0, r1, r2, r3}};
+    }
+    // The 3x3 part for (x, y, z, *).
+    __m128 rotate(__m128 v) const {
+        const auto x = _mm_shuffle_ps(v, v, 0x00), y = _mm_shuffle_ps(v, v, 0x55), z = _mm_shuffle_ps(v, v, 0xAA);
+        return _mm_add_ps(_mm_add_ps(_mm_mul_ps(c[0], x), _mm_mul_ps(c[1], y)), _mm_mul_ps(c[2], z));
+    }
+    __m128 apply(__m128 v) const { return _mm_add_ps(rotate(v), c[3]); }
+};
+
+__m128 load3(const float* p) {
+    return _mm_movelh_ps(_mm_castpd_ps(_mm_load_sd(reinterpret_cast<const double*>(p))), _mm_load_ss(p + 2));
+}
+float lane(__m128 v, int i) {
+    switch (i) {
+        case 0: return _mm_cvtss_f32(v);
+        case 1: return _mm_cvtss_f32(_mm_shuffle_ps(v, v, 0x55));
+        default: return _mm_cvtss_f32(_mm_movehl_ps(v, v));
+    }
+}
+Vec3 vec3(__m128 v) { return {lane(v, 0), lane(v, 1), lane(v, 2)}; }
+float length2(__m128 v) {
+    const auto q = _mm_mul_ps(v, v);
+    return lane(q, 0) + lane(q, 1) + lane(q, 2);
+}
+__m128i ints(Int4 v) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(v.c)); }
+__m128i pick(__m128i mask, __m128i yes, __m128i no) { return _mm_or_si128(_mm_and_si128(mask, yes), _mm_andnot_si128(mask, no)); }
+
+// lit_color() for a whole colour.
+struct LitVector {
+    LitChannel color, alpha;
+    std::uint16_t color_reg, alpha_reg;
+    __m128i material, material_mask;  // mask: from the vertex
+    __m128i start, start_mask;        // the light before any light source; likewise
+
+    LitVector() = default;
+    LitVector(const Channel& ch, unsigned j)
+        : color(ch.color), alpha(ch.alpha), color_reg(static_cast<std::uint16_t>(0x100E + j)),
+          alpha_reg(static_cast<std::uint16_t>(0x1010 + j)), material(ints(ch.material)) {
+        const auto mask = [](bool rgb, bool a) { return _mm_setr_epi32(-int{rgb}, -int{rgb}, -int{rgb}, -int{a}); };
+        material_mask = mask(color.mat_from_vertex, alpha.mat_from_vertex);
+        start = pick(mask(color.lighting, alpha.lighting), ints(ch.ambient), _mm_set1_epi32(255));
+        start_mask = mask(color.lighting && color.amb_from_vertex, alpha.lighting && alpha.amb_from_vertex);
+    }
+
+    __m128 shade(const Lights& lights, const std::array<__m128, 8>& colors, std::uint32_t vertex, Vec3 pos, Vec3 normal) const {
+        const auto zero = _mm_setzero_si128();
+        const auto base = _mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(vertex)), zero), zero);
+        const auto mat = pick(material_mask, base, material);
+        auto light = pick(start_mask, base, start);
+        if (color.lighting) {
+            const auto rgb = _mm_setr_epi32(-1, -1, -1, 0);
+            for (unsigned left = color.light_mask; left; left &= left - 1) {
+                const auto i = static_cast<std::size_t>(std::countr_zero(left));
+                const auto k = _mm_set1_ps(light_factor(color, color_reg, lights[i], pos, normal));
+                light = _mm_add_epi32(light, _mm_and_si128(rgb, _mm_cvtps_epi32(_mm_mul_ps(k, colors[i]))));
+            }
+        }
+        if (alpha.lighting) {
+            const auto a = _mm_setr_epi32(0, 0, 0, -1);
+            for (unsigned left = alpha.light_mask; left; left &= left - 1) {
+                const auto i = static_cast<std::size_t>(std::countr_zero(left));
+                const auto k = _mm_set1_ps(light_factor(alpha, alpha_reg, lights[i], pos, normal));
+                light = _mm_add_epi32(light, _mm_and_si128(a, _mm_cvtps_epi32(_mm_mul_ps(k, colors[i]))));
+            }
+        }
+        // Clamped to a byte by the two packs, then products under 2^16.
+        const auto l = _mm_unpacklo_epi8(_mm_packus_epi16(_mm_packs_epi32(light, light), zero), zero);
+        const auto factor = _mm_add_epi16(l, _mm_srli_epi16(l, 7));
+        const auto product = _mm_srli_epi16(_mm_mullo_epi16(_mm_packs_epi32(mat, mat), factor), 8);
+        return _mm_div_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(product, zero)), _mm_set1_ps(255.0f));
+    }
+};
+
+struct Generator {
+    std::uint8_t type = 0;
+    std::uint8_t row = 0;
+    bool stq = false, abc1 = false, normalized = false;
+    Columns post;
+    unsigned index = 64;  // of the texture matrix in `matrix`
+    Columns matrix;
+};
+
+void check(const TexGen& g, unsigned i) {
+    const auto reg = static_cast<std::uint16_t>(0x1040 + i);
+    if (g.type == 2 || g.type == 3) return;
+    if (g.type == 1) throw GxError("XF " + hex(reg) + ": the emboss (bump map) texgen is not implemented", reg);
+    if (g.type != 0) throw GxError("XF " + hex(reg) + ": undefined texgen type", reg);
+    if (g.source_row == 2) throw GxError("XF " + hex(reg) + ": a regular texgen from the colour row is not defined", reg);
+    if (g.source_row == 3 || g.source_row == 4)
+        throw GxError("XF " + hex(reg) + ": a texgen from the binormal/tangent row is not implemented", reg);
+    if (g.source_row > 12)
+        throw GxError("XF " + hex(reg) + ": texgen source row " + std::to_string(g.source_row) + " is not defined", reg);
+}
+
+}  // namespace
+
+std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> vertices, std::vector<ClipVertex> out) {
+    const unsigned num_tex_gens = s.num_tex_gens();
+    if (num_tex_gens > 8) throw GxError("XF 0x103F: more than eight texture generators", 0x103F);
+    // Every byte is written below: only what is new needs constructing.
+    out.resize(vertices.size());
+    if (vertices.empty()) return out;
+
+    // As in transform_scalar().
+    const Projection proj = s.projection();
+    const Viewport vp = s.viewport();
+    const float pcc = 7.0f / 12.0f - 0.5f;
+    const float pcc_x = pcc * (2.0f / (2.0f * vp.wd)), pcc_y = pcc * (2.0f / (2.0f * vp.ht));
+    const auto sign = [](float v) { return v > 0 ? 1.0f : v < 0 ? -1.0f : 0.0f; };
+    const float sign_x = sign(pcc_x), sign_y = sign(-pcc_y);
+    const bool reversed_depth = vp.z_range < 0;
+
+    const unsigned num_chans = std::min(s.num_color_channels(), 2u);
+    bool needs[2] = {num_chans >= 1, num_chans >= 2};
+    std::array<Generator, 8> generators;
+    for (unsigned i = 0; i < num_tex_gens; ++i) {
+        const auto g = s.tex_gen(i);
+        check(g, i);
+        auto& to = generators[i];
+        to.type = g.type;
+        to.row = g.source_row;
+        to.stq = g.stq;
+        to.abc1 = g.abc1;
+        if (g.type == 2) needs[0] = true;
+        if (g.type == 3) needs[1] = true;
+        if (s.dual_tex()) {
+            const auto post = s.post_tex_gen(i);
+            const auto row = [&](unsigned k) { return 0x500 + ((post.index + k) & 0x3F) * 4; };
+            to.normalized = post.normalize;
+            to.post = Columns::rows(s, row(0), row(1), row(2));
+        }
+    }
+    const bool dual_tex = s.dual_tex();
+
+    LitVector channels[2];
+    unsigned mask = 0;
+    for (unsigned j = 0; j < 2; ++j) {
+        if (!needs[j]) continue;
+        const Channel ch{s.color_channel(j), s.alpha_channel(j), from_register(s.material_color(j)),
+                         from_register(s.ambient_color(j))};
+        channels[j] = {ch, j};
+        if (ch.color.lighting) mask |= ch.color.light_mask;
+        if (ch.alpha.lighting) mask |= ch.alpha.light_mask;
+    }
+    Lights lights;
+    std::array<__m128, 8> light_colors;
+    for (unsigned i = 0; i < 8; ++i) {
+        if (!(mask & (1u << i))) continue;
+        lights[i] = light(s, i);
+        light_colors[i] = _mm_cvtepi32_ps(ints(lights[i].color));
+    }
+
+    unsigned position_index = 64, normal_index = 64;
+    Columns position, normal_matrix;
+    const auto& cached_normal = s.last_normal();
+    const bool has_cached_normal = cached_normal != std::array<float, 3>{};
+    const auto one = _mm_set1_ps(1.0f);
+    const auto third = _mm_castsi128_ps(_mm_setr_epi32(0, 0, -1, 0));
+    const auto third_one = _mm_and_ps(third, one);
+    const auto first3 = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
+
+    ClipVertex* to = out.data();
+    for (const LoadedVertex& v : vertices) {
+        auto& o = *to++;
+        if (position_index != (v.pos_matrix & 63u)) {
+            position_index = v.pos_matrix & 63u;
+            const auto at = position_index * 4;
+            position = Columns::rows(s, at, at + 4, at + 8);
+        }
+        const auto p = vec3(position.apply(load3(v.pos)));
+        Vec3 n;
+        if (mask && (v.has_normal || has_cached_normal)) {
+            if (normal_index != (v.pos_matrix & 31u)) {
+                normal_index = v.pos_matrix & 31u;
+                const auto at = 0x400 + normal_index * 3;
+                normal_matrix = Columns::rows(s, at, at + 3, at + 6);  // rotate() leaves the fourth words out
+            }
+            const auto turned = normal_matrix.rotate(load3(v.has_normal ? v.normal : cached_normal.data()));
+            const float l2 = length2(turned);
+            if (l2 > 0.0f) n = vec3(_mm_mul_ps(turned, _mm_set1_ps(1.0f / std::sqrt(l2))));
+        }
+
+        const auto& r = proj.raw;
+        float cx, cy, cw;
+        const float cz = r[4] * p.z + r[5];
+        if (proj.orthographic) {
+            cx = r[0] * p.x + r[1];
+            cy = r[2] * p.y + r[3];
+            cw = 1.0f;
+        } else {
+            cx = r[0] * p.x + r[1] * p.z;
+            cy = r[2] * p.y + r[3] * p.z;
+            cw = -p.z;
+        }
+        o.pos[0] = cx * sign_x - cw * pcc_x;
+        o.pos[1] = cy * sign_y - cw * pcc_y;
+        o.pos[2] = reversed_depth ? -cz : cz + cw;
+        o.pos[3] = cw;
+
+        const bool has0 = (v.color_mask & 1) != 0, has1 = (v.color_mask & 2) != 0;
+        const std::uint32_t in0 = has0 ? v.color[0] : has1 ? v.color[1] : 0xFFFFFFFFu;
+        const std::uint32_t in1 = has0 && has1 ? v.color[1] : 0xFFFFFFFFu;
+        const auto lit0 = needs[0] ? channels[0].shade(lights, light_colors, in0, p, n) : _mm_setzero_ps();
+        const auto lit1 = needs[1] ? channels[1].shade(lights, light_colors, in1, p, n) : _mm_setzero_ps();
+        _mm_storeu_ps(o.color[0], num_chans >= 1 ? lit0 : _mm_setzero_ps());
+        _mm_storeu_ps(o.color[1], num_chans >= 2 ? lit1 : _mm_setzero_ps());
+
+        auto* tex = &o.tex[0][0];
+        static_assert(sizeof(o.tex) == 96);
+        for (int k = 0; k < 24; k += 4) _mm_storeu_ps(tex + k, _mm_setzero_ps());
+        for (unsigned i = 0; i < num_tex_gens; ++i) {
+            auto& g = generators[i];
+            __m128 t;
+            if (g.type != 0) {
+                t = _mm_or_ps(_mm_andnot_ps(third, _mm_and_ps(first3, g.type == 2 ? lit0 : lit1)), third_one);
+            } else {
+                __m128 coord;
+                if (g.row >= 5) {
+                    coord = _mm_movelh_ps(_mm_castpd_ps(_mm_load_sd(reinterpret_cast<const double*>(v.tex[g.row - 5]))), one);
+                } else {
+                    coord = g.row == 0 ? load3(v.pos) : v.has_normal ? load3(v.normal) : third_one;
+                    if (!g.abc1) coord = _mm_or_ps(_mm_andnot_ps(third, coord), third_one);
+                }
+                const auto nan = _mm_cmpunord_ps(coord, coord);
+                coord = _mm_or_ps(_mm_andnot_ps(nan, coord), _mm_and_ps(nan, one));
+                const auto index = v.tex_matrix[i] & 63u;
+                if (g.index != index) {
+                    g.index = index;
+                    g.matrix = Columns::rows(s, index * 4, index * 4 + 4, index * 4 + 8);
+                }
+                t = g.matrix.apply(coord);
+                if (!g.stq) t = _mm_or_ps(_mm_andnot_ps(third, t), third_one);
+                if (dual_tex) {
+                    if (g.normalized) t = _mm_mul_ps(t, _mm_set1_ps(1.0f / std::sqrt(length2(t))));
+                    t = g.post.apply(t);
+                }
+                if (lane(t, 2) == 0.0f) {
+                    t = _mm_setr_ps(std::clamp(lane(t, 0) / 2.0f, -1.0f, 1.0f), std::clamp(lane(t, 1) / 2.0f, -1.0f, 1.0f),
+                                    lane(t, 2), 0.0f);
+                }
+            }
+            _mm_storel_pi(reinterpret_cast<__m64*>(tex + 3 * i), t);
+            _mm_store_ss(tex + 3 * i + 2, _mm_movehl_ps(t, t));
+        }
+    }
+    return out;
+}
+#else
+std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> vertices, std::vector<ClipVertex> out) {
+    return transform_scalar(s, vertices, std::move(out));
+}
+#endif
 
 }  // namespace ezy::gc::gx

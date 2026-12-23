@@ -1,5 +1,7 @@
 #include "gc/gx/vertex_loader.hpp"
 
+#include "gc/gx/primitives.hpp"
+
 #include <array>
 #include <bit>
 #include <cassert>
@@ -501,6 +503,22 @@ void append_vertices(std::vector<LoadedVertex>& out, const State& state, std::ui
         }
 
         assert(r.cursor == start + plan.size);
+    }
+}
+
+void load_batch(const RawBatch& batch, State& state, std::span<const std::uint8_t> mem1,
+                std::vector<PrimitiveRange>& ranges, std::vector<LoadedVertex>& vertices) {
+    for (auto left = batch.commands; !left.empty();) {
+        const auto count = static_cast<std::uint16_t>(be16(left.data() + 1));
+        const auto size = std::size_t{count} * batch.vertex_bytes;
+        const auto first = vertices.size();
+        append_vertices(vertices, state, batch.vat, left.subspan(3, size), count, mem1);
+        ranges.push_back({static_cast<std::uint8_t>((left[0] & 0x78) >> 3), vertices.size() - first});
+        left = left.subspan(3 + size);
+    }
+    if (!vertices.empty() && vertices.back().has_normal) {
+        const auto& normal = vertices.back().normal;
+        state.set_last_normal({normal[0], normal[1], normal[2]});
     }
 }
 

@@ -1,5 +1,6 @@
 #include "gc/gx/primitives.hpp"
 
+#include <algorithm>
 #include <string>
 #include <utility>
 
@@ -27,7 +28,8 @@ float winding(const ClipVertex& a, const ClipVertex& b, const ClipVertex& c) {
 struct Assembler {
     std::span<const ClipVertex> in;
     CullMode cull;
-    std::vector<ClipVertex> out;
+    std::vector<std::uint32_t> out;
+    std::uint32_t base = 0;  // of in[0]
 
     void triangle(std::size_t a, std::size_t b, std::size_t c) {
         if (cull == CullMode::All) return;
@@ -36,9 +38,11 @@ struct Assembler {
             // Clipper.cpp ProcessTriangle: cull mode back drops these, front drops the others.
             if ((cull == CullMode::Back) == back) return;
         }
-        out.push_back(in[a]);
-        out.push_back(in[b]);
-        out.push_back(in[c]);
+        const auto index = [&](std::size_t i) { return base + static_cast<std::uint32_t>(i); };
+        out.insert(out.end(), {index(a), index(b), index(c)});
+    }
+    void reserve(std::size_t more) {
+        if (out.capacity() - out.size() < more) out.reserve(std::max(out.size() + more, 2 * out.capacity()));
     }
 };
 
@@ -49,7 +53,7 @@ void append(Assembler& as, std::uint8_t primitive) {
         case Primitive::Quads2: {
             // AddQuads.
             std::size_t i = 3;
-            as.out.reserve(n / 4 * 6 + 3);
+            as.reserve(n / 4 * 6 + 3);
             for (; i < n; i += 4) {
                 as.triangle(i - 3, i - 2, i - 1);
                 as.triangle(i - 3, i - 1, i);
@@ -58,12 +62,12 @@ void append(Assembler& as, std::uint8_t primitive) {
             break;
         }
         case Primitive::Triangles:
-            as.out.reserve(n);
+            as.reserve(n);
             for (std::size_t i = 2; i < n; i += 3) as.triangle(i - 2, i - 1, i);
             break;
         case Primitive::TriangleStrip: {
             // AddStrip: (i-2, i-1, i), then (i-2, i, i-1), alternating.
-            if (n >= 3) as.out.reserve((n - 2) * 3);
+            if (n >= 3) as.reserve((n - 2) * 3);
             bool wind = false;
             for (std::size_t i = 2; i < n; ++i) {
                 as.triangle(i - 2, wind ? i : i - 1, wind ? i - 1 : i);
@@ -73,7 +77,7 @@ void append(Assembler& as, std::uint8_t primitive) {
         }
         case Primitive::TriangleFan:
             // AddFan.
-            if (n >= 3) as.out.reserve((n - 2) * 3);
+            if (n >= 3) as.reserve((n - 2) * 3);
             for (std::size_t i = 2; i < n; ++i) as.triangle(0, i - 1, i);
             break;
         case Primitive::Lines:
@@ -90,21 +94,27 @@ void append(Assembler& as, std::uint8_t primitive) {
 }  // namespace
 
 std::vector<ClipVertex> assemble(std::uint8_t primitive, std::span<const ClipVertex> vertices, CullMode cull) {
-    Assembler as{vertices, cull, {}};
-    append(as, primitive);
-    return std::move(as.out);
+    const PrimitiveRange whole{primitive, vertices.size()};
+    return assemble_batch({&whole, 1}, vertices, cull);
 }
 
-std::vector<ClipVertex> assemble_batch(std::span<const PrimitiveRange> ranges,
-                                       std::span<const ClipVertex> vertices, CullMode cull,
-                                       std::vector<ClipVertex> out) {
+std::vector<ClipVertex> assemble_batch(std::span<const PrimitiveRange> ranges, std::span<const ClipVertex> vertices,
+                                       CullMode cull, std::vector<ClipVertex> out) {
+    out.clear();
+    for (const auto i : assemble_indices(ranges, vertices, cull)) out.push_back(vertices[i]);
+    return out;
+}
+
+std::vector<std::uint32_t> assemble_indices(std::span<const PrimitiveRange> ranges,
+                                            std::span<const ClipVertex> vertices, CullMode cull,
+                                            std::vector<std::uint32_t> out) {
     out.clear();
     Assembler as{{}, cull, std::move(out)};
-    if (ranges.size() > 1) as.out.reserve(vertices.size() * 2);
     for (const auto& part : ranges) {
         if (part.count > vertices.size()) throw GxError("invalid primitive range", part.primitive);
         as.in = vertices.first(part.count);
         append(as, part.primitive);
+        as.base += static_cast<std::uint32_t>(part.count);
         vertices = vertices.subspan(part.count);
     }
     if (!vertices.empty()) throw GxError("incomplete primitive ranges", 0);

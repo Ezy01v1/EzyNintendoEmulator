@@ -16,6 +16,11 @@ struct PrimitiveRange {
     std::uint8_t primitive;
     std::size_t count;
 };
+// Triangles as indices of `vertices`, three each, for all the ranges in a row.
+std::vector<std::uint32_t> assemble_indices(std::span<const PrimitiveRange> ranges,
+                                            std::span<const ClipVertex> vertices, CullMode cull,
+                                            std::vector<std::uint32_t> out = {});
+// The same with the vertices themselves.
 std::vector<ClipVertex> assemble_batch(std::span<const PrimitiveRange> ranges,
                                        std::span<const ClipVertex> vertices, CullMode cull,
                                        std::vector<ClipVertex> out = {});

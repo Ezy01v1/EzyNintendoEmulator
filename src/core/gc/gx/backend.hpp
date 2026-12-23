@@ -159,6 +159,14 @@ public:
 
     // Draws a list of triangles (3 vertices each) into the EFB.
     virtual void draw(const DrawState& state, std::span<const ClipVertex> triangles) = 0;
+    // The same triangles as indices of `vertices`.
+    virtual void draw_indexed(const DrawState& state, std::span<const ClipVertex> vertices,
+                              std::span<const std::uint32_t> indices) {
+        std::vector<ClipVertex> triangles;
+        triangles.reserve(indices.size());
+        for (const auto i : indices) triangles.push_back(vertices[i]);
+        draw(state, triangles);
+    }
     // Clears the pixels of `rect` only: the colour's RGB if `color`, its alpha if `alpha`, the
     // depth if `depth`. `rgba` is 0xAABBGGRR, `z` 24 bits.
     virtual void clear(Rect rect, std::uint32_t rgba, std::uint32_t z, bool color, bool alpha, bool depth) = 0;

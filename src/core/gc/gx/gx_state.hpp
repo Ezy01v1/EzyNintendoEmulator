@@ -108,8 +108,11 @@ public:
     // Guest memory for indexed XF loads and texture reads.
     explicit State(std::span<const std::uint8_t> mem1 = {});
     [[nodiscard]] std::span<const std::uint8_t> mem1() const { return mem1_; }
-    // A render worker only needs XF data. Never give it a live MEM1 span or TLUT.
-    void copy_transform_from(const State& source) {
+    // What load_batch() and transform() need, for other threads. No TLUT or MEM1 span.
+    void copy_vertex_state_from(const State& source) {
+        vertex_ = source.vertex_;
+        array_base_ = source.array_base_;
+        array_stride_ = source.array_stride_;
         // Skip the reserved holes. These are the only writable windows in is_xf_address.
         const auto copy = [&](unsigned first, unsigned end) {
             std::copy(source.xf_.begin() + first, source.xf_.begin() + end, xf_.begin() + first);
@@ -140,6 +143,8 @@ public:
     // XF: any address below kXfSize, raw or as a float.
     [[nodiscard]] std::uint32_t xf(std::uint16_t addr) const { return addr < kXfSize ? xf_[addr] : 0; }
     [[nodiscard]] float xf_float(std::uint16_t addr) const;
+    // All of it, kXfSize words.
+    [[nodiscard]] const std::uint32_t* xf_words() const { return xf_.data(); }
     // A 3x4 position/texture matrix (rows of 4 words from index * 4), a 3x3 normal matrix
     // (from 0x400 + index * 3) and a 3x4 post matrix (from 0x500 + index * 4), row-major. The
     // index is the XF/vertex matrix index (6 bits; 5 for normals, as Dolphin's & 31).

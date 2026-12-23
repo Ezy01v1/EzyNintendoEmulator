@@ -257,6 +257,28 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
                 const std::uint32_t vertices = be16(p + 1);
                 bytes = 3 + std::size_t{vertices} * *vertex_bytes;
                 if (left < bytes) return;
+                if (raw_sink_.batch) {
+                    // The same batches as below.
+                    std::size_t consumed = 0;
+                    std::uint32_t primitives = 0, total_vertices = 0;
+                    do {
+                        const std::uint32_t count = be16(p + consumed + 1);
+                        const auto size = 3 + std::size_t{count} * *vertex_bytes;
+                        if (size > left - consumed || (consumed && total_vertices + count > 4096)) break;
+                        consumed += size;
+                        total_vertices += count;
+                        ++primitives;
+                    } while (source.list && op < 0xA8 && left - consumed >= 3 && primitives < 256 &&
+                             (p[consumed] & 0xC7) == (op & 0xC7) && p[consumed] < 0xA8);
+                    with_address(here(), [&] {
+                        raw_sink_.batch({{p, consumed}, *vertex_bytes, static_cast<std::uint8_t>(op & 7u)}, source.list);
+                    });
+                    counters_.commands[static_cast<std::size_t>(GxCommand::Primitive)] += primitives;
+                    counters_.primitives += primitives;
+                    counters_.vertices += total_vertices;
+                    bytes = consumed;
+                    break;
+                }
                 if (batch_sink_) {
                     // Consecutive triangle commands of one VAT have identical draw state,
                     // normal presence and MEM1. Keep strip/fan boundaries after skipped indices.
@@ -354,12 +376,14 @@ void GxFifo::run_bp_effect(std::uint8_t reg, std::uint32_t stored, std::uint32_t
                                at);
             }
             if (fence_) fence_();
+            wait_loaded();
             finish_signal_ = true;
             update_pe_irq();
             return;
         case kBpToken:
         case kBpTokenInt:
             if (fence_) fence_();
+            wait_loaded();
             pe_token_ = static_cast<std::uint16_t>(stored);
             if (reg == kBpTokenInt) {
                 token_signal_ = true;
@@ -394,6 +418,7 @@ std::uint32_t& GxFifo::fifo_register(std::uint32_t offset) {
 }
 
 std::uint16_t GxFifo::cp_read16(std::uint32_t offset) {
+    wait_loaded();  // these registers also tell how far the GX is
     if (offset == kCpStatus) return cp_status();
     if (offset == kCpCtrl) return cp_ctrl_;
     if (offset == kCpClear) return 0;  // Dolphin: MMIO::Constant<u16>(0)

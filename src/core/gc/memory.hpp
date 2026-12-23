@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "gc/gekko/cpu_bus.hpp"
+#include "gc/guest_ram.hpp"
 #include "gc/mmio.hpp"
 
 namespace ezy::gc {
@@ -49,8 +50,10 @@ public:
     }
 
     // MEM1 as bytes in guest (big-endian) order, for bulk copies (the HLE boot, DMA).
-    [[nodiscard]] std::span<std::uint8_t> mem1() { return mem1_; }
-    [[nodiscard]] std::span<const std::uint8_t> mem1() const { return mem1_; }
+    [[nodiscard]] std::span<std::uint8_t> mem1() { return mem1_.bytes(); }
+    [[nodiscard]] std::span<const std::uint8_t> mem1() const { return mem1_.bytes(); }
+    // The same bytes for another thread to read (GuestRam); empty if there is no such view.
+    [[nodiscard]] std::span<const std::uint8_t> mem1_alias() const { return mem1_.alias(); }
 
     std::uint8_t read8(std::uint32_t paddr) override;
     std::uint16_t read16(std::uint32_t paddr) override;
@@ -75,7 +78,7 @@ private:
     std::uint64_t read_io(std::uint32_t paddr, int bytes);
     void write_io(std::uint32_t paddr, std::uint64_t value, int bytes);
 
-    std::vector<std::uint8_t> mem1_;
+    GuestRam mem1_{kMem1Size};
     std::vector<std::uint8_t> locked_cache_;
     std::array<MmioHandler*, kMmioBlockCount> mmio_{};
     WriteGatherPipe* pipe_ = nullptr;

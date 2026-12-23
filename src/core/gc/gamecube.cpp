@@ -56,19 +56,10 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
         const gx::State& state = gx_.state();
         const gx::CullMode cull = gx::cull_mode(state);
         if (cull == gx::CullMode::All && ranges.front().primitive < static_cast<std::uint8_t>(gx::Primitive::Lines)) return;
-        const auto measure = [this](auto stage, auto work) {
-            gx::ScopedTimer timer(backend_->profile, stage);
-            return work();
-        };
-        const auto prepare = [&] {
-            auto draw = measure(&gx::Profile::draw_state, [&] { return gx::draw_state(state); });
-            measure(&gx::Profile::textures, [&] { texture_cache_.bind_draw_textures(state, draw, gx_.mem1_epoch()); });
-            return draw;
-        };
         if (draws_) {
             // Texture data and XF must be latched before the Gekko can resume.
             try {
-                auto draw = prepare();
+                auto draw = prepare_draw();
                 draws_->push(state, draw, cull, ranges, vertices);
                 return;
             } catch (const gx::GxError&) {
@@ -77,11 +68,7 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
                 draws_->drain();
             }
         }
-        const auto clip = measure(&gx::Profile::transform, [&] { return gx::transform(state, vertices); });
-        const auto triangles = measure(&gx::Profile::assemble, [&] { return gx::assemble_batch(ranges, clip, cull); });
-        if (triangles.empty()) return;
-        auto draw = prepare();
-        measure(&gx::Profile::draw, [&] { backend_->draw(draw, triangles); });
+        draw_now(ranges, vertices, cull);
     });
 
     // Interrupt wiring: peripherals -> PI cause bits -> the Gekko's external interrupt line.
@@ -91,6 +78,70 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
 
     hle_boot(cpu_, memory_, *disc_);
     hle_boot_gx(gx_.state());
+}
+
+gx::DrawState GameCube::prepare_draw() {
+    const auto& state = gx_.state();
+    auto draw = [&] {
+        gx::ScopedTimer timer(backend_->profile, &gx::Profile::draw_state);
+        return gx::draw_state(state);
+    }();
+    gx::ScopedTimer timer(backend_->profile, &gx::Profile::textures);
+    texture_cache_.bind_draw_textures(state, draw, gx_.mem1_epoch());
+    return draw;
+}
+
+void GameCube::draw_now(std::span<const gx::PrimitiveRange> ranges, std::vector<gx::LoadedVertex>& vertices, gx::CullMode cull) {
+    const auto measure = [this](auto stage, auto work) {
+        gx::ScopedTimer timer(backend_->profile, stage);
+        return work();
+    };
+    const auto clip = measure(&gx::Profile::transform, [&] { return gx::transform(gx_.state(), vertices); });
+    const auto triangles = measure(&gx::Profile::assemble, [&] { return gx::assemble_batch(ranges, clip, cull); });
+    if (triangles.empty()) return;
+    const auto draw = prepare_draw();
+    measure(&gx::Profile::draw, [&] { backend_->draw(draw, triangles); });
+}
+
+// The batch sink's work with the vertices still to be decoded.
+void GameCube::queue_batch(const gx::RawBatch& batch, bool in_mem1) {
+    auto& state = gx_.state();
+    const gx::CullMode cull = gx::cull_mode(state);
+    const auto primitive = static_cast<gx::Primitive>((batch.commands[0] & 0x78) >> 3);
+    if (cull == gx::CullMode::All && primitive < gx::Primitive::Lines) {
+        // Its last normal still counts.
+        if (gx::loads_normals(state)) draws_->push(state, {}, cull, batch, in_mem1);
+        return;
+    }
+    if (in_mem1) {
+        // The other thread's view.
+        const auto at = batch.commands.data() - memory_.mem1().data();
+        const gx::RawBatch there{memory_.mem1_alias().subspan(static_cast<std::size_t>(at), batch.commands.size()),
+                                 batch.vertex_bytes, batch.vat};
+        if (try_queue(there, cull, true)) return;
+    } else if (try_queue(batch, cull, false)) {
+        return;
+    }
+    draws_->drain();
+    state.set_last_normal(draws_->last_normal());
+    std::vector<gx::PrimitiveRange> ranges;
+    std::vector<gx::LoadedVertex> vertices;
+    gx::load_batch(batch, state, memory_.mem1(), ranges, vertices);
+    draws_->set_last_normal(state.last_normal());
+    draw_now(ranges, vertices, cull);
+}
+
+// False if the draw state is invalid. That can be harmless on a fully culled primitive: it has
+// to be evaluated again in the normal order, after all earlier draws.
+bool GameCube::try_queue(const gx::RawBatch& batch, gx::CullMode cull, bool in_mem1) {
+    try {
+        // Texture data and XF must be latched before the Gekko can resume.
+        const auto draw = prepare_draw();
+        draws_->push(gx_.state(), draw, cull, batch, in_mem1);
+        return true;
+    } catch (const gx::GxError&) {
+        return false;
+    }
 }
 
 GameCube::~GameCube() {
@@ -105,7 +156,12 @@ GameCube::~GameCube() {
 
 void GameCube::set_threaded_gx(bool enabled) {
     if (enabled && !draws_) {
-        draws_ = std::make_unique<gx::DrawQueue>(*backend_);
+        draws_ = std::make_unique<gx::DrawQueue>(*backend_, memory_.mem1_alias());
+        if (!memory_.mem1_alias().empty()) {
+            draws_->set_last_normal(gx_.state().last_normal());
+            gx_.set_raw_sink({[this](const gx::RawBatch& batch, bool in_mem1) { queue_batch(batch, in_mem1); },
+                              [this] { draws_->wait_loaded(); }});
+        }
         if (backend_->queues_calls()) {
             backend_->set_queue({[this](gx::Backend::Work work) { return draws_->push(std::move(work)); },
                                  [this](std::uint64_t number) { draws_->wait(number); }});
@@ -115,6 +171,8 @@ void GameCube::set_threaded_gx(bool enabled) {
         }
     } else if (!enabled && draws_) {
         draws_->drain();
+        if (!memory_.mem1_alias().empty()) gx_.state().set_last_normal(draws_->last_normal());
+        gx_.set_raw_sink({});
         gx_.set_draw_fence({});
         texture_cache_.set_draw_fence({});
         backend_->set_queue({});
@@ -155,6 +213,7 @@ void GameCube::end_field() {
     // Draws can go on into the next field if the backend keeps the order. The profile has to
     // hold whole fields, though.
     if (draws_ && (!backend_->queues_calls() || backend_->profile.enabled)) draws_->drain();
+    if (draws_ && memory_shared_) draws_->wait_loaded();
     if (deferred_) deferred_->end_field();
 }
 

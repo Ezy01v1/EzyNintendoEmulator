@@ -137,6 +137,10 @@ private:
     [[nodiscard]] std::uint64_t cycles_until_interrupt() const;
     std::uint32_t run_jit_block(std::uint32_t& last);
     void skip_idle_loop();
+    [[nodiscard]] gx::DrawState prepare_draw();
+    void draw_now(std::span<const gx::PrimitiveRange> ranges, std::vector<gx::LoadedVertex>& vertices, gx::CullMode cull);
+    void queue_batch(const gx::RawBatch& batch, bool in_mem1);
+    [[nodiscard]] bool try_queue(const gx::RawBatch& batch, gx::CullMode cull, bool in_mem1);
 
     std::unique_ptr<gx::Backend> backend_;  // before gx_, which points at it
     gx::TextureCache texture_cache_;

@@ -195,6 +195,16 @@ public:
     using BatchSink = std::function<void(std::span<const gx::PrimitiveRange>, std::vector<gx::LoadedVertex>&)>;
     void set_draw_sink(DrawSink sink) { draw_sink_ = std::move(sink); batch_sink_ = {}; }
     void set_batch_sink(BatchSink sink) { batch_sink_ = std::move(sink); draw_sink_ = {}; }
+    // Instead of the batch sink: the commands as they are, for a sink that decodes them
+    // (gx::load_batch), possibly later and on another thread. A batch from a display list
+    // points into MEM1, another is only valid during the call. `loaded` has to wait until no
+    // earlier batch will be read from MEM1: the guest is about to learn that the GX is done
+    // with what it sent. The state's last normal is the sink's business.
+    struct RawSink {
+        std::function<void(const gx::RawBatch&, bool in_mem1)> batch;
+        std::function<void()> loaded;
+    };
+    void set_raw_sink(RawSink sink) { raw_sink_ = std::move(sink); }
     void set_bp_sink(BpSink sink) { bp_sink_ = std::move(sink); }
 
 private:
@@ -242,6 +252,8 @@ private:
     void efb_copy(std::uint32_t copy, std::uint32_t at);
     [[nodiscard]] std::uint32_t address_of(const Source& source, std::size_t offset) const;
 
+    void wait_loaded() const { if (raw_sink_.loaded) raw_sink_.loaded(); }
+
     // The CP register a FIFO offset (0x20-0x3E) is a half of.
     std::uint32_t& fifo_register(std::uint32_t offset);
     [[nodiscard]] bool at_breakpoint() const;
@@ -274,6 +286,7 @@ private:
     std::uint64_t mem1_epoch_ = 0;
     DrawSink draw_sink_;
     BatchSink batch_sink_;
+    RawSink raw_sink_;
     std::function<void()> fence_;
     std::vector<gx::PrimitiveRange> ranges_;
     std::vector<gx::LoadedVertex> batch_;
