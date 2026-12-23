@@ -1804,3 +1804,10 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
 3. Tarjeta de memoria.
 4. Repetir la vuelta de contrarreloj con un mando físico y comprobar Start,
    A/B y el stick izquierdo mediante SDL.
+
+- 2026-12-23 — El usuario jugó MKDD en la ventana con el mando Xbox One y las
+  cuatro opciones (`--cpu-jit --gc-dual-core --gc-anisotropic --gc-async-copies`):
+  informa de 60 campos/s estables, 100 % de velocidad y buena imagen. El
+  emulador cerró con código 0. No consta qué circuito ni cuánto duró, y no se
+  probó F5. Siguiente: decidir si las cuatro opciones pasan a estar activas
+  por defecto.
