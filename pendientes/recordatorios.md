@@ -1820,3 +1820,44 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
   2. Microcódigo de audio AX: el juego enlaza AX del SDK, y `Dsp` solo acepta
      el CRC del microcódigo de MKDD (`BusError` con cualquier otro).
   Después de eso no se sabe qué más pedirá (vídeos H4M, funciones de GX).
+
+### GameCube · Fase 10, un emulador de la consola y no de un juego (2026-12-23)
+
+El usuario pide que funcione cualquier juego de GameCube que descargue. Desde
+ahora cada pieza se programa para toda la consola. Spider-Man 2 USA pasó de
+detenerse sin imagen a jugarse: vídeos, menús, ciudad y capítulo 1.
+
+- **Memoria virtual del Gekko:** SDR1, segmentos, tabla de páginas con bits R
+  y C, protección y TLB de 64 conjuntos y 2 vías (`Gekko::page_lookup`).
+- **Sonido AX** (`dsp_ax.*`): el microcódigo del SDK, mezclado en C++ (7 CRC).
+  Lo que reproduce la DMA del AI sale ya por los altavoces en ezyemu. Usa una
+  interpolación cúbica en lugar de la tabla de la ROM del DSP y no aplica el
+  retardo entre oídos (ITD).
+- **Modo tolerante** (`Omissions`): en ezyemu siempre, en el runner con
+  `--tolerant`. Un efecto o registro sin modelar se salta y se anota en
+  stderr. Sin él se detiene, como necesitan las pruebas.
+- **Líneas y puntos** (`gx::widen`) y rangos de profundidad de más de 2^24.
+- **JIT:** cualquier redondeo de FPSCR (Spider-Man 2 trunca: `RN=1`), accesos
+  por páginas u otros BAT sin salir (`Context::far_ram`), GQR1–7, `mtcrf` y
+  `mcrf`. La carga de la ciudad bajó de 152 a 27 ms por campo.
+- Runner: `--wav`, `--press campo:botones[:campos]`, `--tolerant`. **No medir
+  con `--trace` mayor que 0: desactiva los enlaces entre bloques** (de 7 a 76 ms).
+
+Velocidad sin ventana de Spider-Man 2: título 2,5 ms por campo, vídeos 7,
+ciudad 23–29 (el 100 % son 16,7). En la ciudad, 12,4 ms son código JIT y 9,2
+una espera al hilo de gráficos en la escritura de CP_CTRL (0x80387430), que el
+juego hace una vez por campo para mover su punto de parada del FIFO.
+
+Pendientes, por orden sugerido:
+1. **Sonido de MKDD y de los juegos de Nintendo EAD:** `dsp_zelda` contesta
+   los mensajes pero no mezcla, y solo acepta el CRC de MKDD. Faltan Wind
+   Waker, Twilight Princess, Sunshine, Luigi's Mansion y Pikmin (CRC en
+   UCodes.cpp de Dolphin). **MKDD sigue sin sonido.**
+2. Quitar la espera de CP_CTRL y las copias EFB que Spider-Man 2 lee de vuelta
+   (13.601 de 16.758 escritas a MEM1).
+3. Tarjeta de memoria (Spider-Man 2 avisa de que no hay) y, con ella, el
+   microcódigo CARD.
+4. Lo que hoy se salta: z freeze, ajuste de rango de la niebla, formatos EFB
+   Z24, emboss, binormales, texturas precargadas en TMEM, acceso de la CPU al
+   EFB, bounding box. PAL, 240p, progresivo y audio en streaming (DTK).
+5. Probar más juegos: el usuario los guarda en `E:\Rom nintendo\gamecube`.
