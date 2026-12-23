@@ -4,7 +4,7 @@ Este archivo es la memoria compartida del proyecto entre PCs y cuentas de Claude
 **Claude: léelo al empezar cada sesión y actualízalo al terminar** (qué se hizo, qué quedó pendiente).
 Responder siempre en español; código, commits y PRs en inglés.
 
-_Última actualización: 2026-12-17_
+_Última actualización: 2026-12-23_
 
 > **Perfil actualizado y SHADE (2026-11-15): nuevo atajo descartado.**
 > Con rectángulos constantes ya activos: 8258 muestras, 0 errores de captura;
@@ -1765,20 +1765,26 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
   (2,7 ms), las esperas de las copias de 2×2 (2,45 ms) y las cadenas JIT.
   Compilar los shaders en paralelo suavizaría la primera pasada.
 
+### GameCube · Fase 8, meta del 80 % alcanzada en la demo (2026-12-23)
+
+- Waluigi Stadium en ventana, F–H–H–F: de 29 a 52,4 y 52,8 campos/s (87–88 %
+  de velocidad), con 649 y 650 de 650 imágenes en 33,33 ms o menos. Requiere
+  `--cpu-jit --gc-dual-core --gc-anisotropic --gc-async-copies`.
+- Imagen final en la GPU, enlaces directos entre bloques JIT, coma flotante y
+  FIFO en línea, código frío aparte y copias/borrados/texturas en la cola de
+  dibujo. Mismas 21 capturas, contadores y estado final que la fase 6.
+- Solo está medida esta demo. Las copias asíncronas siguen desactivadas por
+  defecto hasta probar otros circuitos y una carrera jugada con mando.
+- El vídeo de introducción (campos 600–3300) sigue lento, a unos 17–18
+  campos/s (56 ms de CPU por campo). No se ha perfilado.
+
 ## Pendientes al retomar GameCube
 
-1. Alcanzar simultáneamente el 80 % de velocidad y 30 fps estables con
-   el filtro activo. Repetir en ventana con `--gc-benchmark 4600 650` y
-   comprobar los tramos, los percentiles y los intervalos entre imágenes
-   distintas. Confirmar también en carreras largas y otros circuitos.
-   El despachador x64 ya encadena casi todos los enlaces rápidos. Medir
-   por separado el coste de validar el código, los fallos de la tabla de
-   despacho y las esperas de GX en los mismos campos. Incluso
-   eliminando las esperas de Map, el tiempo de `wide46` seguiría
-   cerca de 35,4 ms por campo en el tramo instrumentado. Para solapar
-   las copias del EFB con la CPU, verificar primero todas las lecturas
-   y escrituras de MEM1, incluidas DMA, caché de texturas y accesos JIT.
-   Medir el coste de los bloques cortos y las escrituras de generaciones
-   con la misma escena. En la serie de fase 4 faltan 19,78 ms para el 80 %.
+1. Confirmar el 80 % y los 30 fps fuera de la demo: otros circuitos, una
+   carrera larga y jugada, con `--gc-async-copies`. Vigilar parpadeos o
+   texturas erróneas. Si va bien, activar la opción por defecto. Medir con
+   `--gc-benchmark 4600 650` y repartir el tiempo con `--gc-field-log`.
+   Lo que más pesa ahora: llegar a cada bloque JIT (fallos de caché de
+   código), la lectura de vértices y el procesador de comandos.
 2. Repetir la vuelta de contrarreloj con un mando físico y comprobar Start,
    A/B y el stick izquierdo mediante SDL.

@@ -218,4 +218,39 @@ C es la fase 5 (`28B6A84B…`). A y B son el mismo ejecutable de la fase 7 (`3F8
 
 La caché baja el p99 de unos 49 a 44 ms y el máximo de 75 a 49–60 ms en las dos parejas. La velocidad media apenas cambia: 28,24 (C), 28,53 (A) y 28,74 (B) campos/s. La ganancia de la fase 6 en ventana (+1,0 %) es menor que la diferencia entre C1 y C2, así que no queda confirmada ahí.
 
-El objetivo de 30 imágenes por segundo estables y el 80 % no se alcanzan. Faltan unos 13,9 ms por campo. Candidatos: el tiempo de las cadenas JIT, los 2,68 ms de convertir el XFB en la CPU y los 2,45 ms de esperas por las copias de profundidad de 2×2.
+Con estas fases el objetivo de 30 imágenes por segundo estables y el 80 % no se alcanzaba. Faltaban unos 13,9 ms por campo (ver la fase 8). Candidatos: el tiempo de las cadenas JIT, los 2,68 ms de convertir el XFB en la CPU y los 2,45 ms de esperas por las copias de profundidad de 2×2.
+
+## Fase 8: imagen en la GPU, JIT y trabajo gráfico en cola (2026-12-23)
+
+Un muestreo del hilo principal en la carrera (un muestreador temporal, fuera del repositorio) repartió así los 32,35 ms por campo sin ventana: unos 10 ms en pasar de un bloque JIT a otro, unos 4 ms en funciones C++ de coma flotante y unos 3,4 ms en esperas al hilo de dibujo o a la GPU. El resto era trabajo del juego y del procesador de comandos.
+
+- **Imagen final.** Si lo que muestra el VI es exactamente una copia XFB pendiente, la GPU la decodifica a una textura compartida que SDL dibuja directamente. Imagen y subida bajan de unos 2,8 a 0,35 ms por campo. Solo con `--gc-async-copies` y `--gc-anisotropic`; en cualquier otro caso se usa la ruta anterior.
+- **Enlaces entre bloques.** Cada salida salta directamente al bloque siguiente a través de una tabla por número de bloque. Las ramas condicionales tienen dos salidas fijas y los bucles no vuelven a C++. Quien escribe sobre código compilado (marcas cada 32 bytes) invalida sus bloques en ese momento, así que un salto ya no compara etiquetas ni generaciones. Una escritura nativa sobre código la ejecuta el intérprete.
+- **Coma flotante.** Sumas, productos y sus variantes fusionadas, simples, dobles y por pares, y las comparaciones se generan en línea. NaN, infinitos, valores diminutos, empates y otros modos de redondeo siguen llamando a la función exacta. FPRF se calcula al salir del código nativo.
+- **FIFO gráfico.** El código nativo escribe en el búfer de 32 bytes y solo sale para completar una ráfaga.
+- **Código caliente y frío separados.** Los caminos raros van a otra zona de memoria. Afecta también al JIT de N64.
+- **Cola de dibujo.** Copias, borrados y texturas nuevas se encolan en orden detrás de los dibujos en vez de vaciar la cola. La cola pasa de 16 a 512 trabajos. El hilo de dibujo recoge sin esperar las copias de profundidad de 2×2.
+- **Texturas.** No se comparan los bytes de una textura si nadie ha escrito en sus páginas.
+
+Sin ventana, por campo: 32,35 → 22,69 ms con la imagen, el JIT y el FIFO → 18,85 ms con la separación del código y la cola (una pasada con muestreo de cada versión). Los enlaces más cortos por sí solos no redujeron el tiempo (22,89 ms): lo que costaba era traer el código a la caché.
+
+### Verificación
+
+En cada versión, incluido el ejecutable final, coincidieron con la fase 6 las 21 capturas, los contadores y el estado final hasta el campo 5250. Pasaron las 13 suites principales, en Release con enlace completo y en Debug, y, a mano, las pruebas de copias en la RX 570. Dos pruebas nuevas comparan el JIT con el intérprete: 200 programas aleatorios de bloques enlazados que se reescriben entre sí y 18.000 operaciones de coma flotante con valores límite, bit a bit.
+
+### Ventana, F–H–H–F
+
+F es la fase 7 (`3F86CCBA…`) y H esta versión (`5A1EDF76…`, commit `5604a7d`). Mismas opciones que en la fase 7.
+
+| Pasada | Campos/s | Velocidad | p50 ms | p95 ms | p99 ms | Máx. ms | En 33,33 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| F1 fase 7 | 29,20 | 48,72 % | 34,12 | 39,97 | 44,47 | 50,05 | 275/650 |
+| H1 fase 8 | 52,40 | 87,42 % | 18,52 | 23,92 | 29,05 | 68,72 | 649/650 |
+| H2 fase 8 | 52,76 | 88,02 % | 18,51 | 23,74 | 28,18 | 32,67 | 650/650 |
+| F2 fase 7 | 29,17 | 48,67 % | 34,22 | 40,98 | 45,05 | 49,70 | 279/650 |
+
+De 29,19 a 52,58 campos/s (+80 %), es decir, de 34,26 a 19,02 ms por campo. **Se cumplen el 80 % de velocidad y las 30 imágenes por segundo en esta demo**: 1299 de 1300 imágenes llegaron en 33,33 ms o menos. En H1 hubo un campo de 68,72 ms que no se repitió en H2 y cuya causa no se investigó.
+
+Límites: solo se ha medido la demo de Waluigi Stadium, con `--gc-async-copies`, y siguen vigentes los límites de la fase 5. No se ha probado en otros circuitos ni en una carrera jugada.
+
+En H una imagen cuenta como distinta si es una copia nueva, no por comparación de píxeles.

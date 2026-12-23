@@ -1462,13 +1462,13 @@ TEST_CASE("inline floating-point operations match the interpreter for every kind
         }
     };
     constexpr int kScalar[]{20, 21, 25, 28, 29, 30, 31}, kPair[]{12, 13, 14, 15, 20, 21, 25, 28, 29, 30, 31};
-    unsigned kept = 0;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram), ref(ram);
     for (int round = 0; round < 3000; ++round) {
         CAPTURE(round);
-        Memory ram;
-        GekkoJit jit(ram.mem1());
-        Gekko cpu(ram), ref(ram);
-        cpu.set_pc(0x3000);
+        const auto start = 0x3000u + 64u * static_cast<std::uint32_t>(round);
+        cpu.set_pc(start);
         cpu.set_msr(Gekko::kMsrFp);
         cpu.set_fpscr((pick(4) ? 4u : 0u) | (pick(12) ? 0u : static_cast<unsigned>(pick(4))) | static_cast<unsigned>(pick(32)) << 12);
         cpu.set_cr(static_cast<std::uint32_t>(rng()));
@@ -1485,16 +1485,14 @@ TEST_CASE("inline floating-point operations match the interpreter for every kind
             case 3: word |= 59u << 26 | static_cast<std::uint32_t>(kScalar[pick(7)]) << 1; break;
             default: word |= 4u << 26 | static_cast<std::uint32_t>(kPair[pick(11)]) << 1; break;
             }
-            ram.write32(0x3000 + 4 * i, word);
+            ram.write32(start + 4 * static_cast<std::uint32_t>(i), word);
         }
-        ram.write32(0x3000 + 4 * kOps, b(4));
+        ram.write32(start + 4 * kOps, b(4));
         ref.state() = cpu.state();
         for (int i = 0; i <= kOps; ++i) ref.step();
         REQUIRE(jit.run(cpu, 32) == kOps + 1);
         REQUIRE(std::memcmp(cpu.state().fpr.data(), ref.state().fpr.data(), sizeof(ref.state().fpr)) == 0);
         REQUIRE(cpu.fpscr() == ref.fpscr());
         REQUIRE(cpu.cr() == ref.cr());
-        ++kept;
     }
-    CHECK(kept == 3000);
 }

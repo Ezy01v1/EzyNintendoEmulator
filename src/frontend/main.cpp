@@ -333,6 +333,8 @@ int main(int argc, char* argv[]) {
             if (run.reset) {
                 system->reset();
                 run.reset = false;
+                // The new machine's pictures may get the handles of the old one's.
+                if (gpu_screen) gpu_screen.emplace(renderer);
             }
 
             if (run.paused) {
