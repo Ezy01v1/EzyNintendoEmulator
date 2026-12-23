@@ -152,8 +152,13 @@ void dump_state(ezy::gc::GameCube& gc) {
     using ezy::gc_runner::hex32;
     std::cout << "pc " << hex32(gc.cpu().pc()) << ", lr " << hex32(gc.cpu().lr()) << '\n';
     const auto& cpu = gc.cpu().state();
-    std::cout << "IBAT0 " << hex32(cpu.ibat[0]) << " " << hex32(cpu.ibat[1])
-              << " DBAT0 " << hex32(cpu.dbat[0]) << " " << hex32(cpu.dbat[1]) << "\n";
+    for (std::size_t i = 0; i < 4; ++i) {
+        std::cout << "IBAT" << i << ' ' << hex32(cpu.ibat[2 * i]) << ' ' << hex32(cpu.ibat[2 * i + 1]) << " DBAT" << i << ' '
+                  << hex32(cpu.dbat[2 * i]) << ' ' << hex32(cpu.dbat[2 * i + 1]) << '\n';
+    }
+    std::cout << "MSR " << hex32(cpu.msr) << " HID2 " << hex32(cpu.hid2) << " SDR1 " << hex32(cpu.sdr1) << " FPSCR " << hex32(cpu.fpscr) << " segments";
+    for (const std::uint32_t segment : cpu.sr) std::cout << ' ' << hex32(segment);
+    std::cout << "\npages looked up in the table " << gc.cpu().page_walks() << '\n';
     const auto pcs = gc.recent_pcs();
     std::cout << "last " << pcs.size() << " pcs, oldest first:\n";
     for (const std::uint32_t pc : pcs) std::cout << "    " << hex32(pc) << '\n';

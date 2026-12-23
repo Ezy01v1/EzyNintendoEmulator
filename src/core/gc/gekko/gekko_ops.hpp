@@ -12,6 +12,7 @@
 // unimplemented), like an unknown opcode. Today the only stopping case is bcctr with
 // BO[2] = 0.
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
@@ -118,9 +119,26 @@ private:
     }
 
 public:
+    // Where `bytes` at `ea` are in `ram` if something else than the usual BATs maps them there,
+    // else nullptr, as for an address that is not a multiple of the size or of 4: some of those
+    // raise an exception. For a store, also if there is compiled code; it notes the write.
+    static std::uint8_t* far_ram(Gekko& cpu, std::uint32_t ea, std::uint32_t bytes, bool store, std::uint8_t* ram,
+                                 std::size_t size) noexcept {
+        if ((ea & (std::min(bytes, 4u) - 1)) != 0 || (ea & 4095) + bytes > 4096) return nullptr;
+        const auto at = cpu.try_data_address(ea, store);
+        if (!at || std::uint64_t{*at} + bytes > size) return nullptr;
+        if (store) {
+            const auto& writes = cpu.bus_.mem1_writes();
+            if (writes.code_lines && (writes.code_lines[*at >> Mem1Writes::line_shift] ||
+                                      writes.code_lines[(*at + bytes - 1) >> Mem1Writes::line_shift]))
+                return nullptr;
+            writes.note(*at, bytes);
+        }
+        return ram + *at;
+    }
     // Execute a D-form paired transfer only when it cannot reach a device,
     // raise an exception or modify the native block's source instructions.
-    static bool try_psq(Gekko& cpu, std::uint32_t word, const std::uint8_t* ram,
+    static bool try_psq(Gekko& cpu, std::uint32_t word, std::uint8_t* ram,
                         std::uint32_t code_page, std::uint8_t* locked_cache) noexcept;
     static std::uint8_t read8(Gekko& cpu, std::uint32_t ea) { return read<std::uint8_t, &Gekko::read8>(cpu, ea); }
     static std::uint16_t read16(Gekko& cpu, std::uint32_t ea) { return read<std::uint16_t, &Gekko::read16>(cpu, ea); }

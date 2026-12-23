@@ -56,8 +56,7 @@ std::uint32_t instruction_word(std::uint32_t bytes) {
     }
 }
 
-constexpr std::uint32_t kNeedsFp = 1, kNeedsRam = 2, kNeedsLsqe = 4, kSupervisor = 8, kCacheLoop = 16,
-                        kNeedsNearest = 32;
+constexpr std::uint32_t kNeedsFp = 1, kNeedsRam = 2, kNeedsLsqe = 4, kSupervisor = 8, kCacheLoop = 16;
 constexpr std::uint32_t fpr_offset(int index, int lane = 0) {
     return static_cast<std::uint32_t>(offsetof(GekkoState, fpr) + sizeof(PairedSingle) * index +
                                       sizeof(double) * lane);
@@ -72,11 +71,39 @@ void settle_fprf(GekkoState& state) {
     late = {};
 }
 
+// The SSE rounding control for each FPSCR[RN]: native code and the console round alike in the
+// same mode.
+#if defined(_M_X64) || defined(__x86_64__)
+constexpr unsigned kNearest = _MM_ROUND_NEAREST;
+constexpr std::array<unsigned, 4> kHostRounding = {kNearest, _MM_ROUND_TOWARD_ZERO, _MM_ROUND_UP, _MM_ROUND_DOWN};
+void set_host_rounding(unsigned mode) { _MM_SET_ROUNDING_MODE(mode); }
+#else  // no native code to run
+constexpr unsigned kNearest = 0;
+constexpr std::array<unsigned, 4> kHostRounding{};
+void set_host_rounding(unsigned) {}
+#endif
+// For a call out of native code: the rest of the emulator runs to nearest.
+class RoundToNearest {
+public:
+    explicit RoundToNearest(const GekkoState& state) : guest_(kHostRounding[state.fpscr & Gekko::kFpscrRn]) {
+        if (guest_ != kNearest) set_host_rounding(kNearest);
+    }
+    ~RoundToNearest() {
+        if (guest_ != kNearest) set_host_rounding(guest_);
+    }
+    RoundToNearest(const RoundToNearest&) = delete;
+    RoundToNearest& operator=(const RoundToNearest&) = delete;
+
+private:
+    unsigned guest_;
+};
+
 // Only register arithmetic is admitted here. MSR[FP] is guarded at block entry,
 // so the selected handlers cannot trap or access the bus across a native frame.
 std::uint64_t arithmetic(jit::Context* ctx, std::uint64_t op, std::uint64_t word, std::uint64_t) noexcept {
     auto& cpu = *static_cast<Gekko*>(ctx->user);
     settle_fprf(cpu.state());
+    const RoundToNearest rounding(cpu.state());
     reinterpret_cast<GekkoOp>(op)(cpu, static_cast<std::uint32_t>(word));
     return 0;
 }
@@ -86,8 +113,14 @@ std::uint64_t leading_zeros(jit::Context*, std::uint64_t value, std::uint64_t, s
 }
 
 std::uint64_t quantized_transfer(jit::Context* ctx, std::uint64_t word, std::uint64_t page, std::uint64_t) noexcept {
+    const RoundToNearest rounding(static_cast<Gekko*>(ctx->user)->state());
     return !GekkoOps::try_psq(*static_cast<Gekko*>(ctx->user), static_cast<std::uint32_t>(word),
                               ctx->ram, static_cast<std::uint32_t>(page), ctx->scratchpad);
+}
+
+// Context::far_ram, at an offset from 0x80000000: what the pages or another BAT map.
+std::uint8_t* far_ram(jit::Context* ctx, std::uint32_t at, std::uint32_t bytes, std::uint32_t store) noexcept {
+    return GekkoOps::far_ram(*static_cast<Gekko*>(ctx->user), at + 0x80000000u, bytes, store != 0, ctx->ram, ctx->ram_size);
 }
 
 // dcbz and dcbz_l at an offset from 0x80000000. Gives 0 if that is the interpreter's.
@@ -228,6 +261,14 @@ public:
                 store(offsetof(GekkoState, cr), ir_.binary(Op::Or, keep, ir_.binary(Op::Shl, bit, imm(shift))));
                 return true;
             }
+            if (xo10(word) == 0) { // mcrf
+                const auto cr = load(offsetof(GekkoState, cr));
+                const auto field = ir_.binary(Op::And, ir_.binary(Op::Shr, cr, imm(static_cast<std::uint32_t>(28 - 4 * crfs(word)))), imm(15));
+                const auto shift = static_cast<std::uint32_t>(28 - 4 * crfd(word));
+                const auto keep = ir_.binary(Op::And, cr, imm(~(0xFu << shift)));
+                store(offsetof(GekkoState, cr), ir_.binary(Op::Or, keep, ir_.binary(Op::Shl, field, imm(shift))));
+                return true;
+            }
             if (xo10(word) != 16 && (xo10(word) != 528 || (rd(word) & 4) == 0)) return false;
             branch(word, offset, true);
             return true;
@@ -359,10 +400,7 @@ private:
             return true;
         }
         if (!rc(word) && inline_float(f, a)) {
-            if (!anywhere_) {
-                requirements_ |= kNeedsNearest;  // checked once, as the block is entered
-                f.check_mode = false;
-            }
+            f.check_mode = false;  // execute() has the host round in the guest's mode
             ir_.float_math(f);
             return true;
         }
@@ -467,7 +505,7 @@ private:
         if (indexed) base = ir_.binary(Op::Add, base, gpr(rb(word)));
         const auto addr = ir_.add_offset(base, (indexed ? 0u : displacement) - 0x80000000u);
         const auto fallback = add_exit(offset, pc_delta(offset));
-        jit::AccessCheck check{.scratchpad = kScratchpadWindow, .scratchpad_size = Memory::kLockedCacheSize};
+        jit::AccessCheck check{.scratchpad = kScratchpadWindow, .scratchpad_size = Memory::kLockedCacheSize, .far = true};
         // Paired floats often start at a 4-byte boundary. The host loads the pair
         // unaligned, but both halves must fit in the guarded RAM range.
         const auto alignment = paired || multiple ? 4u : bytes;
@@ -572,6 +610,14 @@ private:
         case 339: // mfspr
         case 467: { // mtspr
             const auto reg = spr_number(word);
+            // The other GQRs are read at each transfer, but GQR0 chooses what execute() may enter.
+            if (reg > spr::kGqr0 && reg < spr::kGqr0 + 8) {
+                requirements_ |= kSupervisor;
+                const auto gqr = static_cast<std::uint32_t>(offsetof(GekkoState, gqr)) + 4u * static_cast<std::uint32_t>(reg - spr::kGqr0);
+                if (xo10(word) == 339) store_gpr(rd(word), load(gqr));
+                else store(gqr, gpr(rd(word)));
+                return true;
+            }
             if (reg != spr::kLr && reg != spr::kCtr) return false;
             constexpr std::uint32_t lr = offsetof(GekkoState, lr), ctr = offsetof(GekkoState, ctr);
             const auto field = reg == spr::kLr ? lr : ctr;
@@ -618,6 +664,14 @@ private:
             produce(rd(word), ir_.binary(xo10(word) == 11 ? Op::MulHiU : Op::MulHiS, gpr(ra(word)), gpr(rb(word))),
                     rc(word));
             return true;
+        case 144: { // mtcrf
+            std::uint32_t mask = 0;
+            for (int field = 0; field < 8; ++field)
+                if (word >> (19 - field) & 1) mask |= 0xF0000000u >> (4 * field);
+            const auto kept = ir_.binary(Op::And, load(offsetof(GekkoState, cr)), imm(~mask));
+            store(offsetof(GekkoState, cr), ir_.binary(Op::Or, kept, ir_.binary(Op::And, gpr(rd(word)), imm(mask))));
+            return true;
+        }
         case 19: // mfcr
             store_gpr(rd(word), load(offsetof(GekkoState, cr)));
             return true;
@@ -784,6 +838,7 @@ GekkoJit::GekkoJit(std::span<std::uint8_t> ram, std::uint32_t min_words, bool tr
     std::ranges::fill(visits_, static_cast<std::uint8_t>(kThreshold - 48));
     chain_->owner = this;
     chain_->context.fill_gather = fill_gather;
+    chain_->context.far_ram = far_ram;
     chain_->context.ram = ram.data();
     chain_->context.ram_size = static_cast<std::uint32_t>(ram.size());
 }
@@ -972,6 +1027,7 @@ std::uint64_t GekkoJit::system_call(jit::Context* ctx, std::uint64_t pc, std::ui
 // The store that completes a burst of the write-gather pipe, and with it the CP's work.
 std::uint32_t GekkoJit::fill_gather(jit::Context* ctx, std::uint64_t value, std::uint32_t bytes) noexcept {
     auto& cpu = *static_cast<Gekko*>(ctx->user);
+    const RoundToNearest rounding(cpu.state());
     try {
         cpu.bus().store_gathered(value, bytes);
     } catch (...) {
@@ -1012,7 +1068,7 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
     auto& state = cpu.state();
     if (interrupted(state)) return 0;
 
-    // Native blocks cannot change translation, GQRs, interrupt masks or device state.
+    // Native blocks cannot change translation, GQR0, the rounding mode or device state.
     // Keep these guards for the entire chain.
     const bool cached_code = (state.msr & Gekko::kMsrIr) && maps_fast_ram(state.ibat);
     const auto full_ram = maps_upper_ram(state.dbat) ? kFullRam : 0u;
@@ -1021,10 +1077,10 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
     if (!(state.msr & Gekko::kMsrFp)) unavailable |= kNeedsFp;
     if (!(state.hid2 & Gekko::kHid2Lsqe)) unavailable |= kNeedsLsqe;
     if (state.msr & Gekko::kMsrPr) unavailable |= kSupervisor;
-    if (state.fpscr & Gekko::kFpscrRn) unavailable |= kNeedsNearest;
     // GQR0 is the only inlined format. Other GQRs use checked transfers.
     if (state.gqr[0] & 0x70000u) unavailable |= 1u << 8;
     if (state.gqr[0] & 7u) unavailable |= 1u << 16;
+    const auto rounding = kHostRounding[state.fpscr & Gekko::kFpscrRn];  // nothing native changes it
     auto& chain = *chain_;
     chain.context.guest = reinterpret_cast<std::uint8_t*>(&state);
     chain.context.user = &cpu;
@@ -1098,7 +1154,9 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
             const auto left = static_cast<std::int32_t>(limit - total);
             chain.left = left;
             chain.current = numbers_[physical >> 2];
+            if (rounding != kNearest) set_host_rounding(rounding);
             result = dispatcher_.enter(chain_);
+            if (rounding != kNearest) set_host_rounding(kNearest);
             if (chain.left != left) {
                 total = limit - static_cast<std::uint32_t>(chain.left);
                 last = chain.last;
@@ -1106,7 +1164,9 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
         } else {
             if (total && current && fast) ++linked_blocks_;
             chain.left = 0;
+            if (rounding != kNearest) set_host_rounding(rounding);
             result = t->fn(&chain.context);
+            if (rounding != kNearest) set_host_rounding(kNearest);
         }
         settle_fprf(state);
         if (result == kMissed) {

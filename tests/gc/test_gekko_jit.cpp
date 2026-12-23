@@ -685,6 +685,100 @@ TEST_CASE("Gekko JIT locked cache accesses, quantized values and dcbz match the 
 #endif
 }
 
+TEST_CASE("Gekko JIT accesses through pages and other BATs match the interpreter") {
+    if (!GekkoJit::available()) return;
+    const std::array code{
+        lwz(10, 0, 4), stw(10, 4, 5), sth(10, 10, 5), stb(10, 13, 5), stwu(10, 16, 6), lbz(11, 3, 4), lha(12, 6, 4),
+        lfs(1, 8, 4), lfd(2, 16, 4), stfs(1, 24, 5), stfd(2, 32, 5), psq_l(3, 40, 4, 0, 0), psq_st(3, 48, 5, 0, 0),
+        psq_l(4, 56, 4, 0, 5), psq_st(4, 64, 5, 1, 5), lwzu(13, 4, 7), b(4)};
+    constexpr std::uint32_t kTable = 0x00200000, kPages = 0x7E000000;
+    std::mt19937 random(11);
+    int whole = 0, stopped = 0;
+    for (int round = 0; round < 2000; ++round) {
+        static Memory ram, ref_ram;
+        static GekkoJit jit(ram.mem1(), 1, true);
+        ram.set_mem1_writes(jit.writes());
+        Gekko cpu(ram), ref(ref_ram);
+        const auto put = [&](std::uint32_t at, std::uint32_t value) {
+            ram.write32(at, value);
+            ref_ram.write32(at, value);
+        };
+        for (unsigned i = 0; i < code.size(); ++i) put(0x3000 + 4 * i, code[i]);
+        for (std::uint32_t at = 0x10000; at < 0x12000; at += 4) put(at, random());
+        for (std::uint32_t at = kTable; at < kTable + 0x10000; at += 0x40) put(at, 0);
+        // Four pages: two that can be written, one that cannot, and none.
+        for (std::uint32_t page = 0; page < 3; ++page) {
+            const std::uint32_t at = kTable + (((kPages >> 12 & 0xFFFF) + page) << 6 & 0xFFC0);
+            put(at, 0x80000000 | (kPages >> 22 & 0x3F));
+            put(at + 4, 0x10000 + (page % 2) * 0x1000 + (page == 2 ? 3 : 2));
+        }
+        map_link_ram(cpu);
+        cpu.set_msr(cpu.msr() | Gekko::kMsrFp);
+        cpu.set_fastmem(ram.mem1());
+        cpu.set_spr(spr::kSdr1, kTable);
+        cpu.set_spr(spr::kHid2, Gekko::kHid2Lsqe);
+        cpu.set_spr(spr::kDbat1u, 0xC0001FFF);
+        cpu.set_spr(spr::kDbat1l, 0x2A);
+        cpu.set_gqr(5, 0x04040404 + (random() % 4) * 0x00010001);
+        const auto place = [&](unsigned bad) -> std::uint32_t {
+            const std::uint32_t at = (random() % 0x3E0) * 4;
+            if (random() % 4 == 0) return 0xC0010000 + at;
+            const auto page = random() % 40 < bad ? 2 + random() % 2 : random() % 2;
+            return kPages + page * 0x1000 + at + (random() % 16 ? 0 : 1 + random() % 3);
+        };
+        cpu.set_gpr(4, place(2) & ~(round % 4 ? 7u : 0u));
+        cpu.set_gpr(5, place(2) & ~(round % 4 ? 7u : 0u));
+        cpu.set_gpr(6, place(2));
+        cpu.set_gpr(7, place(2));
+        cpu.set_fpscr(random() % 4);
+        cpu.set_pc(0x80003000);
+        ref.state() = cpu.state();
+        std::uint32_t last = 0;
+        const auto count = jit.run_chain(cpu, code.size(), last);
+        (count == code.size() ? whole : stopped)++;
+        for (std::uint32_t i = 0; i < count; ++i) ref.step();
+        REQUIRE(cpu.pc() == ref.pc());
+        REQUIRE(std::memcmp(&cpu.state().fpr, &ref.state().fpr, sizeof(cpu.state().fpr)) == 0);
+        REQUIRE(cpu.state().gpr == ref.state().gpr);
+        REQUIRE(std::ranges::equal(ram.mem1().subspan(0x10000, 0x2000), ref_ram.mem1().subspan(0x10000, 0x2000)));
+    }
+#if defined(_WIN64)
+    CHECK(whole > 1000);
+    CHECK(stopped > 50);
+#endif
+}
+
+TEST_CASE("Gekko JIT GQR moves and CR field moves match the interpreter") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    std::mt19937 random(3);
+    for (int round = 0; round < 200; ++round) {
+        const auto field = [&] { return static_cast<int>(random() % 8); };
+        const std::uint32_t mask = random() % 256;
+        const std::array code{mtspr(spr::kGqr0 + 1 + static_cast<int>(random() % 7), 3), mfspr(5, spr::kGqr0 + 1 + field() % 7),
+                              (31u << 26) | (4u << 21) | (mask << 12) | (144u << 1),  // mtcrf
+                              (19u << 26) | static_cast<std::uint32_t>(field()) << 23 | static_cast<std::uint32_t>(field()) << 18,  // mcrf
+                              mfcr(6), b(4)};
+        for (unsigned i = 0; i < code.size(); ++i) ram.write32(0x3000 + 4 * i, code[i]);
+        Gekko cpu(ram), ref(ram);
+        cpu.set_pc(0x3000);
+        for (int i = 3; i < 7; ++i) cpu.set_gpr(i, random());
+        for (int i = 0; i < 8; ++i) cpu.set_gqr(i, random());
+        cpu.set_cr(random());
+        ref.state() = cpu.state();
+        for (std::size_t i = 0; i < code.size(); ++i) ref.step();
+        REQUIRE(jit.run(cpu, 16) == code.size());
+        REQUIRE(cpu.state().gpr == ref.state().gpr);
+        REQUIRE(cpu.state().gqr == ref.state().gqr);
+        REQUIRE(cpu.cr() == ref.cr());
+        // GQR0 decides which blocks can run: that one is the interpreter's.
+        ram.write32(0x3000, mtspr(spr::kGqr0, 3));
+        cpu.set_pc(0x3000);
+        CHECK(jit.run(cpu, 16) == 0);
+    }
+}
+
 TEST_CASE("Gekko JIT interrupt switches, divisions and the SDK's system call match the interpreter") {
     if (!GekkoJit::available()) return;
     Memory ram;
@@ -1216,8 +1310,13 @@ TEST_CASE("Gekko JIT validates both BATs, word-aligned pairs and code page cross
     cpu.state().dbat[5] = 0x01000001;
     CHECK(jit.run(cpu, 2) == 0);
     cpu.state().dbat[5] = 0x01000002;
+    // DBAT1 comes first and maps the same address to 0.
     cpu.state().dbat[2] = 0x810000FF;
-    CHECK(jit.run(cpu, 2) == 0);
+    ram.write32(0x1000004, 0);
+    REQUIRE(jit.run(cpu, 2) == 2);
+    CHECK(ram.read32(4) == 0x3F800000);
+    CHECK(ram.read32(0x1000004) == 0);
+    cpu.set_pc(0x3000);
     cpu.state().dbat[2] = 0xC0001FFF;
     cpu.set_gpr(4, 0x817FFFFC);
     CHECK(jit.run(cpu, 2) == 0);

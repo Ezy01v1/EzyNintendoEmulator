@@ -251,7 +251,7 @@ private:
                 case Op::PackSingles: case Op::LoadGuest: case Op::StoreGuest: guest_ = true; break;
                 case Op::LoadRam: ram_ = true; break;
                 case Op::StoreRam: ram_ = true; ctx_ |= abi_.marks.generations != 0; break;
-                case Op::LoadChecked: ram_ = ctx_ = true; break;
+                case Op::LoadChecked: ram_ = ctx_ = true; calls_ |= block_.access_check(inst).far; break;
                 case Op::StoreChecked: ram_ = ctx_ = calls_ = true; break;
                 case Op::LoadContext: case Op::StoreContext: case Op::Barrier: ctx_ = true; break;
                 case Op::FloatMath: case Op::FloatOrder: guest_ = ctx_ = calls_ = true; break;
@@ -676,7 +676,8 @@ private:
         const auto at = use(inst.a, p);
         const auto v = use(inst.b, p);
         const auto miss = a_.new_label(), full = a_.new_label(), leave = a_.new_label(), done = a_.new_label();
-        const auto other = check.scratchpad_size ? a_.new_label() : leave, filled = a_.new_label();
+        const auto far = check.far ? a_.new_label() : leave;
+        const auto other = check.scratchpad_size ? a_.new_label() : far, filled = a_.new_label();
         guard(at.r32(), check.alignment, (check.limit - tail) & ~(check.alignment - 1), miss);
         if (const auto lines = abi_.marks.code_lines) {
             // Only a pair can reach a second line.
@@ -728,14 +729,34 @@ private:
         }
         if (check.scratchpad_size) {
             a_.bind(other);
-            reach_scratchpad(at, bytes, check, leave);
+            reach_scratchpad(at, bytes, check, far);
             a_.add(rdx, rax);
+            store_value(ptr(rdx), v, bytes);
+            a_.jmp(done);
+        }
+        if (check.far) {
+            a_.bind(far);
+            reach_far(at, bytes, true, leave);
+            a_.mov(rdx, rax);
             store_value(ptr(rdx), v, bytes);
             a_.jmp(done);
         }
         a_.section(current);
         jump_site(leave, static_cast<ExitId>(inst.imm));
         if (check.filled != kNoExit) jump_site(filled, check.filled);
+    }
+
+    // rax = where the access goes.
+    void reach_far(const x86::Gp& at, unsigned bytes, bool store, const Label& leave) {
+        begin_call();
+        a_.mov(x86::edx, at.r32());
+        a_.mov(x86::rcx, kCtx);
+        a_.mov(x86::r8d, bytes);
+        a_.mov(x86::r9d, store ? 1 : 0);
+        a_.call(x86::qword_ptr(kCtx, field(offsetof(Context, far_ram))));
+        end_call();
+        a_.test(x86::rax, x86::rax);
+        a_.jz(leave);
     }
 
     // rax = the scratchpad, edx = the offset in it.
@@ -761,17 +782,25 @@ private:
         guard(at.r32(), check.alignment, (check.limit - tail) & ~(check.alignment - 1), miss);
         load_value(d, x86::ptr(ram_base(), at), bytes);
         a_.bind(done);
-        if (!check.scratchpad_size) {
+        if (!check.scratchpad_size && !check.far) {
             jump_site(miss, static_cast<ExitId>(inst.imm));
             return;
         }
-        const auto leave = a_.new_label();
+        const auto leave = a_.new_label(), far = check.far ? a_.new_label() : leave;
         auto* current = a_.current_section();
         a_.section(cold_);
         a_.bind(miss);
-        reach_scratchpad(at, bytes, check, leave);
-        load_value(d, x86::ptr(x86::rax, x86::rdx), bytes);
-        a_.jmp(done);
+        if (check.scratchpad_size) {
+            reach_scratchpad(at, bytes, check, far);
+            load_value(d, x86::ptr(x86::rax, x86::rdx), bytes);
+            a_.jmp(done);
+        }
+        if (check.far) {
+            a_.bind(far);
+            reach_far(at, bytes, false, leave);
+            load_value(d, x86::ptr(x86::rax), bytes);
+            a_.jmp(done);
+        }
         a_.section(current);
         jump_site(leave, static_cast<ExitId>(inst.imm));
     }

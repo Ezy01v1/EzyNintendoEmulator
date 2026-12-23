@@ -209,6 +209,11 @@ public:
     [[nodiscard]] std::optional<std::uint32_t> translate_block(std::uint32_t ea, bool instruction, bool write) const;
     // tlbie: forgets the pages of the TLB set `ea` selects, on both sides.
     void invalidate_tlb(std::uint32_t ea);
+    // For native code: where a data access goes, through the TLB as the CPU's own, or nothing
+    // (and nothing changes) if it would raise an exception or stop the emulation.
+    [[nodiscard]] std::optional<std::uint32_t> try_data_address(std::uint32_t ea, bool write) noexcept;
+    // TLB misses since the start.
+    [[nodiscard]] std::uint64_t page_walks() const { return page_walks_; }
 
     [[nodiscard]] std::uint32_t gpr(int index) const { return s_.gpr[static_cast<std::size_t>(index)]; }
     void set_gpr(int index, std::uint32_t value) { s_.gpr[static_cast<std::size_t>(index)] = value; }
@@ -328,6 +333,7 @@ private:
     // As the CPU does it: through the TLB, setting R and C in the table.
     PageResult page_lookup(std::uint32_t ea, bool instruction, bool write, std::uint32_t& paddr);
     std::array<std::array<TlbSet, 64>, 2> tlb_{};  // data, instructions
+    std::uint64_t page_walks_ = 0;
     // A DMAL write with T set: moves lines between MEM1 and the locked cache (gekko.cpp).
     void locked_cache_dma();
 

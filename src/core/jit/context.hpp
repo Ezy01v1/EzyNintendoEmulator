@@ -48,6 +48,9 @@ struct Context {
     enum Fill : std::uint32_t { kFilled = 0, kNotFilled = 1, kFilledAndLeave = 2 };
     std::uint32_t (*fill_gather)(Context*, std::uint64_t value, std::uint32_t bytes) noexcept;
     std::uint8_t* scratchpad;            // a second, small RAM; nullptr: it cannot be reached now
+    // Where the RAM behind another address is, for `bytes` there, or nullptr: for a checked access
+    // out of the other reaches. For a store it has done what a store must (marks, code).
+    std::uint8_t* (*far_ram)(Context*, std::uint32_t paddr, std::uint32_t bytes, std::uint32_t store) noexcept;
     // The slow path the backend calls; noexcept, set by the front-end. No C++ exception may
     // cross a native frame. (A barrier's slow path is an exit, not a call: IrBuilder::barrier.)
     std::uint32_t (*code_write)(Context*, std::uint32_t paddr, std::uint32_t bytes) noexcept;  // 1 = compiled code changed

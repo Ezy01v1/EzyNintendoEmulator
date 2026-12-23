@@ -380,7 +380,7 @@ constexpr bool kHostIntegers = false;
 
 }  // namespace
 
-bool GekkoOps::try_psq(Gekko& cpu, std::uint32_t word, const std::uint8_t* ram,
+bool GekkoOps::try_psq(Gekko& cpu, std::uint32_t word, std::uint8_t* ram,
                        std::uint32_t code_page, std::uint8_t* locked_cache) noexcept {
     // FP and LSQE are guarded at native entry. Check the live type before
     // calling the shared conversions, which throw for reserved encodings.
@@ -397,8 +397,10 @@ bool GekkoOps::try_psq(Gekko& cpu, std::uint32_t word, const std::uint8_t* ram,
     auto* at = one ? direct<std::uint32_t>(cpu, ea) : direct<std::uint64_t>(cpu, ea);
     const bool in_ram = at != nullptr;
     if (!in_ram) {
-        if (!locked_cache || ea - Memory::kLockedCacheBase > Memory::kLockedCacheSize - reach) return false;
-        at = locked_cache + (ea - Memory::kLockedCacheBase);
+        if (locked_cache && ea - Memory::kLockedCacheBase <= Memory::kLockedCacheSize - reach)
+            at = locked_cache + (ea - Memory::kLockedCacheBase);
+        else if ((at = far_ram(cpu, ea, reach, store, ram, cpu.data_ram_.size())) == nullptr)
+            return false;
     } else if (store && offset < code_page + 4096u && offset + reach > code_page) {
         return false;
     }

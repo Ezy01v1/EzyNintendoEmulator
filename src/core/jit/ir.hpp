@@ -63,6 +63,7 @@ struct AccessCheck {
     // Without it such a store is not done.
     ExitId filled = kNoExit;
     std::uint32_t scratchpad = 0, scratchpad_size = 0;
+    bool far = false;  // after those, what Context::far_ram finds
 };
 
 // One IR instruction. Operands and the result are value ids.

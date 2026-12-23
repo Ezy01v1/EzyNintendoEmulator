@@ -98,13 +98,14 @@ void GameCube::draw_now(std::span<const gx::PrimitiveRange> ranges, std::vector<
         return work();
     };
     auto clip = measure(&gx::Profile::transform, [&] { return gx::transform(gx_.state(), vertices); });
-    const auto triangles = measure(&gx::Profile::assemble, [&] {
+    auto triangles = measure(&gx::Profile::assemble, [&] {
         std::vector<gx::PrimitiveRange> parts(ranges.begin(), ranges.end());
         if (gx::widen(gx::line_style(gx_.state()), parts, clip)) cull = gx::CullMode::None;
         return gx::assemble_batch(parts, clip, cull);
     });
     if (triangles.empty()) return;
     const auto draw = prepare_draw();
+    gx::stretch_depth(draw, triangles);
     measure(&gx::Profile::draw, [&] { backend_->draw(draw, triangles); });
 }
 

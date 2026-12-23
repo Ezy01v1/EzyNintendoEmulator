@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "gc/gx/draw_state.hpp"
 #include "gc/gx/primitives.hpp"
 #include "gc/gx/transform.hpp"
 #include "gc/gx/vertex_loader.hpp"
@@ -94,6 +95,7 @@ class DrawQueue {
                 {
                     ScopedTimer timer(backend_.profile, &Profile::transform);
                     clip = transform(job.xf, vertices, std::move(clip));
+                    stretch_depth(job.draw, clip);
                 }
                 ScopedTimer timer(backend_.profile, &Profile::assemble);
                 const auto cull = widen(job.draw.lines, ranges, clip) ? CullMode::None : job.cull;
@@ -154,6 +156,7 @@ class DrawQueue {
                     {
                         ScopedTimer timer(backend_.profile, &Profile::transform);
                         clip = transform(job.xf, job.vertices, std::move(clip));
+                        stretch_depth(job.draw, clip);
                     }
                     {
                         ScopedTimer timer(backend_.profile, &Profile::assemble);

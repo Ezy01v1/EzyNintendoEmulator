@@ -247,6 +247,7 @@ Gekko::PageResult Gekko::page_lookup(std::uint32_t ea, bool instruction, bool wr
     while (way < 2 && set.ways[way].tag != tag) ++way;
     if (way == 2) {
         TlbEntry found;
+        ++page_walks_;
         if (!find_page(tag, found)) return PageResult::Miss;
         way = set.oldest;
         set.ways[way] = found;
@@ -267,6 +268,19 @@ Gekko::PageResult Gekko::page_lookup(std::uint32_t ea, bool instruction, bool wr
 
 void Gekko::invalidate_tlb(std::uint32_t ea) {
     for (auto& side : tlb_) side[(ea >> 12) & 63] = {};
+}
+
+std::optional<std::uint32_t> Gekko::try_data_address(std::uint32_t ea, bool write) noexcept {
+    if ((s_.msr & kMsrDr) == 0) return ea;
+    std::uint32_t paddr = 0;
+    const BatResult block = bat_lookup(s_.dbat, (s_.msr & kMsrPr) != 0, ea, write, paddr);
+    if (block == BatResult::Hit) return paddr;
+    if (block == BatResult::Protection) return std::nullopt;
+    try {
+        if (page_lookup(ea, false, write, paddr) == PageResult::Hit) return paddr;
+    } catch (const BusError&) {  // a table outside the memory
+    }
+    return std::nullopt;
 }
 
 std::uint32_t Gekko::data_address(std::uint32_t ea, bool write) {

@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <vector>
 
 #include "gc/gx/draw_state.hpp"
@@ -216,14 +217,27 @@ TEST_CASE("draw state: viewport, scissor with offset, depth range and ZMODE") {
         CHECK(gx::draw_state(s).viewport.min_depth == doctest::Approx(8388607.0 / 16777215.0));
         CHECK(gx::draw_state(s).viewport.max_depth == 1);
     }
-    SUBCASE("the SDK's 2^24 range is clamped; a wider one throws") {
+    SUBCASE("the SDK's 2^24 range is clamped; a wider one moves the vertices") {
         xff(s, 0x101C, {16777216, 662, 606, 16777216});  // MKDD's zRange = farZ = 2^24
         auto d = gx::draw_state(s);
         CHECK(d.viewport.min_depth == 0);
         CHECK(d.viewport.max_depth == 1);
-        xff(s, 0x101C, {33554432});
-        CHECK_THROWS_AS(gx::draw_state(s), gx::GxError);
-        xff(s, 0x101C, {16777216, 662, 606, 16777218});
+        CHECK(d.depth_scale == 1);
+        // Twice the buffer's range, half of it below 0: z / w of 0.5 is depth 0, 1 is the end.
+        xff(s, 0x101C, {33554430, 662, 606, 16777215});
+        d = gx::draw_state(s);
+        CHECK(d.viewport.min_depth == 0);
+        CHECK(d.viewport.max_depth == 1);
+        std::vector<gx::ClipVertex> v(3);
+        for (int i = 0; i < 3; ++i) {
+            v[static_cast<std::size_t>(i)].pos[2] = static_cast<float>(i);
+            v[static_cast<std::size_t>(i)].pos[3] = 2;
+        }
+        gx::stretch_depth(d, v);
+        CHECK(v[0].pos[2] == doctest::Approx(-2));
+        CHECK(v[1].pos[2] == doctest::Approx(0));
+        CHECK(v[2].pos[2] == doctest::Approx(2));
+        xff(s, 0x101C, {std::numeric_limits<float>::infinity()});
         CHECK_THROWS_AS(gx::draw_state(s), gx::GxError);
     }
     SUBCASE("ZMODE") {

@@ -140,6 +140,9 @@ struct LineStyle {
 // (the stages' texmap); a stage that samples needs its texture bound.
 struct DrawState {
     DrawViewport viewport;
+    // If the depth range is wider than the buffer's, the viewport's is all of it and the
+    // vertices are moved instead (gx::stretch_depth): z' = scale * z + offset * w.
+    float depth_scale = 1, depth_offset = 0;
     LineStyle lines;
     Rect scissor{0, 0, kEfbWidth, kEfbHeight};
     DepthState depth;
