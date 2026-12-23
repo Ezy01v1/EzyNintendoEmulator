@@ -165,19 +165,36 @@ void IrBuilder::store_ram(Value paddr, Value value, unsigned bytes) {
     push({.op = Op::StoreRam, .type = type, .aux = static_cast<std::uint8_t>(bytes), .a = paddr.id, .b = value.id});
 }
 
-void IrBuilder::store_checked(Value paddr, Value value, unsigned bytes, const StoreCheck& check, ExitId slow) {
-    check_exit(slow);
+// Gives the instruction's imm.
+std::uint64_t IrBuilder::add_check(Value paddr, unsigned bytes, const AccessCheck& check, ExitId slow) {
     if (region_ != kBody) fail("jit IR: an exit region cannot jump");
     if (use(paddr) != Type::I32) fail("jit IR: a physical address is I32");
+    check_bytes(Type::I64, check.alignment);
+    if (check.alignment > bytes || check.limit < bytes || (check.scratchpad_size && check.scratchpad_size < bytes))
+        fail("jit IR: invalid access check");
+    for (const auto exit : {slow, check.filled}) {
+        if (exit == kNoExit && exit != slow) continue;
+        check_exit(exit);
+        auto& info = exits_[exit];
+        info.first_jump = std::min(info.first_jump, static_cast<std::uint32_t>(body_.size()));
+    }
+    checks_.push_back(check);
+    return (std::uint64_t{checks_.size() - 1} << 32) | slow;
+}
+
+Value IrBuilder::load_checked(Type type, Value paddr, unsigned bytes, const AccessCheck& check, ExitId slow) {
+    check_bytes(integer(type), bytes);
+    if (check.filled != kNoExit) fail("jit IR: a load fills no port");
+    const auto imm = add_check(paddr, bytes, check, slow);
+    return define({.op = Op::LoadChecked, .type = type, .aux = static_cast<std::uint8_t>(bytes), .a = paddr.id, .imm = imm});
+}
+
+void IrBuilder::store_checked(Value paddr, Value value, unsigned bytes, const AccessCheck& check, ExitId slow) {
     const auto type = use(value);
     check_bytes(type, bytes);
-    check_bytes(Type::I64, check.alignment);
-    if (check.alignment > bytes || check.limit < bytes) fail("jit IR: invalid store check");
-    auto& info = exits_[slow];
-    info.first_jump = std::min(info.first_jump, static_cast<std::uint32_t>(body_.size()));
-    checks_.push_back(check);
+    const auto imm = add_check(paddr, bytes, check, slow);
     push({.op = Op::StoreChecked, .type = type, .aux = static_cast<std::uint8_t>(bytes), .a = paddr.id, .b = value.id,
-          .imm = (std::uint64_t{checks_.size() - 1} << 32) | slow});
+          .imm = imm});
 }
 
 void IrBuilder::barrier(Value paddr, unsigned bytes, bool write, ExitId slow) {

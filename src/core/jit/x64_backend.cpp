@@ -251,7 +251,8 @@ private:
                 case Op::PackSingles: case Op::LoadGuest: case Op::StoreGuest: guest_ = true; break;
                 case Op::LoadRam: ram_ = true; break;
                 case Op::StoreRam: ram_ = true; ctx_ |= abi_.marks.generations != 0; break;
-                case Op::StoreChecked: ram_ = ctx_ = true; break;
+                case Op::LoadChecked: ram_ = ctx_ = true; break;
+                case Op::StoreChecked: ram_ = ctx_ = calls_ = true; break;
                 case Op::LoadContext: case Op::StoreContext: case Op::Barrier: ctx_ = true; break;
                 case Op::FloatMath: case Op::FloatOrder: guest_ = ctx_ = calls_ = true; break;
                 case Op::NoteRamWrite: case Op::Call: ctx_ = calls_ = true; break;
@@ -529,6 +530,7 @@ private:
                 return true;
             }
             case Op::LoadRam: load_ram(inst, p); return true;
+            case Op::LoadChecked: load_checked(inst, p); return true;
             case Op::StoreRam: store_ram(inst, p); return true;
             case Op::StoreChecked: store_checked(inst, p); return true;
             case Op::Barrier: barrier(inst, p); return true;
@@ -669,11 +671,12 @@ private:
 
     void store_checked(const Inst& inst, std::uint32_t p) {
         using namespace x86;
-        const auto& check = block_.store_check(inst);
+        const auto& check = block_.access_check(inst);
         const std::uint32_t bytes = inst.aux, tail = bytes - check.alignment;
         const auto at = use(inst.a, p);
         const auto v = use(inst.b, p);
         const auto miss = a_.new_label(), full = a_.new_label(), leave = a_.new_label(), done = a_.new_label();
+        const auto other = check.scratchpad_size ? a_.new_label() : leave, filled = a_.new_label();
         guard(at.r32(), check.alignment, (check.limit - tail) & ~(check.alignment - 1), miss);
         if (const auto lines = abi_.marks.code_lines) {
             // Only a pair can reach a second line.
@@ -693,7 +696,7 @@ private:
         a_.bind(miss);
         a_.lea(edx, ptr(at.r64(), static_cast<std::int32_t>(0u - check.gather)));
         a_.cmp(edx, Imm(kPage - static_cast<std::int32_t>(bytes)));
-        a_.ja(leave);
+        a_.ja(other);
         a_.mov(rax, qword_ptr(kCtx, field(offsetof(Context, gather))));
         a_.test(rax, rax);
         a_.jz(leave);
@@ -707,8 +710,68 @@ private:
         a_.inc(qword_ptr(kCtx, field(offsetof(Context, gathered))));
         a_.jmp(done);
         a_.bind(full);
-        a_.mov(dword_ptr(kCtx, field(offsetof(Context, gather_full))), 1);
-        a_.jmp(leave);
+        if (check.filled == kNoExit) {
+            a_.mov(dword_ptr(kCtx, field(offsetof(Context, gather_full))), 1);
+            a_.jmp(leave);
+        } else {
+            begin_call();
+            a_.mov(rdx, v);
+            a_.mov(rcx, kCtx);
+            a_.mov(r8d, bytes);
+            a_.call(qword_ptr(kCtx, field(offsetof(Context, fill_gather))));
+            end_call();
+            static_assert(Context::kFilled == 0 && Context::kNotFilled == 1);
+            a_.cmp(eax, Imm(Context::kNotFilled));
+            a_.jb(done);
+            a_.je(leave);
+            a_.jmp(filled);
+        }
+        if (check.scratchpad_size) {
+            a_.bind(other);
+            reach_scratchpad(at, bytes, check, leave);
+            a_.add(rdx, rax);
+            store_value(ptr(rdx), v, bytes);
+            a_.jmp(done);
+        }
+        a_.section(current);
+        jump_site(leave, static_cast<ExitId>(inst.imm));
+        if (check.filled != kNoExit) jump_site(filled, check.filled);
+    }
+
+    // rax = the scratchpad, edx = the offset in it.
+    void reach_scratchpad(const x86::Gp& at, unsigned bytes, const AccessCheck& check, const Label& leave) {
+        a_.lea(x86::edx, x86::ptr(at.r64(), static_cast<std::int32_t>(0u - check.scratchpad)));
+        a_.cmp(x86::edx, Imm(check.scratchpad_size - bytes));
+        a_.ja(leave);
+        if (check.alignment > 1) {
+            a_.test(x86::edx, Imm(check.alignment - 1));
+            a_.jnz(leave);
+        }
+        a_.mov(x86::rax, x86::qword_ptr(kCtx, field(offsetof(Context, scratchpad))));
+        a_.test(x86::rax, x86::rax);
+        a_.jz(leave);
+    }
+
+    void load_checked(const Inst& inst, std::uint32_t p) {
+        const auto& check = block_.access_check(inst);
+        const std::uint32_t bytes = inst.aux, tail = bytes - check.alignment;
+        const auto at = use(inst.a, p);
+        const auto d = def(inst, p);
+        const auto miss = a_.new_label(), done = a_.new_label();
+        guard(at.r32(), check.alignment, (check.limit - tail) & ~(check.alignment - 1), miss);
+        load_value(d, x86::ptr(ram_base(), at), bytes);
+        a_.bind(done);
+        if (!check.scratchpad_size) {
+            jump_site(miss, static_cast<ExitId>(inst.imm));
+            return;
+        }
+        const auto leave = a_.new_label();
+        auto* current = a_.current_section();
+        a_.section(cold_);
+        a_.bind(miss);
+        reach_scratchpad(at, bytes, check, leave);
+        load_value(d, x86::ptr(x86::rax, x86::rdx), bytes);
+        a_.jmp(done);
         a_.section(current);
         jump_site(leave, static_cast<ExitId>(inst.imm));
     }
@@ -747,23 +810,29 @@ private:
     void load_ram(const Inst& inst, std::uint32_t p) {
         const auto at = use(inst.a, p);
         const auto d = def(inst, p);
-        if (movbe_ && inst.aux >= 4) {
-            if (inst.aux == 4) a_.movbe(d.r32(), x86::dword_ptr(ram_base(), at));
-            else a_.movbe(d.r64(), x86::qword_ptr(ram_base(), at));
+        load_value(d, x86::ptr(ram_base(), at), inst.aux);
+    }
+
+    // Big-endian, zero-extended.
+    void load_value(const x86::Gp& d, x86::Mem from, unsigned bytes) {
+        from.set_size(bytes);
+        if (movbe_ && bytes >= 4) {
+            if (bytes == 4) a_.movbe(d.r32(), from);
+            else a_.movbe(d.r64(), from);
             return;
         }
-        switch (inst.aux) {
-            case 1: a_.movzx(d.r32(), x86::byte_ptr(ram_base(), at)); break;
+        switch (bytes) {
+            case 1: a_.movzx(d.r32(), from); break;
             case 2:
-                a_.movzx(d.r32(), x86::word_ptr(ram_base(), at));
+                a_.movzx(d.r32(), from);
                 a_.ror(d.r16(), 8);
                 break;
             case 4:
-                a_.mov(d.r32(), x86::dword_ptr(ram_base(), at));
+                a_.mov(d.r32(), from);
                 a_.bswap(d.r32());
                 break;
             default:
-                a_.mov(d.r64(), x86::qword_ptr(ram_base(), at));
+                a_.mov(d.r64(), from);
                 a_.bswap(d.r64());
                 break;
         }
@@ -965,18 +1034,27 @@ private:
         a_.section(current);
     }
 
-    // Calls the helper of an operation with an inline fast path. No allocated register changes.
-    void call_slow(const FloatOp& f) {
+    // Around a call from the middle of an operation: no allocated register changes. calls_ keeps
+    // the stack aligned.
+    void begin_call() {
         for (const auto& reg : {x86::r8, x86::r9, x86::r10, x86::r11}) a_.push(reg);
         a_.sub(x86::rsp, kShadowSpace);
+    }
+    void end_call() {
+        a_.add(x86::rsp, kShadowSpace);
+        for (const auto& reg : {x86::r11, x86::r10, x86::r9, x86::r8}) a_.pop(reg);
+    }
+
+    // Calls the helper of an operation with an inline fast path.
+    void call_slow(const FloatOp& f) {
+        begin_call();
         a_.mov(x86::rcx, kCtx);
         a_.mov(x86::rdx, Imm(f.arg0));
         a_.mov(x86::r8, Imm(f.arg1));
         a_.xor_(x86::r9d, x86::r9d);
         a_.mov(x86::rax, Imm(reinterpret_cast<std::uintptr_t>(f.slow)));
         a_.call(x86::rax);
-        a_.add(x86::rsp, kShadowSpace);
-        for (const auto& reg : {x86::r11, x86::r10, x86::r9, x86::r8}) a_.pop(reg);
+        end_call();
     }
 
     void float_math(const FloatOp& f) {

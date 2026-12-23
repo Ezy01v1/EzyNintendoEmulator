@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <memory>
 #include <span>
 #include <unordered_map>
@@ -13,6 +14,7 @@
 namespace ezy::gc {
 
 class Gekko;
+struct GekkoState;
 
 // Compiles integer and floating-point code, guarded MEM1 accesses and branches. The caller supplies the
 // cycle limit before an event or interrupt can be observed. Zero means to interpret one step.
@@ -45,9 +47,11 @@ public:
     [[nodiscard]] std::uint64_t compiled() const { return compiled_; }
     [[nodiscard]] std::uint64_t compile_ns() const { return compile_ns_; }
 
-    // The last run ended at a store that completes a burst of the write-gather pipe: only the
-    // interpreter can run that one.
+    // The last run ended at a store that completes a burst of the write-gather pipe and only the
+    // interpreter can run.
     [[nodiscard]] bool interpret_next() const { return interpret_next_; }
+    // Throws what a device threw during the last run, at the store in cpu.pc().
+    void check(const Gekko& cpu);
 
     // Run consecutive hot blocks without tracing. last receives the final instruction PC.
     [[nodiscard]] std::uint32_t run_chain(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last);
@@ -79,6 +83,7 @@ private:
         std::uint32_t blocked;  // requirements that do not hold now
         std::uint32_t last;     // the last instruction before the latest link
         std::uint32_t current;  // number of the block entered; at an exit without a link, of the one that left
+        GekkoJit* owner;
     };
     struct Dispatcher {
         std::uint32_t (*enter)(Chain*) noexcept = nullptr;
@@ -87,6 +92,8 @@ private:
     static constexpr std::uint32_t kMissed = 127;  // no exit retires so many instructions
     static Dispatcher make_dispatcher(std::int32_t targets);
 
+    static std::uint32_t fill_gather(jit::Context* ctx, std::uint64_t value, std::uint32_t bytes) noexcept;
+    [[nodiscard]] static bool interrupted(const GekkoState& state);
     std::uint32_t execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last, bool trace);
     const jit::Block& compile(std::uint32_t physical, std::uint32_t key, std::uint32_t number);
     [[nodiscard]] bool same_code(const Translation& t) const;
@@ -129,6 +136,7 @@ private:
     std::uint64_t compiled_ = 0, compile_ns_ = 0;
     std::uint64_t entries_ = 0, linked_blocks_ = 0;
     bool interpret_next_ = false;
+    std::exception_ptr failure_;
 };
 
 }  // namespace ezy::gc

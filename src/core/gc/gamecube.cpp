@@ -269,10 +269,12 @@ std::uint32_t GameCube::run_jit_block(std::uint32_t& last) {
             record_pc(last);
         }
     }
-    if (count == 0) return 0;
-    jit_instructions_ += count;
-    instructions_ += count;
-    retire(count);
+    if (count != 0) {
+        jit_instructions_ += count;
+        instructions_ += count;
+        retire(count);
+    }
+    cpu_jit_->check(cpu_);
     return count;
 }
 

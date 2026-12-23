@@ -62,6 +62,7 @@ public:
     void write32(std::uint32_t paddr, std::uint32_t value) override;
     void write64(std::uint32_t paddr, std::uint64_t value) override;
     void set_locked_cache_enabled(bool enabled) override { locked_cache_enabled_ = enabled; }
+    std::uint8_t* locked_cache() noexcept override { return locked_cache_enabled_ ? locked_cache_.data() : nullptr; }
     [[nodiscard]] bool locked_cache_enabled() const { return locked_cache_enabled_; }
 
 private:

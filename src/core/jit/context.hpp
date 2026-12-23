@@ -23,7 +23,7 @@ struct PageBarrierView {
 static_assert(sizeof(std::atomic<bool>) == 1 && std::atomic<bool>::is_always_lock_free);
 
 // A device port that collects the bytes stored to it, in memory order. Filling it is the
-// device's work, so native code leaves the store that would do it to the front-end.
+// device's work: Context::fill_gather.
 struct GatherBuffer {
     static constexpr std::uint32_t kSize = 32;
     std::uint32_t count = 0;
@@ -44,6 +44,10 @@ struct Context {
     GatherBuffer* gather;                // nullptr: the port cannot be reached now
     std::uint64_t gathered;              // stores native code put there
     std::uint32_t gather_full;           // set to 1 by an exit at a store that would fill it
+    // Does the store that fills the port: the low `bytes` of value. Set whenever gather is.
+    enum Fill : std::uint32_t { kFilled = 0, kNotFilled = 1, kFilledAndLeave = 2 };
+    std::uint32_t (*fill_gather)(Context*, std::uint64_t value, std::uint32_t bytes) noexcept;
+    std::uint8_t* scratchpad;            // a second, small RAM; nullptr: it cannot be reached now
     // The slow path the backend calls; noexcept, set by the front-end. No C++ exception may
     // cross a native frame. (A barrier's slow path is an exit, not a call: IrBuilder::barrier.)
     std::uint32_t (*code_write)(Context*, std::uint32_t paddr, std::uint32_t bytes) noexcept;  // 1 = compiled code changed

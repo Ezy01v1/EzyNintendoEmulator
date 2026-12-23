@@ -17,7 +17,7 @@ enum class Op : std::uint8_t {
     Add, Sub, And, Or, Xor, Nor, Shl, Shr, Sar, Rol, Mul, MulHiS, MulHiU,
     Sext8, Sext16, Sext32, Zext32, Trunc,           // to the result type
     Compare, OrderBits, Select, OverflowAdd, OverflowSub, CarryAdd,
-    AddOffset, GuardRam, LoadRam, StoreRam, StoreChecked, Barrier, NoteRamWrite, Call,
+    AddOffset, GuardRam, LoadRam, LoadChecked, StoreRam, StoreChecked, Barrier, NoteRamWrite, Call,
     WidenSingles, PackSingles, FloatMath, FloatOrder, ExitIf, Exit,
 };
 
@@ -26,6 +26,7 @@ enum class SingleStore : std::uint8_t { Scalar, First, Pair };
 
 struct Value { std::uint32_t id = ~0U; };
 using ExitId = std::uint32_t;
+inline constexpr ExitId kNoExit = ~0U;
 using Helper = std::uint64_t (*)(Context*, std::uint64_t, std::uint64_t, std::uint64_t) noexcept;
 
 // PowerPC arithmetic on guest registers, two doubles each, at these guest offsets: d = a + b,
@@ -51,12 +52,17 @@ struct FloatOp {
 };
 [[nodiscard]] bool host_has_fma();
 
-// What a checked store may reach: aligned addresses in [0, limit) without compiled code
-// (WriteMarks::code_lines), and Context::gather through the 4 KiB window at `gather`.
-struct StoreCheck {
+// What a checked access may reach, always at an aligned address: RAM in [0, limit), for a store
+// without compiled code (WriteMarks::code_lines); Context::scratchpad, `scratchpad_size` bytes
+// at `scratchpad`; and for a store Context::gather, through the 4 KiB window at `gather`.
+struct AccessCheck {
     unsigned alignment = 1;
     std::uint32_t limit = 0;     // the whole access must fit below it
     std::uint32_t gather = 0;
+    // Where to leave after a store that filled the port, if Context::fill_gather asks for it.
+    // Without it such a store is not done.
+    ExitId filled = kNoExit;
+    std::uint32_t scratchpad = 0, scratchpad_size = 0;
 };
 
 // One IR instruction. Operands and the result are value ids.
@@ -68,7 +74,7 @@ struct Inst {
     std::uint32_t result = kNone;
     std::uint32_t a = kNone, b = kNone, c = kNone;
     std::uint64_t imm = 0;       // constant, guest offset, Helper address, ExitId, Barrier flags, FloatOp index
-    // StoreChecked::imm: low 32 bits = slow exit, high 32 bits = StoreCheck index.
+    // LoadChecked, StoreChecked::imm: low 32 bits = slow exit, high 32 bits = AccessCheck index.
     // GuardRam::imm: low 32 bits = slow exit, high 32 bits = exclusive aligned bound.
     // Barrier::imm: bit 0 = write; bits 32-63 = the exit its slow path takes.
     static constexpr unsigned kBarrierExitShift = 32;
@@ -85,7 +91,7 @@ public:
     [[nodiscard]] std::size_t value_count() const { return types_.size(); }
     [[nodiscard]] Type type_of(std::uint32_t value) const { return types_[value]; }
     [[nodiscard]] const FloatOp& float_op(const Inst& inst) const { return floats_[inst.imm]; }
-    [[nodiscard]] const StoreCheck& store_check(const Inst& inst) const { return checks_[inst.imm >> 32]; }
+    [[nodiscard]] const AccessCheck& access_check(const Inst& inst) const { return checks_[inst.imm >> 32]; }
 
 private:
     friend class IrBuilder;
@@ -98,7 +104,7 @@ private:
     std::vector<Exit> exits_;
     std::vector<Type> types_;
     std::vector<FloatOp> floats_;
-    std::vector<StoreCheck> checks_;
+    std::vector<AccessCheck> checks_;
 };
 
 // Builds an IrBlock. Every misuse throws std::logic_error: type errors when the op is
@@ -125,9 +131,10 @@ public:
     void guard_ram(Value paddr, unsigned bytes, std::uint32_t limit, ExitId slow);
     Value load_ram(Type type, Value paddr, unsigned bytes); // big-endian, zero-extended; paddr is I32, checked by the front-end
     void store_ram(Value paddr, Value value, unsigned bytes);  // the low `bytes` of value, big-endian
-    // guard_ram() and store_ram() in one, or a store to the gather buffer that does not fill it.
-    // Any other store leaves through `slow` before it happens.
-    void store_checked(Value paddr, Value value, unsigned bytes, const StoreCheck& check, ExitId slow);
+    // guard_ram() and the access in one, or an access to what else the check allows. Any other
+    // leaves through `slow` before it happens.
+    Value load_checked(Type type, Value paddr, unsigned bytes, const AccessCheck& check, ExitId slow);
+    void store_checked(Value paddr, Value value, unsigned bytes, const AccessCheck& check, ExitId slow);
     // paddr must be below Context::ram_size and the access must not cross a 4 KiB page;
     // the front-end checks this (like load_ram).
     // The renderer's memory barrier, inline and call-free (nothing to do without
@@ -174,13 +181,14 @@ private:
     void push(Inst inst);
     std::vector<Inst>& ops();
     void check_exit(ExitId exit) const;
+    std::uint64_t add_check(Value paddr, unsigned bytes, const AccessCheck& check, ExitId slow);
 
     std::vector<Inst> body_;
     std::vector<IrBlock::Exit> exit_ops_;
     std::vector<ExitInfo> exits_;
     std::vector<ValueInfo> values_;
     std::vector<FloatOp> floats_;
-    std::vector<StoreCheck> checks_;
+    std::vector<AccessCheck> checks_;
     std::uint32_t region_ = kBody;
     bool terminated_ = false;
 };

@@ -1,7 +1,9 @@
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <random>
@@ -517,16 +519,14 @@ TEST_CASE("Gekko partial GX stores respect BAT permissions, reset and burst boun
     cpu.set_pc(0x80003000);
     REQUIRE(jit.run_chain(cpu, 2, last) == 2);
     cpu.set_pc(0x80003010);
-    CHECK(jit.run_chain(cpu, 2, last) == 0);
     CHECK(fifo.counters().fifo_bytes == 0);
-    cpu.step();
+    CHECK(jit.run_chain(cpu, 2, last) == 2);
     CHECK(fifo.counters().fifo_bytes == 32);
     CHECK(ram.read32(0x501B) == 0x12345678);
     CHECK(ram.read8(0x501F) == 0x78);
     fifo.write(std::array<std::uint8_t, 29>{});
     cpu.set_pc(0x80003000);
-    CHECK(jit.run_chain(cpu, 2, last) == 0);
-    cpu.step();
+    CHECK(jit.run_chain(cpu, 2, last) == 2);
     CHECK(fifo.counters().fifo_bytes == 64);
     CHECK(ram.read8(0x503F) == 0x56);
     cpu.set_pc(0x80003010);
@@ -535,24 +535,178 @@ TEST_CASE("Gekko partial GX stores respect BAT permissions, reset and burst boun
     CHECK(ram.read16(0x5040) == 0x7878);
     CHECK(jit.partial_stores() == 3);
 
-    // Two stores fit, the third completes a burst. Stop at its exact PC.
+    // Two stores fit, the third completes a burst and is the first of the next.
     ram.write32(0x3020, stb(3, -32768, 4));
     ram.write32(0x3024, stw(3, -32768, 4));
     ram.write32(0x3028, stw(3, -32768, 4));
     ram.write32(0x302C, b(4));
     fifo.write(std::array<std::uint8_t, 23>{});
     cpu.set_pc(0x80003020);
-    REQUIRE(jit.run_chain(cpu, 4, last) == 2);
-    CHECK(jit.interpret_next());
-    CHECK(cpu.pc() == 0x80003028);
-    CHECK(last == 0x80003024);
+    REQUIRE(jit.run_chain(cpu, 4, last) == 4);
+    CHECK_FALSE(jit.interpret_next());
+    CHECK(cpu.pc() == 0x80003030);
+    CHECK(last == 0x8000302C);
     CHECK(jit.partial_stores() == 5);
-    CHECK(fifo.counters().fifo_bytes == 96);
-    cpu.step();
     CHECK(fifo.counters().fifo_bytes == 128);
     CHECK(ram.read8(0x5077) == 0x78);
     CHECK(ram.read32(0x5078) == 0x12345678);
     CHECK(ram.read32(0x507C) == 0x12345678);
+
+    // With an update it is the interpreter's.
+    ram.write32(0x3040, stwu(3, -32768, 4));
+    fifo.write(std::array<std::uint8_t, 28>{});
+    cpu.set_pc(0x80003040);
+    CHECK(jit.run_chain(cpu, 4, last) == 0);
+    CHECK(jit.interpret_next());
+    CHECK(cpu.gpr(4) == 0xCC010000);
+}
+
+TEST_CASE("a native store that completes a burst stops for its interrupt or error at the exact PC") {
+    if (!GekkoJit::available()) return;
+    struct Pipe final : WriteGatherPipe {
+        Gekko* cpu = nullptr;
+        ezy::jit::GatherBuffer buffer_;
+        int writes = 0;
+        bool fail = false;
+        void write(std::span<const std::uint8_t> bytes) override {
+            ++writes;
+            CHECK(bytes.size() == 4);
+            CHECK(bytes[3] == 0x78);
+            if (fail) throw BusError("the device failed", 0x0C008000);
+            buffer_.count = 0;
+            cpu->set_external_interrupt(true);
+        }
+        ezy::jit::GatherBuffer* buffer() noexcept override { return &buffer_; }
+    } pipe;
+    Memory ram;
+    ram.set_write_gather_pipe(&pipe);
+    GekkoJit jit(ram.mem1(), 1, true);
+    ram.set_mem1_writes(jit.writes());
+    Gekko cpu(ram);
+    pipe.cpu = &cpu;
+    map_link_ram(cpu);
+    cpu.set_spr(spr::kDbat1u, 0xC0001FFFu);
+    cpu.set_spr(spr::kDbat1l, 0x2A);
+    cpu.set_gpr(3, 0x12345678);
+    cpu.set_gpr(4, 0xCC010000);
+    ram.write32(0x3000, addi(5, 5, 1));
+    ram.write32(0x3004, stw(3, -32768, 4));
+    ram.write32(0x3008, addi(5, 5, 1));
+    ram.write32(0x300C, b(-12));
+    std::uint32_t last = 0;
+    // Interrupts off: the chain goes on.
+    pipe.buffer_.count = 28;
+    cpu.set_pc(0x80003000);
+    REQUIRE(jit.run_chain(cpu, 4, last) == 4);
+    CHECK(pipe.writes == 1);
+    CHECK(cpu.gpr(5) == 2);
+    // On: it stops right after the store.
+    cpu.set_external_interrupt(false);
+    cpu.set_msr(cpu.msr() | Gekko::kMsrEe);
+    pipe.buffer_.count = 28;
+    REQUIRE(jit.run_chain(cpu, 40, last) == 2);
+    CHECK(pipe.writes == 2);
+    CHECK(cpu.pc() == 0x80003008);
+    CHECK(last == 0x80003004);
+    CHECK(cpu.gpr(5) == 3);
+    // An error leaves the store undone and reaches the caller.
+    cpu.set_external_interrupt(false);
+    cpu.set_pc(0x80003000);
+    pipe.buffer_.count = 28;
+    pipe.fail = true;
+    REQUIRE(jit.run_chain(cpu, 40, last) == 1);
+    CHECK(pipe.writes == 3);
+    CHECK(cpu.pc() == 0x80003004);
+    CHECK_THROWS_AS(jit.check(cpu), BusError);
+    CHECK_NOTHROW(jit.check(cpu));
+}
+
+TEST_CASE("Gekko JIT locked cache accesses, quantized values and dcbz match the interpreter") {
+    if (!GekkoJit::available()) return;
+    const std::array code{
+        dcbz(0, 6), dcbz_l(0, 7), dcbz(8, 9),
+        psq_st(1, 0, 4, 0, 5), psq_st(2, 9, 4, 1, 5), psq_stu(3, 17, 4, 0, 5), stfs(1, 8, 7), stfd(2, 16, 7),
+        stw(10, 24, 7), stb(10, 29, 7), sth(10, 30, 7), stwu(10, 36, 7),
+        psq_l(4, 0, 4, 0, 5), psq_l(5, 3, 4, 1, 5), psq_lu(6, 1, 4, 0, 5), lfs(7, -28, 7), lfd(8, -20, 7),
+        lwz(11, -12, 7), lbz(12, -7, 7), lha(13, -6, 7), lhz(14, 0, 7), b(4)};
+    std::mt19937 random(9);
+    int whole = 0;
+    for (int round = 0; round < 3000; ++round) {
+        static Memory ram, ref_ram;
+        static GekkoJit jit(ram.mem1(), 1, true);
+        ram.set_mem1_writes(jit.writes());
+        Gekko cpu(ram), ref(ref_ram);
+        for (unsigned i = 0; i < code.size(); ++i) {
+            ram.write32(0x3000 + 4 * i, code[i]);
+            ref_ram.write32(0x3000 + 4 * i, code[i]);
+        }
+        map_link_ram(cpu);
+        cpu.set_msr(cpu.msr() | Gekko::kMsrFp);
+        cpu.set_fastmem(ram.mem1());
+        cpu.set_spr(spr::kHid0, Gekko::kHid0Dce);
+        cpu.set_spr(spr::kHid2, Gekko::kHid2Lsqe | (round % 16 ? Gekko::kHid2Lce : 0u));
+        ref.set_spr(spr::kHid2, Gekko::kHid2Lsqe | (round % 16 ? Gekko::kHid2Lce : 0u));
+        cpu.set_spr(spr::kDbat0u + 6, 0xE00001FEu);
+        cpu.set_spr(spr::kDbat0u + 7, 0xE0000002u);
+        const auto type = std::array{4u, 5u, 6u, 7u, 0u}[random() % 5];
+        cpu.set_gqr(5, type | (random() % 64) << 8 | type << 16 | (random() % 64) << 24);
+        const auto place = [&] { return (random() % 2 ? 0xE0000000u : 0x80008000u) + (random() % 0x1F0) * 8; };
+        cpu.set_gpr(4, place() + random() % 8);
+        cpu.set_gpr(6, 0x80004000u + random() % 0x1000);
+        cpu.set_gpr(7, 0xE0000000u + (random() % 0x1F0) * 32);
+        cpu.set_gpr(8, place());
+        cpu.set_gpr(9, random() % 256);
+        cpu.set_gpr(10, random());
+        const auto value = [&]() -> double {
+            const auto bits = std::uint64_t{random()} << 32 | random();
+            switch (random() % 4) {
+                case 0: return std::bit_cast<double>(bits);
+                case 1: return static_cast<double>(static_cast<std::int32_t>(random()) >> (random() % 32));
+                case 2: return std::ldexp(static_cast<double>(static_cast<std::int32_t>(random())), -static_cast<int>(random() % 40));
+                default: return std::bit_cast<double>(std::array{0x7FF0000000000000u, 0xFFF0000000000000u, 0x7FF8000000000000u,
+                                                                 0x8000000000000000u, 0x7FF0000000000001u}[random() % 5]);
+            }
+        };
+        for (int i = 1; i < 4; ++i) cpu.set_ps(i, value(), value());
+        cpu.set_pc(0x80003000);
+        ref.state() = cpu.state();
+        std::uint32_t last = 0;
+        const auto count = jit.run_chain(cpu, code.size(), last);
+        whole += count == code.size();
+        for (std::uint32_t i = 0; i < count; ++i) ref.step();
+        REQUIRE(cpu.pc() == ref.pc());
+        REQUIRE(std::memcmp(&cpu.state().fpr, &ref.state().fpr, sizeof(cpu.state().fpr)) == 0);
+        REQUIRE(cpu.state().gpr == ref.state().gpr);
+        if (round % 16) REQUIRE(std::memcmp(ram.locked_cache(), ref_ram.locked_cache(), 0x4000) == 0);
+        REQUIRE(std::ranges::equal(ram.mem1().subspan(0x4000, 0x6000), ref_ram.mem1().subspan(0x4000, 0x6000)));
+    }
+#if defined(_WIN64)
+    CHECK(whole > 1000);
+#endif
+}
+
+TEST_CASE("Gekko JIT extended additions and algebraic shifts match the interpreter") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    const std::array code{addc(5, 3, 4, false, true), adde(6, 3, 4), subfe(7, 3, 4, false, true), xo_form(8, 3, 0, 202, false, false),
+                          xo_form(9, 4, 0, 200, false, true), adde(3, 3, 3, false, true), sraw(10, 4, 11, true), adde(12, 10, 3), b(4)};
+    for (unsigned i = 0; i < code.size(); ++i) ram.write32(0x3000 + 4 * i, code[i]);
+    std::mt19937 random(10);
+    const auto value = [&] { return std::array{0u, 1u, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu, random(), random()}[random() % 7]; };
+    for (int round = 0; round < 3000; ++round) {
+        Gekko cpu(ram), ref(ram);
+        cpu.set_pc(0x3000);
+        for (int i = 3; i < 13; ++i) cpu.set_gpr(i, value());
+        cpu.set_gpr(11, round & 1 ? random() % 80 : random());
+        cpu.set_xer(round & 2 ? Gekko::kXerCa : Gekko::kXerSo);
+        ref.state() = cpu.state();
+        for (unsigned i = 0; i < code.size(); ++i) ref.step();
+        REQUIRE(jit.run(cpu, code.size()) == code.size());
+        REQUIRE(cpu.state().gpr == ref.state().gpr);
+        REQUIRE(cpu.xer() == ref.xer());
+        REQUIRE(cpu.cr() == ref.cr());
+    }
 }
 
 TEST_CASE("Gekko native links respect live destination bytes, tracing and cycle limits") {

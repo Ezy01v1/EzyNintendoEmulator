@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstring>
 #include <new>
+#include <utility>
 #include <vector>
 
 #if defined(_M_X64) || defined(__x86_64__)
@@ -39,6 +40,8 @@ constexpr std::size_t kCodeBudget = 128 * 1024 * 1024; // allocated as blocks ar
 constexpr std::uint32_t kPageBytes = 1u << jit::CodePages::kPageShift;
 // The write-gather pipe through the SDK's uncached mapping, as an offset from 0x80000000.
 constexpr std::uint32_t kPipeWindow = 0xC0000000u + Memory::kPipeBase - 0x80000000u;
+// The locked cache, likewise.
+constexpr std::uint32_t kScratchpadWindow = Memory::kLockedCacheBase - 0x80000000u;
 constexpr std::uint32_t kPollingBranch = 0x4182FFF8u;  // beq -8
 
 constexpr std::uint32_t gpr_offset(int index) {
@@ -84,7 +87,24 @@ std::uint64_t leading_zeros(jit::Context*, std::uint64_t value, std::uint64_t, s
 
 std::uint64_t quantized_transfer(jit::Context* ctx, std::uint64_t word, std::uint64_t page, std::uint64_t) noexcept {
     return !GekkoOps::try_psq(*static_cast<Gekko*>(ctx->user), static_cast<std::uint32_t>(word),
-                              ctx->ram, static_cast<std::uint32_t>(page));
+                              ctx->ram, static_cast<std::uint32_t>(page), ctx->scratchpad);
+}
+
+// dcbz and dcbz_l at an offset from 0x80000000. Gives 0 if that is the interpreter's.
+std::uint64_t zero_line(jit::Context* ctx, std::uint64_t at, std::uint64_t ram_size, std::uint64_t locked) noexcept {
+    auto& cpu = *static_cast<Gekko*>(ctx->user);
+    if (!(cpu.state().hid0 & Gekko::kHid0Dce) || (locked && !(cpu.state().hid2 & Gekko::kHid2Lce))) return 0;
+    const auto line = static_cast<std::uint32_t>(at) & ~31u;
+    if (line < ram_size) {
+        const auto& writes = cpu.bus().mem1_writes();
+        if (writes.code_lines && writes.code_lines[line >> Mem1Writes::line_shift]) return 0;
+        writes.note(line, 32);
+        std::memset(ctx->ram + line, 0, 32);
+        return 1;
+    }
+    if (!ctx->scratchpad || line - kScratchpadWindow >= Memory::kLockedCacheSize) return 0;
+    std::memset(ctx->scratchpad + (line - kScratchpadWindow), 0, 32);
+    return 1;
 }
 
 // The JIT has checked the entire aligned range, so no partial fault is possible.
@@ -142,7 +162,10 @@ public:
     bool emit(std::uint32_t word, std::uint32_t offset) {
         const auto opcode = word >> 26;
         switch (opcode) {
-        case 4: case 59: case 63:
+        case 4:
+            if (xo10(word) == 1014) return zero(word, offset, true);
+            [[fallthrough]];
+        case 59: case 63:
             return floating(word);
         case 7: // mulli
             store_gpr(rd(word), ir_.binary(Op::Mul, gpr(ra(word)), imm(simm(word))));
@@ -224,6 +247,7 @@ public:
             const auto d = 32u + (xo >> 5);
             if ((xo & 31) == 23 && (d <= 45 || (d >= 48 && d <= 55)))
                 return memory(word, offset, d, true);
+            if (xo == 1014) return zero(word, offset, false);
             return emit_extended(word);
         }
         default:
@@ -409,10 +433,13 @@ private:
         if (indexed) base = ir_.binary(Op::Add, base, gpr(rb(word)));
         const auto addr = ir_.add_offset(base, (indexed ? 0u : displacement) - 0x80000000u);
         const auto fallback = add_exit(offset, pc_delta(offset));
+        jit::AccessCheck check{.scratchpad = kScratchpadWindow, .scratchpad_size = Memory::kLockedCacheSize};
         // Paired floats often start at a 4-byte boundary. The host loads the pair
         // unaligned, but both halves must fit in the guarded RAM range.
         const auto alignment = paired || multiple ? 4u : bytes;
         const auto tail = bytes - alignment;
+        check.alignment = alignment;
+        check.limit = ram_size_;
         if (is_store && !multiple) {
             Value value;
             if (is_double) value = ir_.load_guest(Type::I64, fpr_offset(rd(word)));
@@ -421,17 +448,20 @@ private:
                                     bytes == 4 ? jit::SingleStore::First : jit::SingleStore::Pair;
                 value = ir_.pack_singles(fpr_offset(rd(word)), format);
             } else value = gpr(rd(word));
-            ir_.store_checked(addr, value, bytes, {alignment, ram_size_, kPipeWindow}, fallback);
+            check.gather = kPipeWindow;
+            // With an update that exit would have to store rA.
+            if (!update) check.filled = add_exit(offset + 4, pc_delta(offset + 4));
+            ir_.store_checked(addr, value, bytes, check, fallback);
             if (update) store_gpr(ra(word), ir_.add_offset(addr, 0x80000000u));
             return true;
         }
-        ir_.guard_ram(addr, alignment, ram_size_ - tail, fallback);
-        if (is_store) {
-            // Reject starts in [code_page - tail, code_page + page_size).
-            const auto distance = ir_.add_offset(addr, tail - code_page_);
-            ir_.exit_if(ir_.compare(Cond::LtU, distance, imm(kPageBytes + tail)), fallback);
-        }
         if (multiple) {
+            ir_.guard_ram(addr, alignment, ram_size_ - tail, fallback);
+            if (is_store) {
+                // Reject starts in [code_page - tail, code_page + page_size).
+                const auto distance = ir_.add_offset(addr, tail - code_page_);
+                ir_.exit_if(ir_.compare(Cond::LtU, distance, imm(kPageBytes + tail)), fallback);
+            }
             ir_.call(is_store ? transfer_words<true> : transfer_words<false>, wide(rd(word)),
                      ir_.convert(Op::Zext32, Type::I64, addr), wide(0));
             if (!is_store) {
@@ -440,13 +470,13 @@ private:
             return true;
         }
         if (is_double) {
-            store(fpr_offset(rd(word)), ir_.load_ram(Type::I64, addr, bytes));
+            store(fpr_offset(rd(word)), ir_.load_checked(Type::I64, addr, bytes, check, fallback));
         } else if (floating_point) {
             const auto layout = !paired ? jit::SingleLayout::Duplicate :
                                 (word & 0x8000) ? jit::SingleLayout::AppendOne : jit::SingleLayout::HighLow;
-            ir_.widen_singles(fpr_offset(rd(word)), ir_.load_ram(Type::I64, addr, bytes), layout);
+            ir_.widen_singles(fpr_offset(rd(word)), ir_.load_checked(Type::I64, addr, bytes, check, fallback), layout);
         } else {
-            auto result = ir_.load_ram(Type::I32, addr, bytes);
+            auto result = ir_.load_checked(Type::I32, addr, bytes, check, fallback);
             if (opcode == 42) result = ir_.convert(Op::Sext16, Type::I32, result);
             store_gpr(rd(word), result);
         }
@@ -466,6 +496,27 @@ private:
     void set_carry(Value carry) {
         const auto xer = ir_.binary(Op::And, load(offsetof(GekkoState, xer)), imm(~Gekko::kXerCa));
         store(offsetof(GekkoState, xer), ir_.binary(Op::Or, xer, ir_.binary(Op::Shl, carry, imm(29))));
+    }
+
+    Value carry() { return ir_.binary(Op::And, ir_.binary(Op::Shr, load(offsetof(GekkoState, xer)), imm(29)), imm(1)); }
+    // rD = a + b + CA, with its carry out.
+    void add_extended(std::uint32_t word, Value a, Value b) {
+        const auto in = carry(), partial = ir_.binary(Op::Add, a, b);
+        set_carry(ir_.binary(Op::Or, ir_.carry_add(a, b), ir_.carry_add(partial, in)));
+        produce(rd(word), ir_.binary(Op::Add, partial, in), rc(word));
+    }
+
+    // dcbz, dcbz_l
+    bool zero(std::uint32_t word, std::uint32_t offset, bool locked) {
+        flush_gprs();
+        requirements_ |= kNeedsRam;
+        auto base = gpr(rb(word));
+        if (ra(word)) base = ir_.binary(Op::Add, gpr(ra(word)), base);
+        const auto done = ir_.call(zero_line, ir_.convert(Op::Zext32, Type::I64, ir_.add_offset(base, 0x80000000u)),
+                                   wide(ram_size_), wide(locked));
+        ir_.exit_if(ir_.compare(Cond::Eq, ir_.convert(Op::Trunc, Type::I32, done), imm(0)),
+                    add_exit(offset, pc_delta(offset)));
+        return true;
     }
 
     void produce(int index, Value result, bool record) {
@@ -515,6 +566,16 @@ private:
             produce(ra(word), ir_.binary(Op::Sar, value, imm(shift)), rc(word));
             return true;
         }
+        case 792: { // sraw: a count of 32 to 63 leaves only the sign.
+            const auto value = gpr(rd(word)), count = gpr(rb(word));
+            const auto all = ir_.binary(Op::And, count, imm(32));
+            const auto shift = ir_.select(all, imm(31), count);
+            const auto below = ir_.binary(Op::Sub, ir_.binary(Op::Shl, imm(1), shift), imm(1));
+            const auto lost = ir_.select(all, value, ir_.binary(Op::And, value, below));
+            set_carry(ir_.binary(Op::And, ir_.binary(Op::Shr, value, imm(31)), ir_.compare(Cond::Ne, lost, imm(0))));
+            produce(ra(word), ir_.binary(Op::Sar, value, shift), rc(word));
+            return true;
+        }
         case 922: case 954:
             produce(ra(word), ir_.convert(xo10(word) == 922 ? Op::Sext16 : Op::Sext8,
                                           Type::I32, gpr(rd(word))), rc(word));
@@ -548,6 +609,24 @@ private:
             produce(rd(word), ir_.binary(Op::Sub, b, a), rc(word));
             return true;
         }
+        case 10: { // addc, without OE like the next ones
+            const auto a = gpr(ra(word)), b = gpr(rb(word));
+            set_carry(ir_.carry_add(a, b));
+            produce(rd(word), ir_.binary(Op::Add, a, b), rc(word));
+            return true;
+        }
+        case 136: // subfe
+            add_extended(word, ir_.binary(Op::Xor, gpr(ra(word)), imm(~0u)), gpr(rb(word)));
+            return true;
+        case 138: // adde
+            add_extended(word, gpr(ra(word)), gpr(rb(word)));
+            return true;
+        case 200: // subfze
+            add_extended(word, ir_.binary(Op::Xor, gpr(ra(word)), imm(~0u)), imm(0));
+            return true;
+        case 202: // addze
+            add_extended(word, gpr(ra(word)), imm(0));
+            return true;
         case 104: // neg, without OE
             produce(rd(word), ir_.binary(Op::Sub, imm(0), gpr(ra(word))), rc(word));
             return true;
@@ -662,6 +741,8 @@ GekkoJit::GekkoJit(std::span<std::uint8_t> ram, std::uint32_t min_words, bool tr
     // Enter newly encountered code earlier, but keep the longer cooldown
     // after an unsupported instruction or a failed memory guard.
     std::ranges::fill(visits_, static_cast<std::uint8_t>(kThreshold - 48));
+    chain_->owner = this;
+    chain_->context.fill_gather = fill_gather;
     chain_->context.ram = ram.data();
     chain_->context.ram_size = static_cast<std::uint32_t>(ram.size());
 }
@@ -822,6 +903,37 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key, s
     return stored;
 }
 
+// The store that completes a burst of the write-gather pipe, and with it the CP's work.
+std::uint32_t GekkoJit::fill_gather(jit::Context* ctx, std::uint64_t value, std::uint32_t bytes) noexcept {
+    auto& cpu = *static_cast<Gekko*>(ctx->user);
+    try {
+        auto& bus = cpu.bus();
+        switch (bytes) {
+        case 1: bus.write8(Memory::kPipeBase, static_cast<std::uint8_t>(value)); break;
+        case 2: bus.write16(Memory::kPipeBase, static_cast<std::uint16_t>(value)); break;
+        case 4: bus.write32(Memory::kPipeBase, static_cast<std::uint32_t>(value)); break;
+        default: bus.write64(Memory::kPipeBase, value); break;
+        }
+    } catch (...) {
+        reinterpret_cast<Chain*>(ctx)->owner->failure_ = std::current_exception();
+        return jit::Context::kNotFilled;
+    }
+    return interrupted(cpu.state()) ? jit::Context::kFilledAndLeave : jit::Context::kFilled;
+}
+
+void GekkoJit::check(const Gekko& cpu) {
+    if (!failure_) return;
+    try {
+        std::rethrow_exception(std::exchange(failure_, {}));
+    } catch (const BusError& e) {
+        throw BusError(e, cpu.pc());  // as step() does
+    }
+}
+
+bool GekkoJit::interrupted(const GekkoState& state) {
+    return (state.msr & Gekko::kMsrEe) != 0 && (state.external_interrupt || state.decrementer_pending);
+}
+
 std::uint32_t GekkoJit::run(Gekko& cpu, std::uint64_t cycle_limit) {
     std::uint32_t last = 0;
     return execute(cpu, cycle_limit, last, true);
@@ -838,7 +950,7 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
     interpret_next_ = false;
     if (cycle_limit < min_words_) return 0;
     auto& state = cpu.state();
-    if ((state.msr & Gekko::kMsrEe) != 0 && (state.external_interrupt || state.decrementer_pending)) return 0;
+    if (interrupted(state)) return 0;
 
     // Native blocks cannot change translation, GQRs, interrupt masks or device state.
     // Keep these guards for the entire chain.
@@ -862,6 +974,8 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
                       state.dbat[3] == 0x2Au;
     chain.context.gather = pipe ? cpu.bus().gather_buffer() : nullptr;
     chain.context.gather_full = 0;
+    chain.context.scratchpad = (state.msr & Gekko::kMsrDr) && maps_locked_cache(state.dbat)
+                                   ? cpu.bus().locked_cache() : nullptr;
     // Links stay in cached low RAM, where the address of each block is known.
     const bool can_link = dispatcher_.enter && !trace && cached_code && !(unavailable & kNeedsRam);
     if (can_link && linked_key_ != full_ram) {
@@ -946,7 +1060,7 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
         const auto tag_bits = result & ~127u;
         if (tag_bits != kStoredPc) state.pc = entry + static_cast<std::uint32_t>(static_cast<std::int32_t>(tag_bits) >> 5);
         state.npc = state.pc;
-        if (trace) break;
+        if (trace || failure_ || interrupted(state)) break;
         // Leave the store that completes a burst for step(). The block needs no cooldown.
         if (chain.context.gather_full) {
             interpret_next_ = true;

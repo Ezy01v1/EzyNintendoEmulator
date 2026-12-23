@@ -16,6 +16,11 @@
 #include "gc/gekko/gekko.hpp"
 #include "gc/gekko/gekko_fp.hpp"
 #include "gc/gekko/gekko_ops.hpp"
+#include "gc/memory.hpp"
+
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace ezy::gc {
 
@@ -331,10 +336,52 @@ void op_psq_stx(Gekko& cpu, u32 w) {
     if constexpr (Update) cpu.state().gpr[static_cast<std::size_t>(ra(w))] = ea;
 }
 
+#if defined(_M_X64) || defined(__SSE2__)
+// The integer types, one or two values from or to host memory: the arithmetic of dequantize()
+// and, rounding to nearest, quantize().
+void load_integers(PairedSingle& to, const std::uint8_t* from, u32 type, float factor, bool one) {
+    const bool wide = type == kQuantU16 || type == kQuantS16;
+    s32 lane[2]{};
+    for (int i = 0; i < (one ? 1 : 2); ++i) {
+        const u32 raw = wide ? u32{from[2 * i]} << 8 | from[2 * i + 1] : from[i];
+        lane[i] = type == kQuantS8 ? static_cast<std::int8_t>(raw) : type == kQuantS16 ? static_cast<std::int16_t>(raw)
+                                                                                       : static_cast<s32>(raw);
+    }
+    const auto v = _mm_cvtepi32_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(lane)));
+    auto d = _mm_cvtps_pd(_mm_mul_ps(v, _mm_set1_ps(factor)));
+    if (one) d = _mm_move_sd(_mm_set1_pd(1.0), d);
+    _mm_storeu_pd(&to.ps0, d);
+}
+void store_integers(const PairedSingle& from, std::uint8_t* to, u32 type, float factor, bool one) {
+    const bool wide = type == kQuantU16 || type == kQuantS16;
+    const bool is_signed = type == kQuantS8 || type == kQuantS16;
+    const float high = is_signed ? (wide ? 32767.0f : 127.0f) : (wide ? 65535.0f : 255.0f);
+    const float low = is_signed ? -high - 1.0f : 0.0f;
+    auto v = _mm_mul_ps(_mm_cvtpd_ps(_mm_loadu_pd(&from.ps0)), _mm_set1_ps(factor));
+    const auto number = _mm_cmpord_ps(v, v);
+    v = _mm_and_ps(_mm_min_ps(_mm_max_ps(v, _mm_set1_ps(low)), _mm_set1_ps(high)), number);
+    s32 lane[4];
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(lane), _mm_cvttps_epi32(v));
+    for (int i = 0; i < (one ? 1 : 2); ++i) {
+        if (wide) {
+            to[2 * i] = static_cast<std::uint8_t>(lane[i] >> 8);
+            to[2 * i + 1] = static_cast<std::uint8_t>(lane[i]);
+        } else {
+            to[i] = static_cast<std::uint8_t>(lane[i]);
+        }
+    }
+}
+constexpr bool kHostIntegers = true;
+#else
+void load_integers(PairedSingle&, const std::uint8_t*, u32, float, bool) {}
+void store_integers(const PairedSingle&, std::uint8_t*, u32, float, bool) {}
+constexpr bool kHostIntegers = false;
+#endif
+
 }  // namespace
 
 bool GekkoOps::try_psq(Gekko& cpu, std::uint32_t word, const std::uint8_t* ram,
-                       std::uint32_t code_page) noexcept {
+                       std::uint32_t code_page, std::uint8_t* locked_cache) noexcept {
     // FP and LSQE are guarded at native entry. Check the live type before
     // calling the shared conversions, which throw for reserved encodings.
     const bool store = (word >> 26) >= 60;
@@ -346,10 +393,28 @@ bool GekkoOps::try_psq(Gekko& cpu, std::uint32_t word, const std::uint8_t* ram,
     // Prove even the widest format is wholly in direct RAM. This also
     // covers unaligned pairs, including stores starting below the code page.
     const bool one = d_one(word);
-    if (one ? !direct<std::uint32_t>(cpu, ea) : !direct<std::uint64_t>(cpu, ea)) return false;
-    const auto offset = ea - 0x80000000u;
-    if (store && offset < code_page + 4096u && offset + (one ? 4u : 8u) > code_page) return false;
-    if (store) store_quantized(cpu, word, ea, one, index);
+    const auto offset = ea - 0x80000000u, reach = one ? 4u : 8u;
+    auto* at = one ? direct<std::uint32_t>(cpu, ea) : direct<std::uint64_t>(cpu, ea);
+    const bool in_ram = at != nullptr;
+    if (!in_ram) {
+        if (!locked_cache || ea - Memory::kLockedCacheBase > Memory::kLockedCacheSize - reach) return false;
+        at = locked_cache + (ea - Memory::kLockedCacheBase);
+    } else if (store && offset < code_page + 4096u && offset + reach > code_page) {
+        return false;
+    }
+    const bool nearest = (cpu.state().fpscr & Gekko::kFpscrRn) == 0;
+    if (kHostIntegers && type && (!store || nearest)) {
+        const auto field = (cpu.state().gqr[index] >> (store ? 8 : 24)) & 63;
+        const auto factor = scale_factor(field, !store);
+        auto& reg = fpr(cpu, rd(word));
+        if (store) {
+            const u32 bytes = (type == kQuantU16 || type == kQuantS16 ? 2u : 1u) << (one ? 0 : 1);
+            if (in_ram) cpu.bus_.mem1_writes().note(offset, bytes);
+            store_integers(reg, at, type, factor, one);
+        } else {
+            load_integers(reg, at, type, factor, one);
+        }
+    } else if (store) store_quantized(cpu, word, ea, one, index);
     else load_quantized(cpu, word, ea, one, index);
     if (update) cpu.state().gpr[static_cast<std::size_t>(ra(word))] = ea;
     return true;

@@ -35,6 +35,8 @@ public:
     // set (750CL manual; design, "Memoria y bus"). The Gekko calls this on every HID2 write
     // and on reset. A bus without a locked cache ignores it.
     virtual void set_locked_cache_enabled(bool /*enabled*/) {}
+    // Its bytes while it exists, for code that translates the address itself; otherwise nullptr.
+    virtual std::uint8_t* locked_cache() noexcept { return nullptr; }
 
 private:
     Mem1Writes writes_;

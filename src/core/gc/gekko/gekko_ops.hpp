@@ -35,6 +35,13 @@ inline bool maps_upper_ram(const std::array<std::uint32_t, 8>& bats) {
     return bats[0] == 0x80001FFFu ||
            (bats[2] == 0xC0001FFFu && bats[4] == 0x810000FFu && bats[5] == 0x01000002u);
 }
+// The SDK's mapping of the locked cache, DBAT3, given maps_fast_ram(). DBAT1 and DBAT2 must be
+// the SDK's too, or off, not to shadow it.
+inline bool maps_locked_cache(const std::array<std::uint32_t, 8>& bats) {
+    const auto elsewhere = [&](std::size_t i, std::uint32_t base) { return (bats[i] & 3u) == 0 || bats[i] == base; };
+    return (bats[6] & 0xFFFE0002u) == 0xE0000002u && (bats[7] & 0xFFFE0003u) == 0xE0000002u && maps_fast_ram(bats) &&
+           elsewhere(2, 0xC0001FFFu) && elsewhere(4, 0x810000FFu);
+}
 inline bool fast_ram_address(const std::array<std::uint32_t, 8>& bats, std::uint32_t ea) {
     return ea - 0x80000000u < kFastRamSize && maps_fast_ram(bats);
 }
@@ -114,7 +121,7 @@ public:
     // Execute a D-form paired transfer only when it cannot reach a device,
     // raise an exception or modify the native block's source instructions.
     static bool try_psq(Gekko& cpu, std::uint32_t word, const std::uint8_t* ram,
-                        std::uint32_t code_page) noexcept;
+                        std::uint32_t code_page, std::uint8_t* locked_cache) noexcept;
     static std::uint8_t read8(Gekko& cpu, std::uint32_t ea) { return read<std::uint8_t, &Gekko::read8>(cpu, ea); }
     static std::uint16_t read16(Gekko& cpu, std::uint32_t ea) { return read<std::uint16_t, &Gekko::read16>(cpu, ea); }
     static std::uint32_t read32(Gekko& cpu, std::uint32_t ea) { return read<std::uint32_t, &Gekko::read32>(cpu, ea); }
