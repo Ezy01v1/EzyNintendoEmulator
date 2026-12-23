@@ -26,6 +26,7 @@
 #include "gameboy_system.hpp"
 #include "gba_system.hpp"
 #include "gpu_screen.hpp"
+#include "host_priority.hpp"
 #include "n64_system.hpp"
 #include "system.hpp"
 
@@ -213,6 +214,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     if (gamecube) {
+        if (options->threaded_gx) ezy::frontend::raise_process_priority();
         system = ezy::frontend::GameCubeSystem::create(argv[1], options->cpu_jit, options->gc_idle_skip, options->threaded_gx,
                                                         options->gc_anisotropic, options->async_copies, shader_cache_path(options->gc_shader_cache));
     } else if (const auto rom = read_file(argv[1])) {
