@@ -230,6 +230,52 @@ TEST_CASE("EXI RTC and SRAM reads return the clock and a valid SRAM") {
     CHECK_THROWS_AS(exi.read32(0x3C), BusError);
 }
 
+TEST_CASE("the IPL chip has a western font that the SDK can unpack") {
+    Pi pi;
+    std::vector<std::uint8_t> ram(Memory::kMem1Size, 0xAB);
+    Exi exi(pi, ram);
+    // As the SDK's ROM read: the command with the address, then DMA. Here in one go.
+    exi.write32(kCsr, kSelectIpl);
+    exi_imm_write(exi, 0x1FCF00u << 6, 4);
+    exi.write32(kMar, 0x00001000);
+    exi.write32(kLen, 0x3000);
+    exi.write32(kCr, 1 | 2);
+    const auto be = [&](const std::vector<std::uint8_t>& from, std::size_t at, int bytes) {
+        std::uint32_t value = 0;
+        while (bytes--) value = value << 8 | from[at++];
+        return value;
+    };
+    const std::vector<std::uint8_t> packed(ram.begin() + 0x1000, ram.begin() + 0x4000);
+    REQUIRE(be(packed, 0, 4) == 0x59617930);  // Yay0
+    const auto size = be(packed, 4, 4);
+    std::size_t flags = 16, bytes = be(packed, 12, 4);
+    REQUIRE(bytes + size <= packed.size());
+    std::vector<std::uint8_t> font;
+    for (std::uint32_t mask = 0, left = 0; font.size() < size; mask <<= 1, --left) {
+        if (!left) mask = be(packed, flags, 4), flags += 4, left = 32;
+        REQUIRE((mask >> 31) == 1);  // a plain byte
+        font.push_back(packed[bytes++]);
+    }
+    CHECK(flags <= be(packed, 12, 4));
+    CHECK(be(font, 2, 2) == 0x20);
+    CHECK(be(font, 4, 2) == 0x7E);
+    const auto cell_width = be(font, 0x10, 2), cell_height = be(font, 0x12, 2), columns = be(font, 0x1A, 2),
+               width = be(font, 0x1E, 2), widths = be(font, 0x22, 2), image = be(font, 0x24, 4);
+    CHECK(be(font, 0x14, 4) == width * be(font, 0x20, 2) / 2);
+    CHECK(image + be(font, 0x28, 4) / 2 == size);
+    CHECK(font[widths + 'L' - 0x20] == cell_width);
+    // An L: its left side from top to bottom, then its foot.
+    const auto pixel = [&](std::uint32_t c, std::uint32_t x, std::uint32_t y) {
+        x += (c - 0x20) % columns * cell_width, y += (c - 0x20) / columns * cell_height;
+        const auto tile = y / 8 * (width / 8) + x / 8;
+        return font[image + tile * 16 + y % 8 * 2 + x % 8 / 4] >> (6 - x % 4 * 2) & 3;
+    };
+    for (std::uint32_t y = 0; y < 14; ++y) {
+        CHECK(pixel('L', 1, y) == 3);
+        CHECK(pixel('L', 9, y) == (y < 12 ? 0 : 3));
+    }
+}
+
 TEST_CASE("EXI channel 0 device 2 (serial port 1) is empty: writes vanish, reads give 0") {
     // Later SDKs' EXIInit reads EXIGetID(0, 2) to look for a Barnacle debugger; Dolphin's
     // default serial port 1 device is None (IEXIDevice: TransferByte does nothing).

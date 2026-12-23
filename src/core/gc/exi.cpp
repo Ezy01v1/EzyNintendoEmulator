@@ -5,6 +5,7 @@
 #include <string>
 
 #include "gc/gekko/gekko.hpp"
+#include "gc/ipl_font.hpp"
 #include "gc/memory.hpp"
 #include "gc/pi.hpp"
 
@@ -128,8 +129,14 @@ void Exi::ipl_byte(std::uint8_t& byte, std::uint32_t channel) {
         }
         return;
     }
+    if (!write && address >= kIplFontBase && address < kRomEnd) {
+        const auto font = ipl_font();
+        const std::size_t at = address - kIplFontBase + ipl_cursor_++;
+        byte = at < font.size() ? font[at] : std::uint8_t{0};
+        return;
+    }
     if (address < kRomEnd) {
-        transfer_error(channel, "IPL ROM access (the BIOS and its fonts are not offered), command " + hex32(ipl_command_));
+        transfer_error(channel, "IPL ROM access (the BIOS and its Japanese font are not offered), command " + hex32(ipl_command_));
     }
     transfer_error(channel, "IPL chip command " + hex32(ipl_command_) + " (UART or unknown region) is not modeled");
 }

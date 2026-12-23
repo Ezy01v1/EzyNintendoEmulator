@@ -60,7 +60,7 @@ Dsp::Dsp(Scheduler& scheduler, Pi& pi, std::span<std::uint8_t> mem1, const Ai& a
       ai_(ai),
       aram_(kAramSize, 0),
       control_(kHalt | kInit),
-      zelda_([this](std::uint32_t mail, bool interrupt) { push_mail(mail, interrupt); }),
+      zelda_([this](std::uint32_t mail, bool interrupt) { push_mail(mail, interrupt); }, [this] { raise_dsp_interrupt(); }),
       ax_(mem1, aram_,
           [this](std::uint32_t mail, std::uint64_t cycles) {
               if (!cycles) return push_mail(mail, true);
@@ -118,13 +118,13 @@ void Dsp::boot_microcode() {
     }
     upload_.crc = microcode_crc(mem1_.subspan(image, upload_.iram_length));
     runs_ax_ = AxMicrocode::known(upload_.crc);
-    if (!runs_ax_ && upload_.crc != ZeldaMicrocode::kCrc) {
+    if (!runs_ax_ && !ZeldaMicrocode::known(upload_.crc)) {
         throw BusError("DSP microcode with CRC " + hex32(upload_.crc) + " is not modeled", kBase + 0x02);
     }
     microcode_ = upload_;
     start_program(Program::Microcode);  // Dolphin's BootUCode
     if (runs_ax_) ax_.start(upload_.crc);
-    else zelda_.start();
+    else zelda_.start(upload_.crc);
 }
 
 void Dsp::receive_mail(std::uint32_t mail) {

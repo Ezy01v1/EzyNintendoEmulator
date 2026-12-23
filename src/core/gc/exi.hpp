@@ -46,8 +46,9 @@ class Pi;
 // RTC (4 bytes, 0x20000000) followed by the 64-byte SRAM (0x20000100); every following byte
 // moves to or from address + n, wrapping in those 0x44 bytes (as Dolphin). The RTC is
 // latched when the command word completes; writes to it are accepted with no effect (the
-// clock follows the host, as in Dolphin). The IPL ROM (addresses below 0x200000: the BIOS
-// and its fonts, not offered), the UART and everything else throw.
+// clock follows the host, as in Dolphin). Of the IPL ROM (addresses below
+// 0x200000) only the western font is there, one of our own (ipl_font.hpp); the BIOS, the
+// Japanese font, the UART and everything else throw.
 class Exi final : public MmioHandler {
 public:
     void set_mem1_writes(Mem1Writes writes) { writes_ = writes; }

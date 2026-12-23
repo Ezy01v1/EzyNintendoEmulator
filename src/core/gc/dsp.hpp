@@ -71,7 +71,7 @@ class Scheduler;
 // IRAM length, 0x80F3B002 the DRAM length, 0x80F3D001 the start vector, which boots it (see
 // microcode()). The booted microcode is identified as Dolphin's UCodeFactory does, by the
 // HashEctor CRC of its IRAM image in main memory; the SDK's AX (AxMicrocode, dsp_ax.hpp) and
-// MKDD's (ZeldaMicrocode, dsp_zelda.hpp) are modeled, and any other stops emulation at the mail that boots it, naming the CRC. From
+// Nintendo EAD's (ZeldaMicrocode, dsp_zelda.hpp) are modeled, and any other stops emulation at the mail that boots it, naming the CRC. From
 // then on the microcode takes the mails (every one is still logged).
 //
 // DSP->CPU mails can carry the DSP interrupt (Dolphin's CMailHandler::PushMail): DSPINT rises
