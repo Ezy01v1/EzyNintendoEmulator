@@ -1811,3 +1811,12 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
   emulador cerró con código 0. No consta qué circuito ni cuánto duró, y no se
   probó F5. Siguiente: decidir si las cuatro opciones pasan a estar activas
   por defecto.
+- 2026-12-23 — Primera prueba con otro juego: Spider-Man 2 USA (`GK2E52`).
+  ezyemu lo abre y se detiene a las 10.313.881 instrucciones, sin imagen:
+  `mtspr` a SDR1 (SPR 25) en 0x802CE150. Falta, por orden:
+  1. Memoria virtual del Gekko: SDR1, tablas de páginas, `tlbie` (7 en el
+     ejecutable) y excepciones DSI/ISI de página. Hoy solo hay BAT, y el JIT
+     accede a memoria suponiendo los BAT del SDK.
+  2. Microcódigo de audio AX: el juego enlaza AX del SDK, y `Dsp` solo acepta
+     el CRC del microcódigo de MKDD (`BusError` con cualquier otro).
+  Después de eso no se sabe qué más pedirá (vídeos H4M, funciones de GX).
