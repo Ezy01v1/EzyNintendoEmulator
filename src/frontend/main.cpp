@@ -190,7 +190,7 @@ int main(int argc, char* argv[]) {
                      "  --cpu-jit               N64/GameCube: enable the experimental CPU JIT\n"
                      "  --gc-anisotropic         GameCube: use 8x anisotropic filtering on linear textures\n"
                      "  --gc-async-copies        GameCube: keep EFB copies on the GPU until the game reads them (experimental)\n"
-                     "  --gc-dual-core           GameCube: run vertex transforms and drawing on a worker thread\n"
+                     "  --gc-dual-core           GameCube: run the graphics commands, vertices and drawing on their own threads\n"
                      "  --gc-benchmark N M       GameCube: time M field presentations after N warmup fields, then exit\n"
                      "  --gc-shader-cache <file|off>  GameCube: where compiled shaders are kept between runs\n"
                      "                          (default: gc-shaders.bin in the user's ezyemu folder)\n"
@@ -468,7 +468,8 @@ int main(int argc, char* argv[]) {
                         else prior_image = pixels;
                     }
                     last_present = end;
-                    if (presented % 500 == 0) std::cout << "Presented " << presented << std::endl;
+                    // Not while measuring: a busy disk behind it can stop this thread for seconds.
+                    if (presented % 500 == 0 && presented <= options->warmup) std::cout << "Presented " << presented << std::endl;
                     if (presented == std::uint64_t{options->warmup} + options->benchmark) {
                         benchmark_complete = !field_log || field_log->save();
                         if (!benchmark_complete) std::cerr << "Could not write " << options->gc_field_log << '\n';

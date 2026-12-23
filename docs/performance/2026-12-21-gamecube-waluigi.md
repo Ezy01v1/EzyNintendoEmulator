@@ -254,3 +254,54 @@ De 29,19 a 52,58 campos/s (+80 %), es decir, de 34,26 a 19,02 ms por campo. **Se
 Límites: solo se ha medido la demo de Waluigi Stadium, con `--gc-async-copies`, y siguen vigentes los límites de la fase 5. No se ha probado en otros circuitos ni en una carrera jugada.
 
 En H una imagen cuenta como distinta si es una copia nueva, no por comparación de píxeles.
+
+## Fase 9: hilos gráficos y velocidad completa (2026-12-23)
+
+Objetivo: el 100 % (59,94 campos/s, 16,68 ms por campo), y no solo en la demo de Waluigi Stadium. La demostración automática del juego da tres escenas más, que se miden en la misma pasada: el vídeo de introducción (campos 700–3300), una segunda carrera (7200–8900) y una carrera a pantalla partida (10000–11700), con unos 157.000 vértices por campo frente a los 50.000–67.000 de Waluigi (4300–6100).
+
+- **Caché bloqueada.** El vídeo de introducción escribe unos 204.000 `psq_st` por campo en la caché bloqueada, y cada uno salía al intérprete. Las cargas y los almacenamientos a esa zona, `dcbz` y las sumas con acarreo ya son nativos.
+- **Ráfagas del FIFO.** El almacenamiento que completa una ráfaga de 32 bytes llama al procesador de comandos sin salir del código nativo. Un error o una interrupción paran el bloque en la instrucción exacta.
+- **Hilo de comandos.** Un hilo interpreta los comandos gráficos (`GxFifo::start_thread`). El Gekko solo espera donde podría notar la diferencia: fin de dibujo, avisos (tokens), copias del EFB, accesos a los registros CP y PE y final de campo.
+- **Dos hilos de preparación.** Cada uno lee, transforma, ensambla y empaqueta lotes independientes. El hilo de dibujo solo copia y envía. La transformación usa SSE2 y da los mismos bits que la escalar.
+- **Dibujo indexado y compacto.** Cada vértice se sube una vez y solo con las coordenadas de textura que lee el sombreador.
+- **Segunda vista de MEM1.** La protección de páginas de las copias aplazadas no afecta a los otros hilos. Un acceso junto a una copia se ejecuta a mano en el manejador, con su ancho real; antes se suponían 32 bytes y se esperaba a la GPU sin necesidad.
+- **Bloques JIT.** Ya no se compila un bloque por cada instrucción alrededor de un evento: de unas 180.000 traducciones a 30.000, sin vaciados de caché. Los bloques siguen tras más saltos condicionales. `mtmsr` de interrupciones, divisiones y la llamada al sistema del SDK son nativas.
+- **Prioridad.** Con `--gc-dual-core`, ezyemu pide prioridad superior a la normal.
+
+Sin ventana, ms por campo (una pasada muestreada de cada versión, con el equipo tranquilo):
+
+| Escena | Antes | Después |
+|---|---:|---:|
+| Introducción | ~55 | 19–20 |
+| Waluigi Stadium | 18,9 | 13,4 |
+| Segunda carrera | 25,9* | 13,8 |
+| Pantalla partida | 40,6* | 16,8 |
+
+\* Con las ráfagas y la caché bloqueada ya nativas; antes no se había medido.
+
+Se probaron y se retiraron, por no dar una ganancia medible: retrasar la escritura de los registros enteros hasta las salidas del bloque, y reservar un núcleo para el hilo principal (que empeoraba). Recompilar los bloques en uso para juntarlos en memoria tampoco cambió nada.
+
+### Verificación
+
+- 39 capturas y los contadores de los campos 100 a 10200 iguales a los de las fases 6 y 8, en las tres carreras.
+- 13 de 13 suites en Release, con enlace completo, y en Debug, y las pruebas de copias en la RX 570. Pruebas nuevas: máquina con y sin hilos, transformación escalar y vectorial, caché bloqueada y valores cuantizados, acceso a mano, dos hilos sobre las mismas páginas, e interrupciones y errores dentro de una ráfaga.
+
+### Ventana
+
+1300 campos presentados tras el calentamiento, a ritmo real. H es la fase 8 (`201009b1…`), L el commit final salvo un cambio en la medición, y M (`edeb9630…`) el final.
+
+| Pasada | Campos/s | Velocidad | p95 ms | p99 ms | Máx. ms | En 33,33 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| H, Waluigi | 43,6† | 72,8 % | 30,0 | 36,8 | 3805† | 1269/1300 |
+| M1, Waluigi | 59,82 | 99,8 % | 17,9 | 19,6 | 27,9 | 1300/1300 |
+| M2, Waluigi | 59,78 | 99,7 % | 18,0 | 21,5 | 28,8 | 1300/1300 |
+| L, segunda carrera | 59,46 | 99,2 % | 19,4 | 22,2 | 36,3 | 1298/1300 |
+| L, pantalla partida | 58,70 | 97,9 % | 19,2 | 21,2 | 44,3 | 1297/1300 |
+| M, pantalla partida | 57,85 | 96,5 % | 20,0 | 22,5 | 40,5 | 1299/1300 |
+| L, introducción | 50,74 | 84,6 % | 20,9 | 21,8 | 45,0 | 898/900 |
+
+† Sin contar una pausa de 3,8 s: la medición escribía su progreso en el disco cada 500 campos. Ya no lo hace durante la parte medida.
+
+El equipo tenía otros programas en uso (la fase 8 dio 87–88 % la noche anterior y 72,8–77,6 % este día), así que las cifras solo se comparan entre sí. Con otros programas gastando casi 3 de los 4 núcleos, pasadas intermedias bajaron al 88–97 %. El emulador usa unos 2,35 núcleos.
+
+Límites: la pantalla partida no tiene margen y la introducción no llega. No se ha medido una carrera jugada con el mando. Lo que el juego cambie en MEM1 sin sincronizarse con el GX puede llegar a comandos anteriores, como en la consola. Siguen vigentes los límites de las copias asíncronas (fase 5).

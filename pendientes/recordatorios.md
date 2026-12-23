@@ -1778,13 +1778,29 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
 - El vídeo de introducción (campos 600–3300) sigue lento, a unos 17–18
   campos/s (56 ms de CPU por campo). No se ha perfilado.
 
+### GameCube · Fase 9, velocidad completa en las carreras (2026-12-23)
+
+- En ventana: Waluigi Stadium 99,8 y 99,7 % (1300 de 1300 imágenes a tiempo),
+  segunda carrera de la demostración 99,2 %, pantalla partida 96,5–97,9 %,
+  introducción 85 % (antes ~28 %). Mismas opciones que en la fase 8.
+- Un hilo interpreta los comandos gráficos, dos preparan los vértices y otro
+  dibuja. JIT con caché bloqueada, ráfagas del FIFO, dcbz, divisiones, mtmsr y
+  la llamada al sistema del SDK. Mismas 39 capturas y contadores que antes.
+- El usuario jugó con la fase 8 y le fue «muy bien», sin decir en qué circuito.
+- Medir sin otros programas pesados abiertos: la aplicación de Claude y el
+  navegador llegaron a usar casi 3 de los 4 núcleos y falseaban las cifras.
+  No bajar la prioridad del emulador al medir.
+
 ## Pendientes al retomar GameCube
 
-1. Confirmar el 80 % y los 30 fps fuera de la demo: otros circuitos, una
-   carrera larga y jugada, con `--gc-async-copies`. Vigilar parpadeos o
-   texturas erróneas. Si va bien, activar la opción por defecto. Medir con
-   `--gc-benchmark 4600 650` y repartir el tiempo con `--gc-field-log`.
-   Lo que más pesa ahora: llegar a cada bloque JIT (fallos de caché de
-   código), la lectura de vértices y el procesador de comandos.
-2. Repetir la vuelta de contrarreloj con un mando físico y comprobar Start,
+1. Una carrera larga jugada con mando y otros circuitos, vigilando parpadeos
+   o texturas erróneas. Si va bien, activar por defecto `--cpu-jit`,
+   `--gc-dual-core`, `--gc-anisotropic` y `--gc-async-copies`.
+   Medir con `--gc-benchmark 4600 1300` (7200 la segunda carrera, 10000 la
+   pantalla partida) y repartir el tiempo con `--gc-field-log`.
+2. Margen para la pantalla partida y la introducción. Lo que más pesa es el
+   código JIT del juego: mantener los registros de coma flotante en XMM entre
+   operaciones y fundir comparación y salto son los siguientes candidatos.
+3. Tarjeta de memoria.
+4. Repetir la vuelta de contrarreloj con un mando físico y comprobar Start,
    A/B y el stick izquierdo mediante SDL.
