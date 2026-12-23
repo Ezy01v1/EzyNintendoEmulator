@@ -138,6 +138,7 @@ private:
     void dispatch_due_events();
     void retire(std::uint32_t cycles);
     [[nodiscard]] std::uint64_t cycles_until_interrupt() const;
+    [[nodiscard]] bool worth_native(std::uint32_t pc, std::uint32_t before);
     std::uint32_t run_jit_block(std::uint32_t& last);
     void skip_idle_loop();
     [[nodiscard]] gx::DrawState prepare_draw();

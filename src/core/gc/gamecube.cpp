@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <utility>
 
 #include "gc/disc.hpp"
 #include "gc/gekko/gekko_jit.hpp"
@@ -224,10 +225,11 @@ void GameCube::execute_field(InstructionProfile* profile) {
             return;
         }
     }
+    std::uint32_t last = cpu_.pc();
     while (vi_.fields() == fields_before) {
-        std::uint32_t last = cpu_.pc();
+        const auto before = std::exchange(last, cpu_.pc());
         if constexpr (!Profile) {
-            if (!cpu_jit_ || !cpu_jit_->ready(last) || !run_jit_block(last)) {
+            if (!cpu_jit_ || !worth_native(last, before) || !run_jit_block(last)) {
                 step();
             } else if (cpu_jit_->interpret_next() && vi_.fields() == fields_before) {
                 last = cpu_.pc();
@@ -235,7 +237,7 @@ void GameCube::execute_field(InstructionProfile* profile) {
             }
         } else {
             std::uint32_t count = 0;
-            if (cpu_jit_ && cpu_jit_->ready(last)) {
+            if (cpu_jit_ && worth_native(last, before)) {
                 const auto begin = Clock::now();
                 count = run_jit_block(last);
                 auto& sample = count ? profile->native : profile->fallback;
@@ -303,6 +305,15 @@ std::uint64_t GameCube::cycles_until_interrupt() const {
         return std::min(event, decrementer_cycles);
     }
     return event;
+}
+
+// A block that starts at `pc`, after the instruction at `before`, is worth compiling if the code
+// comes there often other than from the middle of another block: the instructions around an
+// event run one by one, and so does everything until it is hot.
+bool GameCube::worth_native(std::uint32_t pc, std::uint32_t before) {
+    constexpr std::uint64_t kLongestBlock = 64;
+    const bool inside = pc == before + 4 && !cpu_jit_->interpreted(before);
+    return inside || cycles_until_interrupt() < kLongestBlock ? cpu_jit_->hot(pc) : cpu_jit_->ready(pc);
 }
 
 std::uint32_t GameCube::run_jit_block(std::uint32_t& last) {

@@ -64,6 +64,15 @@ public:
         ++hits;
         return false;
     }
+    // Without counting a visit.
+    [[nodiscard]] bool hot(std::uint32_t pc) const { return visits_[(pc >> 2) % visits_.size()] == kThreshold; }
+    // Whether the instruction at `pc` is known to need the interpreter.
+    [[nodiscard]] bool interpreted(std::uint32_t pc) const {
+        const auto physical = pc - 0x80000000u;
+        if (physical >= ram_.size() || (physical & 3u)) return false;
+        const auto number = numbers_[physical >> 2];
+        return number && linked_[number].words && !linked_[number].fn;
+    }
     void cool(std::uint32_t pc) { visits_[(pc >> 2) % visits_.size()] = 0; }
 
 private:
