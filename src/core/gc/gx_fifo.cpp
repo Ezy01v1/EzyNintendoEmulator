@@ -95,6 +95,26 @@ void GxFifo::write(std::span<const std::uint8_t> bytes) {
     }
 }
 
+void GxFifo::store(std::uint64_t value, unsigned bytes) {
+    // Nearly always the last bytes of a burst.
+    if constexpr (std::endian::native == std::endian::little) {
+        if (gather_.count + bytes == kBurst) {
+            auto* to = gather_.data + gather_.count;
+            switch (bytes) {
+                case 8:
+                    for (int i = 0; i < 8; ++i) to[i] = static_cast<std::uint8_t>(value >> (56 - 8 * i));
+                    break;
+                case 4: to[0] = static_cast<std::uint8_t>(value >> 24), to[1] = static_cast<std::uint8_t>(value >> 16); [[fallthrough]];
+                case 2: to[bytes - 2] = static_cast<std::uint8_t>(value >> 8); [[fallthrough]];
+                default: to[bytes - 1] = static_cast<std::uint8_t>(value); break;
+            }
+            burst();
+            return;
+        }
+    }
+    WriteGatherPipe::store(value, bytes);
+}
+
 void GxFifo::burst() {
     gather_.count = 0;  // first: a burst that throws is dropped, the next store starts a new one
     const std::uint32_t at = pi_.fifo_write_pointer();
@@ -102,7 +122,7 @@ void GxFifo::burst() {
         throw BusError("the write-gather pipe's burst to " + hex32(at) + " is outside MEM1", at);
     }
     writes_.note(at, kBurst);
-    std::copy_n(gather_.data, kBurst, mem1_.begin() + at);
+    std::memcpy(mem1_.data() + at, gather_.data, kBurst);
     counters_.fifo_bytes += kBurst;
     pi_.set_fifo_write_pointer(at == pi_.fifo_end() ? pi_.fifo_base() : at + kBurst);
     const bool linked = (cp_ctrl_ & kGpLinkEnable) != 0;  // Dolphin's GatherPipeBursted
@@ -228,22 +248,21 @@ bool needs_sync(std::uint8_t reg) { return reg == kBpDrawDone || reg == kBpToken
 // Whether LOAD_BP_REG of one of those registers can start in these bytes, the first being the
 // one before `block`. (Any two such bytes count, also inside other data.)
 bool may_need_sync(std::uint8_t before, const std::uint8_t* block) {
-    std::uint8_t bytes[GxFifo::kBurst + 1];
-    bytes[0] = before;
-    std::memcpy(bytes + 1, block, GxFifo::kBurst);
 #if defined(_M_X64) || defined(__SSE2__)
     auto found = _mm_setzero_si128();
+    auto carry = _mm_cvtsi32_si128(before);
     for (int i = 0; i < 32; i += 16) {
-        const auto op = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bytes + i));
-        const auto reg = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bytes + i + 1));
+        const auto reg = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + i));
+        const auto op = _mm_or_si128(_mm_slli_si128(reg, 1), carry);  // the byte before each
+        carry = _mm_srli_si128(reg, 15);
         const auto is = [&](std::uint8_t r) { return _mm_cmpeq_epi8(reg, _mm_set1_epi8(static_cast<char>(r))); };
         const auto any = _mm_or_si128(_mm_or_si128(is(kBpDrawDone), is(kBpToken)), _mm_or_si128(is(kBpTokenInt), is(kBpCopy)));
         found = _mm_or_si128(found, _mm_and_si128(any, _mm_cmpeq_epi8(op, _mm_set1_epi8(0x61))));
     }
     return _mm_movemask_epi8(found) != 0;
 #else
-    for (std::size_t i = 0; i < GxFifo::kBurst; ++i)
-        if (bytes[i] == 0x61 && needs_sync(bytes[i + 1])) return true;
+    for (std::size_t i = 0; i < GxFifo::kBurst; before = block[i++])
+        if (before == 0x61 && needs_sync(block[i])) return true;
     return false;
 #endif
 }

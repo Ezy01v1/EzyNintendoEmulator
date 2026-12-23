@@ -171,6 +171,7 @@ public:
 
     jit::GatherBuffer* buffer() noexcept override { return &gather_; }
     void write(std::span<const std::uint8_t> bytes) override;
+    void store(std::uint64_t value, unsigned bytes) override;
     // The PI's FIFO reset (PI 0x18 bit 0, GXAbortFrame): the gathered bytes and the CP's
     // partial command are dropped (Dolphin's ResetGatherPipe and ResetVideoBuffer).
     void reset_pipe();

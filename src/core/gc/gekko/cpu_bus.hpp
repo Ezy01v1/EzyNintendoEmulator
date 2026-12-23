@@ -21,6 +21,8 @@ public:
     // Where the write-gather pipe collects its bytes, for code that never completes a burst
     // there itself. nullptr if there is no pipe.
     virtual jit::GatherBuffer* gather_buffer() noexcept { return nullptr; }
+    // A store there, if there is one.
+    virtual void store_gathered(std::uint64_t /*value*/, unsigned /*bytes*/) {}
 
     virtual std::uint8_t read8(std::uint32_t paddr) = 0;
     virtual std::uint16_t read16(std::uint32_t paddr) = 0;

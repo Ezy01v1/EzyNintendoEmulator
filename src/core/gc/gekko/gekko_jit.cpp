@@ -650,8 +650,8 @@ private:
         const auto displacement = conditional ? simm(word) & ~3u
             : static_cast<std::uint32_t>(static_cast<std::int32_t>(word << 6) >> 6) & ~3u;
         const bool relative = !indirect && !aa(word);
-        const bool forward = relative && tests_condition && displacement > 4 && displacement <= 128 &&
-                             forward_exits_ < 2;
+        const bool forward = relative && tests_condition && displacement > 4 && displacement < 0x80000000u &&
+                             forward_exits_ < 6;
         // Read an indirect target before updating LR or CTR.
         if (indirect)
             next_pc_ = ir_.binary(Op::And, load(xo10(word) == 16 ? offsetof(GekkoState, lr) : offsetof(GekkoState, ctr)), imm(~3u));
@@ -907,13 +907,7 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key, s
 std::uint32_t GekkoJit::fill_gather(jit::Context* ctx, std::uint64_t value, std::uint32_t bytes) noexcept {
     auto& cpu = *static_cast<Gekko*>(ctx->user);
     try {
-        auto& bus = cpu.bus();
-        switch (bytes) {
-        case 1: bus.write8(Memory::kPipeBase, static_cast<std::uint8_t>(value)); break;
-        case 2: bus.write16(Memory::kPipeBase, static_cast<std::uint16_t>(value)); break;
-        case 4: bus.write32(Memory::kPipeBase, static_cast<std::uint32_t>(value)); break;
-        default: bus.write64(Memory::kPipeBase, value); break;
-        }
+        cpu.bus().store_gathered(value, bytes);
     } catch (...) {
         reinterpret_cast<Chain*>(ctx)->owner->failure_ = std::current_exception();
         return jit::Context::kNotFilled;
