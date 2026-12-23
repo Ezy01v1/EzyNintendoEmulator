@@ -436,19 +436,20 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
                 if (left < bytes) return;
                 if (raw_sink_.batch) {
                     // The same batches as below.
-                    std::size_t consumed = 0;
+                    std::size_t consumed = 0, last = 0;
                     std::uint32_t primitives = 0, total_vertices = 0;
                     do {
                         const std::uint32_t count = be16(p + consumed + 1);
                         const auto size = 3 + std::size_t{count} * *vertex_bytes;
                         if (size > left - consumed || (consumed && total_vertices + count > 4096)) break;
+                        last = consumed;
                         consumed += size;
                         total_vertices += count;
                         ++primitives;
                     } while (source.list && op < 0xA8 && left - consumed >= 3 && primitives < 256 &&
                              (p[consumed] & 0xC7) == (op & 0xC7) && p[consumed] < 0xA8);
                     with_address(here(), [&] {
-                        raw_sink_.batch({{p, consumed}, *vertex_bytes, static_cast<std::uint8_t>(op & 7u)}, source.list);
+                        raw_sink_.batch({{p, consumed}, last, *vertex_bytes, static_cast<std::uint8_t>(op & 7u)}, source.list);
                     });
                     counters_.commands[static_cast<std::size_t>(GxCommand::Primitive)] += primitives;
                     counters_.primitives += primitives;

@@ -215,7 +215,7 @@ public:
     // (gx::load_batch), possibly later and on another thread. A batch from a display list
     // points into MEM1, another is only valid during the call. `loaded` has to wait until no
     // earlier batch will be read from MEM1: the guest is about to learn that the GX is done
-    // with what it sent. The state's last normal is the sink's business.
+    // with what it sent. The state's last normal is the sink's business (gx::take_last_normal).
     struct RawSink {
         std::function<void(const gx::RawBatch&, bool in_mem1)> batch;
         std::function<void()> loaded;

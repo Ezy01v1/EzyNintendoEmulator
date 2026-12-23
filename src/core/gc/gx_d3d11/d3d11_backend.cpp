@@ -324,6 +324,8 @@ public:
     void draw(const DrawState& state, std::span<const ClipVertex> triangles) override;
     void draw_indexed(const DrawState& state, std::span<const ClipVertex> vertices,
                       std::span<const std::uint32_t> indices) override;
+    void draw_packed(const DrawState& state, std::span<const std::uint8_t> vertices,
+                     std::span<const std::uint32_t> indices) override;
     void clear(Rect rect, std::uint32_t rgba, std::uint32_t z, bool color, bool alpha, bool depth) override;
     void read_color(Rect rect, std::span<std::uint32_t> rgba) override;
     bool read_xfb(Rect rect, std::span<std::uint8_t> dst, std::uint32_t stride,
@@ -441,6 +443,8 @@ private:
         [[nodiscard]] bool fits(UINT bytes) const { return bytes <= capacity - cursor; }
     };
     Stream vertices_, indices_;
+    template <typename Fill>
+    void draw_vertices(const DrawState& state, std::size_t bytes, std::span<const std::uint32_t> indices, Fill fill);
     template <typename Fill> UINT append(Stream& stream, UINT bytes, UINT bind, Fill fill);
     std::vector<std::uint32_t> sequence_;  // 0, 1, 2...
     DrawState pending_state_{};
@@ -802,23 +806,21 @@ UINT D3d11Backend::append(Stream& stream, UINT bytes, UINT bind, Fill fill) {
     return at;
 }
 
-namespace {
-// The vertices without the coordinates from `Coords` on.
-template <std::size_t Coords>
-void pack_vertices(std::uint8_t* to, std::span<const ClipVertex> vertices) {
-    constexpr auto stride = offsetof(ClipVertex, tex) + Coords * sizeof(ClipVertex::tex[0]);
-    for (const auto& v : vertices) {
-        std::memcpy(to, &v, stride);
-        to += stride;
-    }
-}
-constexpr auto kPackVertices = []<std::size_t... I>(std::index_sequence<I...>) {
-    return std::array{&pack_vertices<I>...};
-}(std::make_index_sequence<9>{});
-}  // namespace
-
 void D3d11Backend::draw_indexed(const DrawState& state, std::span<const ClipVertex> vertices,
                                 std::span<const std::uint32_t> indices) {
+    draw_vertices(state, vertices.size() * packed_stride(state.pixel.texgens), indices,
+                  [&](std::uint8_t* to) { pack_vertices(vertices, state.pixel.texgens, to); });
+}
+
+void D3d11Backend::draw_packed(const DrawState& state, std::span<const std::uint8_t> vertices,
+                               std::span<const std::uint32_t> indices) {
+    draw_vertices(state, vertices.size(), indices,
+                  [&](std::uint8_t* to) { std::memcpy(to, vertices.data(), vertices.size()); });
+}
+
+// `fill` writes that many bytes of packed vertices.
+template <typename Fill>
+void D3d11Backend::draw_vertices(const DrawState& state, std::size_t bytes, std::span<const std::uint32_t> indices, Fill fill) {
     if (indices.size() % 3 != 0) {
         throw BackendError("draw: " + std::to_string(indices.size()) + " vertices are not whole triangles");
     }
@@ -833,15 +835,14 @@ void D3d11Backend::draw_indexed(const DrawState& state, std::span<const ClipVert
     }
 
     const auto coords = std::min<std::size_t>(state.pixel.texgens, 8);
-    const auto stride = static_cast<UINT>(offsetof(ClipVertex, tex) + coords * sizeof(ClipVertex::tex[0]));
-    const auto vertex_bytes = static_cast<UINT>(vertices.size()) * stride, index_bytes = static_cast<UINT>(indices.size_bytes());
+    const auto stride = static_cast<UINT>(packed_stride(state.pixel.texgens));
+    const auto vertex_bytes = static_cast<UINT>(bytes), index_bytes = static_cast<UINT>(indices.size_bytes());
     if (!small_fetches_.empty()) poll_small_copies();
     // Only append whole triangle lists. Submit before DISCARD or any pipeline change. An equal
     // state has the same stride.
     const bool more = pending_indices_ && vertices_.fits(vertex_bytes) && indices_.fits(index_bytes) && state == pending_state_;
     if (!more) submit();
-    const auto at = append(vertices_, vertex_bytes, D3D11_BIND_VERTEX_BUFFER,
-                           [&](std::uint8_t* to) { kPackVertices[coords](to, vertices); });
+    const auto at = append(vertices_, vertex_bytes, D3D11_BIND_VERTEX_BUFFER, fill);
     const auto base = more ? (at - pending_first_vertex_) / stride : 0;
     const auto first = append(indices_, index_bytes, D3D11_BIND_INDEX_BUFFER, [&](std::uint8_t* to) {
         auto* out = reinterpret_cast<std::uint32_t*>(to);

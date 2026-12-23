@@ -506,7 +506,7 @@ void append_vertices(std::vector<LoadedVertex>& out, const State& state, std::ui
     }
 }
 
-void load_batch(const RawBatch& batch, State& state, std::span<const std::uint8_t> mem1,
+void load_batch(const RawBatch& batch, const State& state, std::span<const std::uint8_t> mem1,
                 std::vector<PrimitiveRange>& ranges, std::vector<LoadedVertex>& vertices) {
     for (auto left = batch.commands; !left.empty();) {
         const auto count = static_cast<std::uint16_t>(be16(left.data() + 1));
@@ -516,10 +516,26 @@ void load_batch(const RawBatch& batch, State& state, std::span<const std::uint8_
         ranges.push_back({static_cast<std::uint8_t>((left[0] & 0x78) >> 3), vertices.size() - first});
         left = left.subspan(3 + size);
     }
-    if (!vertices.empty() && vertices.back().has_normal) {
+}
+
+void take_last_normal(const RawBatch& batch, State& state, std::span<const std::uint8_t> mem1) {
+    if (!loads_normals(state)) return;
+    std::vector<LoadedVertex> vertices;
+    const auto take = [&] {
+        if (vertices.empty()) return false;
         const auto& normal = vertices.back().normal;
         state.set_last_normal({normal[0], normal[1], normal[2]});
+        return true;
+    };
+    // The last vertex that is not skipped, nearly always the very last.
+    const auto command = batch.commands.subspan(batch.last);
+    for (auto n = be16(command.data() + 1); n > 0; --n) {
+        append_vertices(vertices, state, batch.vat, command.subspan(3 + std::size_t{n - 1} * batch.vertex_bytes, batch.vertex_bytes), 1, mem1);
+        if (take()) return;
     }
+    std::vector<PrimitiveRange> ranges;
+    load_batch(batch, state, mem1, ranges, vertices);
+    take();
 }
 
 }  // namespace ezy::gc::gx

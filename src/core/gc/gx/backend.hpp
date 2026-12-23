@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <compare>
 #include <cstddef>
@@ -51,6 +52,17 @@ struct ClipVertex {
     float color[2][4];
     float tex[8][3];
 };
+
+// The same without the texture coordinates a draw does not read: only the first `coords`, at
+// most 8. A backend's vertex buffer holds them like this.
+constexpr std::size_t packed_stride(unsigned coords) {
+    return offsetof(ClipVertex, tex) + std::min(coords, 8u) * sizeof(ClipVertex::tex[0]);
+}
+void pack_vertices(std::span<const ClipVertex> vertices, unsigned coords, std::uint8_t* out);
+inline void pack_vertices(std::span<const ClipVertex> vertices, unsigned coords, std::vector<std::uint8_t>& out) {
+    out.resize(vertices.size() * packed_stride(coords));
+    pack_vertices(vertices, coords, out.data());
+}
 
 struct TextureKey {
     std::uint32_t address = 0, image = 0, palette = 0;
@@ -167,6 +179,9 @@ public:
         for (const auto i : indices) triangles.push_back(vertices[i]);
         draw(state, triangles);
     }
+    // The same with packed vertices, of the state's number of coordinates (pixel.texgens).
+    virtual void draw_packed(const DrawState& state, std::span<const std::uint8_t> vertices,
+                             std::span<const std::uint32_t> indices);
     // Clears the pixels of `rect` only: the colour's RGB if `color`, its alpha if `alpha`, the
     // depth if `depth`. `rgba` is 0xAABBGGRR, `z` 24 bits.
     virtual void clear(Rect rect, std::uint32_t rgba, std::uint32_t z, bool color, bool alpha, bool depth) = 0;

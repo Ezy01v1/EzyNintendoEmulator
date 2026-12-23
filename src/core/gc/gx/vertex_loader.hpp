@@ -79,12 +79,15 @@ struct PrimitiveRange;
 // Consecutive primitive commands of one VAT group, whole, as the FIFO or a display list has them.
 struct RawBatch {
     std::span<const std::uint8_t> commands;
+    std::size_t last = 0;  // where the last command starts
     std::uint32_t vertex_bytes = 0;
     std::uint8_t vat = 0;
 };
-// Decodes a batch into empty vectors, and gives `state` its last normal.
-void load_batch(const RawBatch& batch, State& state, std::span<const std::uint8_t> mem1,
+// Decodes a batch into empty vectors.
+void load_batch(const RawBatch& batch, const State& state, std::span<const std::uint8_t> mem1,
                 std::vector<PrimitiveRange>& ranges, std::vector<LoadedVertex>& vertices);
+// Gives `state` the batch's last normal, if it has one, without decoding the rest.
+void take_last_normal(const RawBatch& batch, State& state, std::span<const std::uint8_t> mem1);
 
 // The bytes the loader reads for one vertex of VAT group `vat`, from its own decoding plan. It
 // equals VertexFormat::vertex_size (load_vertices asserts it); throws GxError where that is

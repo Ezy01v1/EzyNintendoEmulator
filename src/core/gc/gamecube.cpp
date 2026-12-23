@@ -108,18 +108,14 @@ void GameCube::queue_batch(const gx::RawBatch& batch, bool in_mem1) {
     auto& state = gx_.state();
     const gx::CullMode cull = gx::cull_mode(state);
     const auto primitive = static_cast<gx::Primitive>((batch.commands[0] & 0x78) >> 3);
-    if (cull == gx::CullMode::All && primitive < gx::Primitive::Lines) {
-        // Its last normal still counts.
-        if (gx::loads_normals(state)) draws_->push(state, {}, cull, batch, in_mem1);
-        return;
-    }
+    // For later draws without normals, also if nothing of this one is drawn.
+    gx::take_last_normal(batch, state, state.mem1());
+    if (cull == gx::CullMode::All && primitive < gx::Primitive::Lines) return;
     if (try_queue(batch, cull, in_mem1)) return;
     draws_->drain();
-    state.set_last_normal(draws_->last_normal());
     std::vector<gx::PrimitiveRange> ranges;
     std::vector<gx::LoadedVertex> vertices;
     gx::load_batch(batch, state, state.mem1(), ranges, vertices);
-    draws_->set_last_normal(state.last_normal());
     draw_now(ranges, vertices, cull);
 }
 
@@ -151,7 +147,6 @@ void GameCube::set_threaded_gx(bool enabled) {
     if (enabled && !draws_) {
         draws_ = std::make_unique<gx::DrawQueue>(*backend_, memory_.mem1_alias());
         if (!memory_.mem1_alias().empty()) {
-            draws_->set_last_normal(gx_.state().last_normal());
             gx_.set_raw_sink({[this](const gx::RawBatch& batch, bool in_mem1) { queue_batch(batch, in_mem1); },
                               [this] { draws_->wait_loaded(); }});
             gx_.start_thread(memory_.mem1_alias());
@@ -167,7 +162,6 @@ void GameCube::set_threaded_gx(bool enabled) {
         gx_.sync();
         gx_.stop_thread();
         draws_->drain();
-        if (!memory_.mem1_alias().empty()) gx_.state().set_last_normal(draws_->last_normal());
         gx_.set_raw_sink({});
         gx_.set_draw_fence({});
         texture_cache_.set_draw_fence({});

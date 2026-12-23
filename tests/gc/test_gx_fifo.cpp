@@ -1114,7 +1114,7 @@ TEST_CASE("a machine with graphics threads draws the same triangles and answers 
     }
     CHECK(threaded.gc->gx().counters().vertices == plain.gc->gx().counters().vertices);
     CHECK(threaded.gc->gx().counters().primitives == plain.gc->gx().counters().primitives);
-    threaded.gc->set_threaded_gx(false);
+    threaded.gc->set_threaded_gx(false);  // waits for all of it
     CHECK(threaded.gc->gx().state().last_normal() == plain.gc->gx().state().last_normal());
     REQUIRE(threaded.backend->draws.size() == plain.backend->draws.size());
     CHECK(plain.backend->draws.size() > 200);
