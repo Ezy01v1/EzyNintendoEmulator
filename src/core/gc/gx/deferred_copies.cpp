@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <utility>
 
@@ -106,8 +107,8 @@ bool DeferredCopies::available() {
 #endif
 }
 
-DeferredCopies::DeferredCopies(Backend& backend, std::span<std::uint8_t> mem1)
-    : backend_(backend), mem1_(mem1), base_(reinterpret_cast<std::uintptr_t>(mem1.data()) & ~(kPage - 1)) {
+DeferredCopies::DeferredCopies(Backend& backend, std::span<std::uint8_t> mem1, std::span<std::uint8_t> alias)
+    : backend_(backend), mem1_(mem1), raw_(alias.empty() ? mem1 : alias), aliased_(!alias.empty()), base_(reinterpret_cast<std::uintptr_t>(mem1.data()) & ~(kPage - 1)) {
     page_refs_.resize((reinterpret_cast<std::uintptr_t>(mem1.data()) + mem1.size() - base_ + kPage - 1) / kPage);
     page_steps_.resize(page_refs_.size());
     pending_.reserve(kMaxPending);
@@ -137,6 +138,7 @@ DeferredCopies::~DeferredCopies() {
 }
 
 void DeferredCopies::check() {
+    std::lock_guard lock(mutex_);
     if (failure_) std::rethrow_exception(std::exchange(failure_, {}));
 }
 
@@ -166,12 +168,12 @@ void DeferredCopies::close(const Pending& p) const {
     }
 }
 
-// The caller has opened the pages.
+// Without an alias the caller has opened the pages.
 void DeferredCopies::save_edges(Pending& p) const {
     const auto pages = guarded(p);
     const auto begin = reinterpret_cast<std::uintptr_t>(mem1_.data()) + p.dest, end = begin + p.bytes();
     const auto first = base_ + pages.first * kPage, last = base_ + (pages.last + 1) * kPage;
-    const auto all = mem1_.subspan(p.dest, p.bytes());
+    const auto all = raw_.subspan(p.dest, p.bytes());
     const auto head = all.first(first > begin ? first - begin : 0), tail = all.last(end > last ? end - last : 0);
     p.head.assign(head.begin(), head.end());
     p.tail.assign(tail.begin(), tail.end());
@@ -196,7 +198,9 @@ void DeferredCopies::protect(Pages pages, bool accessible) const {
 }
 
 void DeferredCopies::begin_copy() {
+    std::lock_guard lock(mutex_);
     check();
+    resolve_fetched();
     for (const auto ticket : retired_) backend_.release_copy(ticket);
     retired_.clear();
 }
@@ -213,9 +217,9 @@ void DeferredCopies::add(Pending p) {
         const auto touched = pages_of(p.dest, p.bytes());
         const bool shared = (touched.first < pages.first && page_refs_[touched.first]) ||
                             (touched.last > pages.last && page_refs_[touched.last]);
-        if (shared) open(p);
+        if (shared && !aliased_) open(p);
         save_edges(p);
-        if (shared) close(p);
+        if (shared && !aliased_) close(p);
         const auto wanted = std::exchange(*old, p);
         backend_.release_copy(wanted.ticket);
         ++counters_.dropped;
@@ -229,7 +233,7 @@ void DeferredCopies::add(Pending p) {
         return;
     }
     try {
-        open(p);
+        if (!aliased_) open(p);
         save_edges(p);
         for (auto page = pages.first; page <= pages.last; ++page) ++page_refs_[page];
         close(p);
@@ -242,6 +246,7 @@ void DeferredCopies::add(Pending p) {
 
 bool DeferredCopies::defer_xfb(Rect src, std::uint32_t dest, std::uint32_t stride, float y_scale, float gamma,
                                std::uint32_t filter_sum) {
+    std::lock_guard lock(mutex_);
     if (src.width <= 0 || src.height <= 0 || (src.width & 1) || !(y_scale > 0 && y_scale <= 256)) return false;
     Pending p;
     p.xfb = true;
@@ -265,6 +270,7 @@ bool DeferredCopies::defer_xfb(Rect src, std::uint32_t dest, std::uint32_t strid
 }
 
 std::size_t DeferredCopies::defer_texture(const TextureCopy& copy, Rect src, std::uint32_t dest, std::uint32_t stride) {
+    std::lock_guard lock(mutex_);
     const auto size = texture_copy_size(copy, src);
     if (size.padded_width <= 0 || size.padded_height <= 0) return 0;
     Pending p;
@@ -287,6 +293,7 @@ std::size_t DeferredCopies::defer_texture(const TextureCopy& copy, Rect src, std
 }
 
 void DeferredCopies::prepare_write(std::uint32_t at, std::size_t bytes) {
+    std::lock_guard lock(mutex_);
     if (pending_.empty() || !bytes || at + bytes > mem1_.size()) return;
     const auto target = pages_of(at, bytes);
     resolve([&](const Pending& p) {
@@ -296,10 +303,17 @@ void DeferredCopies::prepare_write(std::uint32_t at, std::size_t bytes) {
 }
 
 void DeferredCopies::prepare_access(std::uint32_t at, std::size_t bytes) {
+    std::lock_guard lock(mutex_);
     resolve([&](const Pending& p) { return at < p.dest + p.bytes() && p.dest < at + bytes; });
 }
 
+// The copies without a page of their own whose bytes are here: an access beside one costs more.
+void DeferredCopies::resolve_fetched() {
+    resolve([&](const Pending& p) { return p.bytes() < kPage && p.head.empty() && p.tail.empty() && backend_.copy_fetched(p.ticket); });
+}
+
 void DeferredCopies::end_field() {
+    std::lock_guard lock(mutex_);
     check();
     for (auto& p : pending_) {
         if ((p.head.empty() && p.tail.empty()) || ++p.fields > 2) continue;
@@ -313,6 +327,7 @@ void DeferredCopies::end_field() {
 }
 
 TextureHandle DeferredCopies::texture(std::uint32_t address, TextureFormat format, int width, int height) {
+    std::lock_guard lock(mutex_);
     const auto it = std::ranges::find_if(pending_, [&](const Pending& p) { return !p.xfb && p.dest == address; });
     if (it == pending_.end()) return {};
     auto& p = *it;
@@ -335,13 +350,14 @@ TextureHandle DeferredCopies::texture(std::uint32_t address, TextureFormat forma
 }
 
 SharedPicture DeferredCopies::show(std::uint32_t address, std::uint32_t stride, int width, int height) {
+    std::lock_guard lock(mutex_);
     const auto it = std::ranges::find_if(pending_, [&](const Pending& p) {
         return p.xfb && p.dest == address && p.stride == stride && p.width * 2 == width && p.y_scale == 1 &&
                std::cmp_greater_equal(p.rows, height);
     });
     if (it == pending_.end() || height <= 0) return {};
     // The edges are not protected: the guest may have drawn there since.
-    const auto all = mem1_.subspan(it->dest, it->bytes());
+    const auto all = raw_.subspan(it->dest, it->bytes());
     if (!it->head.empty() && !std::ranges::equal(it->head, all.first(it->head.size()))) return {};
     if (!it->tail.empty() && !std::ranges::equal(it->tail, all.last(it->tail.size()))) return {};
     auto picture = backend_.show_copy(it->ticket, height);
@@ -364,16 +380,30 @@ void DeferredCopies::render(const Pending& p, std::span<std::uint8_t> out, std::
     }
 }
 
-void DeferredCopies::write(const Pending& p) {
-    const auto all = mem1_.subspan(p.dest, p.bytes());
-    const auto head = all.first(p.head.size()), tail = all.last(p.tail.size());
-    bytes_.assign(head.begin(), head.end());
-    bytes_.insert(bytes_.end(), tail.begin(), tail.end());
-    render(p, mem1_, p.dest);
-    for (std::size_t i = 0; i < head.size(); ++i)
-        if (bytes_[i] != p.head[i]) head[i] = bytes_[i];
-    for (std::size_t i = 0; i < tail.size(); ++i)
-        if (bytes_[head.size() + i] != p.tail[i]) tail[i] = bytes_[head.size() + i];
+// Only what the guest has not changed since the copy.
+void DeferredCopies::update_edges(Pending& p) {
+    const auto update = [](std::span<std::uint8_t> now, std::vector<std::uint8_t>& saved, const std::uint8_t* copied) {
+        for (std::size_t i = 0; i < now.size(); ++i) {
+            if (now[i] != saved[i]) continue;
+            now[i] = saved[i] = copied[i];
+        }
+    };
+    const auto all = raw_.subspan(p.dest, p.bytes());
+    update(all.first(p.head.size()), p.head, bytes_.data());
+    update(all.last(p.tail.size()), p.tail, bytes_.data() + bytes_.size() - p.tail.size());
+}
+
+void DeferredCopies::write(Pending& p) {
+    if (p.head.empty() && p.tail.empty()) return render(p, raw_, p.dest);
+    // The guest may be using the edges.
+    const auto all = raw_.subspan(p.dest, p.bytes());
+    bytes_.assign(all.begin(), all.end());
+    std::ranges::copy(p.head, bytes_.begin());
+    std::ranges::copy(p.tail, bytes_.end() - static_cast<std::ptrdiff_t>(p.tail.size()));
+    render(p, bytes_, 0);
+    const auto middle = p.bytes() - p.head.size() - p.tail.size();
+    std::memcpy(all.data() + p.head.size(), bytes_.data() + p.head.size(), middle);
+    update_edges(p);
 }
 
 void DeferredCopies::write_edges(Pending& p) {
@@ -382,57 +412,67 @@ void DeferredCopies::write_edges(Pending& p) {
     std::ranges::copy(p.head, bytes_.begin());
     std::ranges::copy(p.tail, bytes_.end() - static_cast<std::ptrdiff_t>(p.tail.size()));
     render(p, bytes_, 0);
-    open(p);
-    const auto update = [](std::span<std::uint8_t> now, std::vector<std::uint8_t>& saved, const std::uint8_t* copied) {
-        for (std::size_t i = 0; i < now.size(); ++i) {
-            if (now[i] != saved[i]) continue;
-            now[i] = saved[i] = copied[i];
-        }
-    };
-    const auto all = mem1_.subspan(p.dest, p.bytes());
-    update(all.first(p.head.size()), p.head, bytes_.data());
-    update(all.last(p.tail.size()), p.tail, bytes_.data() + bytes_.size() - p.tail.size());
-    close(p);
+    if (!aliased_) open(p);
+    update_edges(p);
+    if (!aliased_) close(p);
 }
 
 template <typename Which>
 void DeferredCopies::resolve(Which which) {
     const auto chosen = std::stable_partition(pending_.begin(), pending_.end(), [&](const Pending& p) { return !which(p); });
     if (chosen == pending_.end()) return;
-    const std::vector<Pending> work(chosen, pending_.end());
+    std::vector<Pending> work(std::make_move_iterator(chosen), std::make_move_iterator(pending_.end()));
     pending_.erase(chosen, pending_.end());
     for (const auto& p : work) {
         const auto pages = guarded(p);
         for (auto page = pages.first; page <= pages.last; ++page) --page_refs_[page];
-        open(p);
+        if (!aliased_) open(p);
         retired_.push_back(p.ticket);
     }
     std::exception_ptr failure;
     try {
-        for (const auto& p : work) {
+        for (auto& p : work) {
             write(p);
             ++counters_.resolved;
         }
     } catch (...) {
         failure = std::current_exception();
     }
-    // Another copy may protect the first or last page of these.
-    for (const auto& p : work) close(p);
+    // Another copy may protect the first or last page of these. With an alias the pages open now
+    // that the bytes are there.
+    for (const auto& p : work) {
+        if (aliased_) open(p);
+        close(p);
+    }
     if (failure) std::rethrow_exception(failure);
 }
 
 void DeferredCopies::resolve_all() {
+    std::lock_guard lock(mutex_);
     resolve([](const Pending&) { return true; });
 }
 
 DeferredCopies::Fault DeferredCopies::on_fault(std::uintptr_t address) noexcept {
     if (address < base_) return Fault::NotOurs;
     const auto page = (address - base_) / kPage;
-    if (page >= page_refs_.size() || !page_refs_[page]) return Fault::NotOurs;
+    if (page >= page_refs_.size()) return Fault::NotOurs;
+    std::lock_guard lock(mutex_);
+    if (!page_refs_[page]) {
+        // The other thread may have just opened it.
+#ifdef _WIN32
+        MEMORY_BASIC_INFORMATION now;
+        if (VirtualQuery(reinterpret_cast<void*>(address), &now, sizeof(now)) && now.Protect == PAGE_READWRITE) return Fault::Retry;
+#endif
+        return Fault::NotOurs;
+    }
     ++counters_.faults;
     const auto at = address - reinterpret_cast<std::uintptr_t>(mem1_.data());
+    // Beside the copies, unless they can be written without waiting.
     const bool beside = std::ranges::none_of(pending_, [&](const Pending& p) {
         return at < p.dest + p.bytes() && p.dest < at + kMaxAccess;
+    }) && std::ranges::any_of(pending_, [&](const Pending& p) {
+        const auto pages = guarded(p);
+        return pages.first <= page && page <= pages.last && !backend_.copy_fetched(p.ticket);
     });
     try {
         if (beside && page_steps_[page] < kMaxSteps && open_pages_.size() < open_pages_.capacity()) {
@@ -453,6 +493,7 @@ DeferredCopies::Fault DeferredCopies::on_fault(std::uintptr_t address) noexcept 
 }
 
 void DeferredCopies::end_step() noexcept {
+    std::lock_guard lock(mutex_);
     for (const auto page : open_pages_) {
         if (!page_refs_[page]) continue;
         try {

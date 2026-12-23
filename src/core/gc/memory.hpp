@@ -52,8 +52,8 @@ public:
     // MEM1 as bytes in guest (big-endian) order, for bulk copies (the HLE boot, DMA).
     [[nodiscard]] std::span<std::uint8_t> mem1() { return mem1_.bytes(); }
     [[nodiscard]] std::span<const std::uint8_t> mem1() const { return mem1_.bytes(); }
-    // The same bytes for another thread to read (GuestRam); empty if there is no such view.
-    [[nodiscard]] std::span<const std::uint8_t> mem1_alias() const { return mem1_.alias(); }
+    // The same bytes, past any page protection (GuestRam); empty if there is no such view.
+    [[nodiscard]] std::span<std::uint8_t> mem1_alias() { return mem1_.alias(); }
 
     std::uint8_t read8(std::uint32_t paddr) override;
     std::uint16_t read16(std::uint32_t paddr) override;

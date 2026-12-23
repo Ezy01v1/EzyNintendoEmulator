@@ -6,9 +6,14 @@
 #include <string>
 
 #include "gc/gekko/gekko.hpp"
+#include "gc/gx/deferred_copies.hpp"
 #include "gc/gx/efb_copy.hpp"
 #include "gc/memory.hpp"
 #include "gc/pi.hpp"
+
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace ezy::gc {
 
@@ -74,7 +79,9 @@ std::uint32_t next_block(std::uint32_t at, std::uint32_t base, std::uint32_t end
 }
 }  // namespace
 
-GxFifo::GxFifo(Pi& pi, std::span<std::uint8_t> mem1) : pi_(pi), mem1_(mem1), state_(mem1) {}
+GxFifo::GxFifo(Pi& pi, std::span<std::uint8_t> mem1) : pi_(pi), mem1_(mem1), state_(mem1), read_(mem1) {}
+
+GxFifo::~GxFifo() { stop_thread(); }
 
 // --- The write-gather pipe ---
 
@@ -98,7 +105,10 @@ void GxFifo::burst() {
     std::copy_n(gather_.data, kBurst, mem1_.begin() + at);
     counters_.fifo_bytes += kBurst;
     pi_.set_fifo_write_pointer(at == pi_.fifo_end() ? pi_.fifo_base() : at + kBurst);
-    if (cp_ctrl_ & kGpLinkEnable) {  // Dolphin's GatherPipeBursted
+    const bool linked = (cp_ctrl_ & kGpLinkEnable) != 0;  // Dolphin's GatherPipeBursted
+    if (worker_ && linked && (cp_ctrl_ & (kGpReadEnable | kBpEnable)) == kGpReadEnable) return notice_burst();
+    sync();
+    if (linked) {
         wptr_ = next_block(wptr_, base_, end_);
         distance_ += kBurst;
     }
@@ -106,6 +116,7 @@ void GxFifo::burst() {
 }
 
 void GxFifo::reset_pipe() {
+    sync();
     gather_.count = 0;
     pending_.clear();
     pending_blocks_.clear();
@@ -135,19 +146,48 @@ void GxFifo::update_cp_irq() {
 }
 
 void GxFifo::run_cp() {
+    consume();
+    update_cp_irq();
+}
+
+void GxFifo::consume() {
     ++mem1_epoch_;  // CPU, FIFO writes and DMA may have changed any texture since our last call.
     gx::ScopedTimer timer(backend_->profile, &gx::Profile::run_cp);
     while ((cp_ctrl_ & kGpReadEnable) && distance_ != 0 && !at_breakpoint()) {
         const std::uint32_t at = rptr_;
-        if (std::uint64_t{at} + kBurst > mem1_.size()) {
+        if (std::uint64_t{at} + kBurst > read_.size()) {
             throw BusError("the CP's FIFO read at " + hex32(at) + " is outside MEM1", at);
         }
-        pending_.insert(pending_.end(), mem1_.begin() + at, mem1_.begin() + at + kBurst);
-        pending_blocks_.push_back(at);
-        rptr_ = next_block(rptr_, base_, end_);
-        distance_ -= kBurst;  // a multiple of 32: its LO half is 32-byte aligned
+        // The blocks up to the wrap; one at a time if a breakpoint can come between them.
+        std::uint32_t length = kBurst;
+        if (!(cp_ctrl_ & kBpEnable) && at <= end_)
+            length = std::min({distance_, end_ - at + kBurst, static_cast<std::uint32_t>(read_.size() - at) & ~(kBurst - 1)});
+        rptr_ = next_block(at + length - kBurst, base_, end_);
+        distance_ -= length;  // a multiple of 32: its LO half is 32-byte aligned
+        const auto queue = [&](std::uint32_t from) {
+            pending_.insert(pending_.end(), read_.begin() + from, read_.begin() + at + length);
+            for (; from < at + length; from += kBurst) pending_blocks_.push_back(from);
+        };
+        if (pending_.empty()) {
+            // In place. What is left of the last command waits for the next blocks.
+            std::size_t ran = 0;
+            const auto keep = [&] {
+                if (ran == length) return;
+                queue(at + static_cast<std::uint32_t>(ran / kBurst * kBurst));
+                pending_pos_ = ran % kBurst;
+            };
+            try {
+                run_commands(read_.subspan(at, length), {false, true, at, 0}, ran);
+            } catch (...) {
+                keep();
+                throw;
+            }
+            keep();
+            continue;
+        }
+        queue(at);
 
-        const Source source{false, 0, pending_pos_};
+        const Source source{false, false, 0, pending_pos_};
         std::size_t ran = 0;
         try {
             run_commands(std::span<const std::uint8_t>(pending_).subspan(pending_pos_), source, ran);
@@ -162,11 +202,148 @@ void GxFifo::run_cp() {
         pending_blocks_.erase(pending_blocks_.begin(), pending_blocks_.begin() + static_cast<std::ptrdiff_t>(done));
         pending_pos_ -= done * kBurst;
     }
-    update_cp_irq();
+}
+
+// --- The thread ---
+
+namespace {
+thread_local bool on_worker = false;
+// The Gekko and the thread mostly wait for each other for less than a wake-up takes.
+constexpr int kSpins = 4000;
+template <typename Ready>
+bool spin(Ready ready) {
+    for (int i = 0; i < kSpins; ++i) {
+        if (ready()) return true;
+#if defined(_M_X64) || defined(__SSE2__)
+        _mm_pause();
+#endif
+    }
+    return false;
+}
+constexpr std::uint64_t kStop = ~std::uint64_t{0};
+constexpr std::uint64_t kSubmitBursts = 16, kMaxBehind = 1024;
+
+bool needs_sync(std::uint8_t reg) { return reg == kBpDrawDone || reg == kBpToken || reg == kBpTokenInt || reg == kBpCopy; }
+
+// Whether LOAD_BP_REG of one of those registers can start in these bytes, the first being the
+// one before `block`. (Any two such bytes count, also inside other data.)
+bool may_need_sync(std::uint8_t before, const std::uint8_t* block) {
+    std::uint8_t bytes[GxFifo::kBurst + 1];
+    bytes[0] = before;
+    std::memcpy(bytes + 1, block, GxFifo::kBurst);
+#if defined(_M_X64) || defined(__SSE2__)
+    auto found = _mm_setzero_si128();
+    for (int i = 0; i < 32; i += 16) {
+        const auto op = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bytes + i));
+        const auto reg = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bytes + i + 1));
+        const auto is = [&](std::uint8_t r) { return _mm_cmpeq_epi8(reg, _mm_set1_epi8(static_cast<char>(r))); };
+        const auto any = _mm_or_si128(_mm_or_si128(is(kBpDrawDone), is(kBpToken)), _mm_or_si128(is(kBpTokenInt), is(kBpCopy)));
+        found = _mm_or_si128(found, _mm_and_si128(any, _mm_cmpeq_epi8(op, _mm_set1_epi8(0x61))));
+    }
+    return _mm_movemask_epi8(found) != 0;
+#else
+    for (std::size_t i = 0; i < GxFifo::kBurst; ++i)
+        if (bytes[i] == 0x61 && needs_sync(bytes[i + 1])) return true;
+    return false;
+#endif
+}
+}  // namespace
+
+void GxFifo::start_thread(std::span<const std::uint8_t> mem1) {
+    if (worker_) return;
+    read_ = mem1;
+    state_.set_mem1(mem1);
+    worker_ = std::make_unique<Worker>();
+    worker_->thread = std::thread([this] { work(); });
+}
+
+void GxFifo::stop_thread() {
+    if (!worker_) return;
+    auto& w = *worker_;
+    submit();
+    w.waiting = true;  // the thread must not wait for us
+    w.waiting.notify_one();
+    for (auto done = w.done.load(); done != w.given; done = w.done.load()) w.done.wait(done);
+    w.submitted = kStop;
+    w.submitted.notify_one();
+    w.thread.join();
+    worker_.reset();
+    read_ = mem1_;
+    state_.set_mem1(mem1_);
+}
+
+void GxFifo::submit() {
+    auto& w = *worker_;
+    if (w.given == w.written) return;
+    w.given = w.written;
+    w.submitted.store(w.given);
+    w.submitted.notify_one();
+}
+
+void GxFifo::notice_burst() {
+    auto& w = *worker_;
+    const bool now = w.sync_next;
+    w.sync_next = may_need_sync(w.last, gather_.data);  // its value can be in the next burst
+    w.last = gather_.data[kBurst - 1];
+    ++w.written;
+    if (now || w.sync_next || w.wanted.load(std::memory_order_relaxed)) return sync();
+    if (w.written - w.given >= kSubmitBursts) submit();
+    // The FIFO is a ring in MEM1: do not let the guest come round over what is not read yet.
+    const std::uint64_t most = std::min<std::uint64_t>(kMaxBehind, (end_ - base_) / kBurst / 2);
+    if (w.written - w.done.load(std::memory_order_relaxed) > most) sync();
+}
+
+void GxFifo::sync() {
+    if (!worker_ || on_worker) return;
+    auto& w = *worker_;
+    submit();
+    if (w.done.load() != w.given) {
+        w.waiting = true;
+        if (w.wanted) w.waiting.notify_one();
+        const auto finished = [&] { return w.done.load(std::memory_order_acquire) == w.given; };
+        if (!spin(finished))
+            for (auto done = w.done.load(); done != w.given; done = w.done.load()) w.done.wait(done);
+        w.waiting = false;
+        w.wanted = false;
+    }
+    if (w.failure) std::rethrow_exception(w.failure);
+}
+
+void GxFifo::await_gekko() {
+    if (!on_worker) return;
+    auto& w = *worker_;
+    if (w.waiting) return;
+    // Only for a command in a display list: the Gekko saw the others coming.
+    w.wanted = true;
+    w.waiting.wait(false);
+}
+
+void GxFifo::work() {
+    on_worker = true;
+    auto& w = *worker_;
+    std::uint64_t at = 0;
+    for (;;) {
+        spin([&] { return w.submitted.load(std::memory_order_acquire) != at; });
+        w.submitted.wait(at);
+        const auto to = w.submitted.load();
+        if (to == kStop) return;
+        if (!w.failure) {
+            try {
+                for (auto i = at; i != to; ++i) wptr_ = next_block(wptr_, base_, end_);
+                distance_ += static_cast<std::uint32_t>(to - at) * kBurst;
+                consume();
+            } catch (...) {
+                w.failure = std::current_exception();
+            }
+        }
+        at = to;
+        w.done.store(at);
+        if (w.waiting) w.done.notify_one();
+    }
 }
 
 std::uint32_t GxFifo::address_of(const Source& source, std::size_t offset) const {
-    if (source.list) return source.base + static_cast<std::uint32_t>(offset);
+    if (source.linear) return source.base + static_cast<std::uint32_t>(offset);
     const std::size_t k = source.origin + offset;
     return pending_blocks_[k / kBurst] + static_cast<std::uint32_t>(k % kBurst);
 }
@@ -295,7 +472,7 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
                             if (size + 3 > left - consumed || (consumed && total_vertices + count > 4096)) break;
                             const auto first = batch_.size();
                             with_address(address_of(source, pos + consumed), [&] {
-                                gx::append_vertices(batch_, state_, op & 7u, std::span(cmd + 3, size), count, mem1_);
+                                gx::append_vertices(batch_, state_, op & 7u, std::span(cmd + 3, size), count, read_);
                             });
                             ranges_.push_back({static_cast<std::uint8_t>((*cmd & 0x78) >> 3), batch_.size() - first});
                             consumed += size + 3;
@@ -319,7 +496,7 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
                     with_address(here(), [&] {
                         gx::ScopedTimer timer(backend_->profile, &gx::Profile::load_vertices);
                         loaded = gx::load_vertices(state_, op & 7u, std::span(p + 3, bytes - 3),
-                                                   static_cast<std::uint16_t>(vertices), mem1_);
+                                                   static_cast<std::uint16_t>(vertices), read_);
                     });
                     // Dolphin's vertex loader keeps the final raw normal even for draws culled later.
                     if (!loaded.empty() && loaded.back().has_normal) {
@@ -343,14 +520,15 @@ void GxFifo::call_display_list(std::uint32_t pointer, std::uint32_t raw_size) {
     // OpcodeDecoding's OnDisplayList(address & ~31, size & ~31), then Memmap's
     // GetSpanForAddress (address &= 0x3FFFFFFF): cached and uncached pointers reach MEM1.
     const std::uint32_t address = (pointer & 0x3FFFFFFF) & ~31u, size = raw_size & ~31u;
-    if (std::uint64_t{address} + size > mem1_.size()) {
+    if (std::uint64_t{address} + size > read_.size()) {
         throw BusError("display list at " + hex32(pointer) + " (physical " + hex32(address) + "), " + hex32(size) +
                            " bytes, runs past MEM1",
                        address);
     }
-    const Source source{true, address, 0};
+    if (deferred_) deferred_->prepare_access(address, size);
+    const Source source{true, true, address, 0};
     std::size_t done = 0;
-    run_commands(std::span<const std::uint8_t>(mem1_).subspan(address, size), source, done);
+    run_commands(read_.subspan(address, size), source, done);
     if (done != size) {
         const std::uint32_t at = address + static_cast<std::uint32_t>(done);
         throw BusError("display list at " + hex32(address) + " (" + hex32(size) + " bytes) ends inside the command at " +
@@ -360,14 +538,18 @@ void GxFifo::call_display_list(std::uint32_t pointer, std::uint32_t raw_size) {
 }
 
 void GxFifo::load_bp_reg(std::uint8_t reg, std::uint32_t value, std::uint32_t at) {
+    if (deferred_ && reg == 0x65)  // a palette
+        deferred_->prepare_access(state_.bp(0x64) << 5 & 0x01FFFFFF, std::size_t{value >> 10 & 0x7FF} * 32);
     // The state applies the BP mask (Dolphin's LoadBPReg) and stops on an unknown register.
     with_address(at, [&] { state_.load_bp(std::uint32_t{reg} << 24 | value); });
     const std::uint32_t stored = state_.bp(reg);
+    if (reg == 0x66) ++mem1_epoch_;  // the guest says that it changed textures
     run_bp_effect(reg, stored, at);
     if (bp_sink_ && gx::State::bp_has_side_effect(reg)) bp_sink_(std::uint32_t{reg} << 24 | stored);
 }
 
 void GxFifo::run_bp_effect(std::uint8_t reg, std::uint32_t stored, std::uint32_t at) {
+    if (needs_sync(reg)) await_gekko();
     switch (reg) {
         case kBpDrawDone:
             if ((stored & 0xFF) != 0x02) {
@@ -418,6 +600,7 @@ std::uint32_t& GxFifo::fifo_register(std::uint32_t offset) {
 }
 
 std::uint16_t GxFifo::cp_read16(std::uint32_t offset) {
+    sync();
     wait_loaded();  // these registers also tell how far the GX is
     if (offset == kCpStatus) return cp_status();
     if (offset == kCpCtrl) return cp_ctrl_;
@@ -431,6 +614,7 @@ std::uint16_t GxFifo::cp_read16(std::uint32_t offset) {
 }
 
 void GxFifo::cp_write16(std::uint32_t offset, std::uint16_t value) {
+    sync();
     if (offset == kCpCtrl) {
         cp_ctrl_ = value & kCtrlBits;
         run_cp();  // turning reading on (or a breakpoint off) reads what waits
@@ -470,6 +654,7 @@ void GxFifo::update_pe_irq() {
 }
 
 std::uint16_t GxFifo::pe_read16(std::uint32_t offset) {
+    sync();
     if (offset <= kPeConfigLast && !(offset & 1)) return pe_config_[offset / 2];
     if (offset == kPeCtrl) return pe_ctrl_;
     if (offset == kPeToken) return pe_token_;
@@ -477,6 +662,7 @@ std::uint16_t GxFifo::pe_read16(std::uint32_t offset) {
 }
 
 void GxFifo::pe_write16(std::uint32_t offset, std::uint16_t value) {
+    sync();
     if (offset <= kPeConfigLast && !(offset & 1)) {
         pe_config_[offset / 2] = value;  // Z/alpha configuration: stored, no effect (drawing only)
         return;

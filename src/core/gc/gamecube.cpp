@@ -113,20 +113,12 @@ void GameCube::queue_batch(const gx::RawBatch& batch, bool in_mem1) {
         if (gx::loads_normals(state)) draws_->push(state, {}, cull, batch, in_mem1);
         return;
     }
-    if (in_mem1) {
-        // The other thread's view.
-        const auto at = batch.commands.data() - memory_.mem1().data();
-        const gx::RawBatch there{memory_.mem1_alias().subspan(static_cast<std::size_t>(at), batch.commands.size()),
-                                 batch.vertex_bytes, batch.vat};
-        if (try_queue(there, cull, true)) return;
-    } else if (try_queue(batch, cull, false)) {
-        return;
-    }
+    if (try_queue(batch, cull, in_mem1)) return;
     draws_->drain();
     state.set_last_normal(draws_->last_normal());
     std::vector<gx::PrimitiveRange> ranges;
     std::vector<gx::LoadedVertex> vertices;
-    gx::load_batch(batch, state, memory_.mem1(), ranges, vertices);
+    gx::load_batch(batch, state, state.mem1(), ranges, vertices);
     draws_->set_last_normal(state.last_normal());
     draw_now(ranges, vertices, cull);
 }
@@ -149,6 +141,7 @@ GameCube::~GameCube() {
     try {
         set_threaded_gx(false);
     } catch (...) {
+        gx_.stop_thread();
         backend_->set_queue({});  // the drawing thread had failed
         draws_.reset();
     }
@@ -161,6 +154,7 @@ void GameCube::set_threaded_gx(bool enabled) {
             draws_->set_last_normal(gx_.state().last_normal());
             gx_.set_raw_sink({[this](const gx::RawBatch& batch, bool in_mem1) { queue_batch(batch, in_mem1); },
                               [this] { draws_->wait_loaded(); }});
+            gx_.start_thread(memory_.mem1_alias());
         }
         if (backend_->queues_calls()) {
             backend_->set_queue({[this](gx::Backend::Work work) { return draws_->push(std::move(work)); },
@@ -170,6 +164,8 @@ void GameCube::set_threaded_gx(bool enabled) {
             texture_cache_.set_draw_fence([this] { draws_->drain(); });
         }
     } else if (!enabled && draws_) {
+        gx_.sync();
+        gx_.stop_thread();
         draws_->drain();
         if (!memory_.mem1_alias().empty()) gx_.state().set_last_normal(draws_->last_normal());
         gx_.set_raw_sink({});
@@ -183,7 +179,7 @@ void GameCube::set_threaded_gx(bool enabled) {
 bool GameCube::set_deferred_copies(bool enabled) {
     if (enabled && !gx::DeferredCopies::available()) return false;
     if (enabled && !deferred_) {
-        deferred_ = std::make_unique<gx::DeferredCopies>(*backend_, memory_.mem1());
+        deferred_ = std::make_unique<gx::DeferredCopies>(*backend_, memory_.mem1(), memory_.mem1_alias());
         gx_.set_deferred_copies(deferred_.get());
         texture_cache_.set_resident([this](std::uint32_t address, gx::TextureFormat format, int width, int height) {
             return deferred_->texture(address, format, width, height);
@@ -210,6 +206,7 @@ void GameCube::run_profiled_field(InstructionProfile& profile) {
 }
 
 void GameCube::end_field() {
+    gx_.sync();
     // Draws can go on into the next field if the backend keeps the order. The profile has to
     // hold whole fields, though.
     if (draws_ && (!backend_->queues_calls() || backend_->profile.enabled)) draws_->drain();
@@ -402,7 +399,10 @@ void GameCube::dispatch_events() {
     while (const auto due = scheduler_.pop_due()) {
         switch (due->type) {
             case EventType::ViLine:
-                if (vi_.on_event(due->when)) gx_.end_field();
+                if (vi_.on_event(due->when)) {
+                    gx_.sync();
+                    gx_.end_field();
+                }
                 break;
             case EventType::DiTransfer: di_.on_event(); break;
             case EventType::SiPoll: si_.on_event(due->when); break;

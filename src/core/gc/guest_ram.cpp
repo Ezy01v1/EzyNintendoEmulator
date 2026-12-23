@@ -17,11 +17,11 @@ GuestRam::GuestRam(std::size_t bytes) {
     if (const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
                                                 static_cast<DWORD>(bytes), nullptr)) {
         auto* first = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, bytes);
-        auto* second = first ? MapViewOfFile(section, FILE_MAP_READ, 0, 0, bytes) : nullptr;
+        auto* second = first ? MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, bytes) : nullptr;
         CloseHandle(section);  // the views keep it
         if (second) {
             bytes_ = {static_cast<std::uint8_t*>(first), bytes};
-            alias_ = {static_cast<const std::uint8_t*>(second), bytes};
+            alias_ = {static_cast<std::uint8_t*>(second), bytes};
             return;
         }
         if (first) UnmapViewOfFile(first);

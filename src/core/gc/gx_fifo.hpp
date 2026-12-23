@@ -3,11 +3,14 @@
 #include "gc/mem1_writes.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <span>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -153,6 +156,19 @@ public:
     GxFifo(const GxFifo&) = delete;
     GxFifo& operator=(const GxFifo&) = delete;
 
+    ~GxFifo() override;
+
+    // Has a thread of its own run the commands, reading `mem1`, a view of MEM1 it can use while
+    // the Gekko runs. The Gekko waits for it where it could tell the difference from running
+    // them at once, as without the thread: a draw done, a token or an EFB copy in the FIFO, any
+    // access to the CP's or PE's registers, and sync(). Sinks and the backend are then called
+    // on that thread. (What the guest changes in MEM1 before one of those points can reach
+    // earlier commands, as on the console.)
+    void start_thread(std::span<const std::uint8_t> mem1);
+    void stop_thread();
+    // Until every command written so far is done. Throws what one threw.
+    void sync();
+
     jit::GatherBuffer* buffer() noexcept override { return &gather_; }
     void write(std::span<const std::uint8_t> bytes) override;
     // The PI's FIFO reset (PI 0x18 bit 0, GXAbortFrame): the gathered bytes and the CP's
@@ -226,9 +242,10 @@ private:
     };
     // Where a run of commands comes from, for the addresses in errors.
     struct Source {
-        bool list;            // a display list (else the FIFO's queued blocks)
-        std::uint32_t base;   // the list's address
-        std::size_t origin;   // the FIFO: the run's first byte's index in pending_
+        bool list;            // a display list (else the FIFO)
+        bool linear;          // `base` is where the run is in MEM1: a list, or FIFO blocks in place
+        std::uint32_t base;
+        std::size_t origin;   // else: the run's first byte's index in pending_
     };
 
     std::uint16_t cp_read16(std::uint32_t offset);
@@ -240,6 +257,12 @@ private:
     // Reads and runs the FIFO while the CP may (see the class comment), then updates the CP
     // cause.
     void run_cp();
+    void consume();
+    // The thread.
+    void notice_burst();  // the Gekko has completed one that the thread will read
+    void submit();
+    void work();
+    void await_gekko();   // on it, before what the Gekko can see at once
     // Runs the complete commands at the start of `data`. `pos` ends as the bytes they took (a
     // command cut short by the end of `data` is left); it moves past each command as it
     // completes, so after a throw it is the offending command's offset.
@@ -291,6 +314,22 @@ private:
     std::vector<gx::PrimitiveRange> ranges_;
     std::vector<gx::LoadedVertex> batch_;
     BpSink bp_sink_;
+
+    // The thread, if it runs. Counts are bursts since it started.
+    struct Worker {
+        std::thread thread;
+        std::uint64_t written = 0;                 // the Gekko's: completed, submitted or not
+        std::uint64_t given = 0;                   // the Gekko's copy of `submitted`
+        std::uint8_t last = 0;                     // the last byte written
+        bool sync_next = false;                    // a command to wait for may end in the next burst
+        alignas(64) std::atomic<std::uint64_t> submitted{0};
+        alignas(64) std::atomic<std::uint64_t> done{0};
+        std::atomic<bool> waiting{false};          // the Gekko is in sync()
+        std::atomic<bool> wanted{false};           // the thread needs it there
+        std::exception_ptr failure;                // with it nothing more runs
+    };
+    std::unique_ptr<Worker> worker_;
+    std::span<const std::uint8_t> read_;  // MEM1 for whoever runs the commands
 
     // PE
     std::uint16_t pe_ctrl_ = 0;  // the two enables

@@ -195,6 +195,8 @@ public:
     virtual std::uint32_t begin_texture_copy(const TextureCopy&, Rect) { return 0; }
     // The image will be read, though not yet: fetch it without making anybody wait here.
     virtual void prefetch_copy(std::uint32_t /*ticket*/) {}
+    // Whether read_copy() would not wait. A backend that cannot tell says no.
+    [[nodiscard]] virtual bool copy_fetched(std::uint32_t /*ticket*/) const { return false; }
     // Waits for the image, rows top first and tightly packed.
     virtual void read_copy(std::uint32_t /*ticket*/, std::span<std::uint32_t>) {
         throw BackendError("this backend has no deferred copies");

@@ -108,6 +108,7 @@ public:
     // Guest memory for indexed XF loads and texture reads.
     explicit State(std::span<const std::uint8_t> mem1 = {});
     [[nodiscard]] std::span<const std::uint8_t> mem1() const { return mem1_; }
+    void set_mem1(std::span<const std::uint8_t> mem1) { mem1_ = mem1; }
     // What load_batch() and transform() need, for other threads. No TLUT or MEM1 span.
     void copy_vertex_state_from(const State& source) {
         vertex_ = source.vertex_;

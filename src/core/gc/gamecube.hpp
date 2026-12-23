@@ -123,7 +123,10 @@ public:
     Exi& exi() { return exi_; }
     Ai& ai() { return ai_; }
     Dsp& dsp() { return dsp_; }
-    GxFifo& gx() { return gx_; }
+    GxFifo& gx() {
+        gx_.sync();
+        return gx_;
+    }
     gx::Backend& backend() { return *backend_; }
     Disc& disc() { return *disc_; }
 

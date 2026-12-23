@@ -1012,7 +1012,7 @@ TEST_CASE("the render queue preserves strip boundaries, drains across wraps and 
     CHECK_THROWS_AS(queue.push(xf, {}, gx::CullMode::None, ranges, vertices), gx::GxError);
 }
 
-TEST_CASE("vertices decoded on another thread give the same triangles") {
+TEST_CASE("a machine with graphics threads draws the same triangles and answers the guest the same") {
     struct Recorder final : gx::Backend {
         std::vector<std::vector<gx::ClipVertex>> draws;
         void draw(const gx::DrawState&, std::span<const gx::ClipVertex> t) override { draws.emplace_back(t.begin(), t.end()); }
@@ -1081,6 +1081,12 @@ TEST_CASE("vertices decoded on another thread give the same triangles") {
             }
         };
         for (int part = 0; part < 6; ++part) {
+            // What the guest can see, both in the FIFO and in a list, anywhere in a burst.
+            for (auto* to : {&commands, &list}) {
+                to->nop(static_cast<int>(random(32)));
+                if (random(3) == 0) to->bp(random(2) ? 0x47 : 0x48, random(0x10000));
+                if (random(4) == 0) to->bp(0x45, 2);
+            }
             const bool normals = random(3) != 0;
             const auto cull = random(4) << 14;
             for (auto* to : {&commands, &list}) {
@@ -1092,7 +1098,19 @@ TEST_CASE("vertices decoded on another thread give the same triangles") {
         for (std::uint32_t i = 0; i < list.b.size(); ++i)
             for (auto* m : {&plain, &threaded}) m->gc->memory().write8(0x230000 + i, list.b[i]);
         commands.call_dl(0x230000, static_cast<std::uint32_t>(list.b.size())).bp(0x45, 2).pad();
-        for (auto* m : {&plain, &threaded}) m->gc->gx().write(commands.b);
+        constexpr std::uint32_t kPe = 0x0C001000, kPiCause = 0x0C003000;
+        std::array<std::uint32_t, 2> seen{};
+        for (auto* m : {&plain, &threaded}) {
+            auto& bus = m->gc->memory();
+            // Through the bus, as the Gekko.
+            for (std::size_t i = 0; i < commands.b.size(); i += 4)
+                bus.write32(Memory::kPipeBase, std::uint32_t{commands.b[i]} << 24 | std::uint32_t{commands.b[i + 1]} << 16 |
+                                                   std::uint32_t{commands.b[i + 2]} << 8 | commands.b[i + 3]);
+            auto& s = seen[m == &threaded];
+            s = bus.read32(kPiCause) ^ std::uint32_t{bus.read16(kPe + kPeToken)} << 16;
+            bus.write16(kPe + kPeCtrl, static_cast<std::uint16_t>(kTokenEnable | kFinishEnable | (round % 2 ? kTokenAck | kFinishAck : 0)));
+        }
+        REQUIRE(seen[0] == seen[1]);
     }
     CHECK(threaded.gc->gx().counters().vertices == plain.gc->gx().counters().vertices);
     CHECK(threaded.gc->gx().counters().primitives == plain.gc->gx().counters().primitives);

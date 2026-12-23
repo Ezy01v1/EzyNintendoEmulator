@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <condition_variable>
@@ -16,7 +17,7 @@
 
 namespace ezy::gc::gx {
 
-// One producer (CP) and two consumers in a row: the loader decodes vertices, the drawer does XF,
+// Producers (the CP; the Gekko for the backend's own work) and two consumers in a row: the loader decodes vertices, the drawer does XF,
 // rasterization and the backend's own work. Guest memory is read by the producer and, only for
 // vertices and only until wait_loaded(), by the loader.
 class DrawQueue {
@@ -33,10 +34,12 @@ class DrawQueue {
     Backend& backend_;
     std::vector<Job> jobs_ = std::vector<Job>(kJobs);
     std::mutex mutex_;
-    std::condition_variable work_, space_, raw_, loaded_;
+    std::mutex producer_;  // of a whole push()
+    std::condition_variable work_, space_, done_, raw_, loaded_;
     std::size_t head_ = 0, tail_ = 0, count_ = 0;
     std::size_t next_raw_ = 0, unloaded_ = 0;  // the first job the loader has not passed; how many
-    std::uint64_t pushed_ = 0, awaited_ = 0;  // jobs, numbered from 1; the one wait() is for
+    static constexpr auto kNone = ~std::uint64_t{0};
+    std::uint64_t pushed_ = 0, awaited_ = kNone;  // jobs, numbered from 1; the first a wait() is for
     bool stopping_ = false;
     std::exception_ptr failure_;
     std::span<const std::uint8_t> mem1_;
@@ -72,7 +75,7 @@ class DrawQueue {
             }
             next_raw_ = (next_raw_ + 1) % jobs_.size();
             if (unloaded_-- == count_) work_.notify_one();
-            if (!unloaded_) loaded_.notify_one();
+            if (!unloaded_) loaded_.notify_all();
         }
     }
 
@@ -80,7 +83,8 @@ class DrawQueue {
     void fail() {
         if (!failure_) failure_ = std::current_exception();
         space_.notify_one();
-        loaded_.notify_one();
+        done_.notify_all();
+        loaded_.notify_all();
         raw_.notify_one();
         work_.notify_one();
     }
@@ -124,7 +128,11 @@ class DrawQueue {
             }
             head_ = (head_ + 1) % jobs_.size();
             --count_;
-            if (!count_ || count_ + 1 == jobs_.size() || pushed_ - count_ == awaited_) space_.notify_one();
+            if (count_ + 1 == jobs_.size()) space_.notify_one();
+            if (pushed_ - count_ >= awaited_) {
+                awaited_ = kNone;  // who still waits says so again
+                done_.notify_all();
+            }
         }
     }
 
@@ -172,8 +180,11 @@ public:
     void wait(std::uint64_t number) {
         ScopedTimer timer(backend_.profile, &Profile::drain);
         std::unique_lock lock(mutex_);
-        awaited_ = number ? number : pushed_;
-        space_.wait(lock, [&] { return pushed_ - count_ >= awaited_ || failure_; });
+        if (!number) number = pushed_;
+        while (pushed_ - count_ < number && !failure_) {
+            awaited_ = std::min(awaited_, number);
+            done_.wait(lock);
+        }
         if (failure_) std::rethrow_exception(failure_);
     }
 
@@ -190,6 +201,7 @@ public:
     void set_last_normal(std::array<float, 3> normal) { last_normal_ = normal; }
 
     std::uint64_t push(Backend::Work work) {
+        std::lock_guard one(producer_);
         std::unique_lock lock(mutex_);
         reserve(lock).work = std::move(work);
         return publish();
@@ -198,6 +210,7 @@ public:
     void push(const State& state, const DrawState& draw, CullMode cull,
               std::span<const PrimitiveRange> ranges, std::vector<LoadedVertex>& vertices) {
         ScopedTimer timer(backend_.profile, &Profile::enqueue);
+        std::lock_guard one(producer_);
         std::unique_lock lock(mutex_);
         auto& job = reserve(lock);
         lock.unlock();
@@ -214,6 +227,7 @@ public:
     // Commands that are not in MEM1 are copied.
     void push(const State& state, const DrawState& draw, CullMode cull, const RawBatch& batch, bool in_mem1) {
         ScopedTimer timer(backend_.profile, &Profile::enqueue);
+        std::lock_guard one(producer_);
         std::unique_lock lock(mutex_);
         auto& job = reserve(lock);
         lock.unlock();

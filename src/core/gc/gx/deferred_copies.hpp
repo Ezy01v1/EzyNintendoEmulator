@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -26,8 +27,11 @@ namespace ezy::gc::gx {
 // - A copy with no page of its own is protected with whatever is beside it. An access that
 //   cannot reach the copied bytes runs alone, as a single step with the page open, and leaves
 //   the copy pending. A page that needs it too often is resolved instead.
-// - All MEM1 accesses and all calls happen on one thread (the CP's producer). The backend has to
-//   queue its own work behind the draws (Backend::queues_calls) if another thread makes those.
+// - With `alias`, a second view of MEM1 without the protection, two threads can use this: the
+//   Gekko, whose accesses fault, and the CP, which reads the alias and calls prepare_access()
+//   for what a copy may have written. Copies are only made while the Gekko waits. Without it
+//   all MEM1 accesses and all calls happen on one thread. The backend has to queue its own work
+//   behind the draws (Backend::queues_calls) if another thread makes those.
 // - Host page protection does not cover system calls: do not pass MEM1 to ReadFile or WriteFile.
 // - Pending ranges never overlap. A page can hold several, and ordinary data beside them.
 // - A backend failure inside the fault handler cannot be thrown through the faulting code. It
@@ -45,7 +49,7 @@ public:
         std::uint64_t shown = 0;          // pictures shown from a copy without MEM1
     };
 
-    DeferredCopies(Backend& backend, std::span<std::uint8_t> mem1);
+    DeferredCopies(Backend& backend, std::span<std::uint8_t> mem1, std::span<std::uint8_t> alias = {});
     ~DeferredCopies();
     DeferredCopies(const DeferredCopies&) = delete;
     DeferredCopies& operator=(const DeferredCopies&) = delete;
@@ -121,11 +125,16 @@ private:
     // Resolves the pending copies selected by `which` (called with each).
     template <typename Which> void resolve(Which which);
     void render(const Pending& p, std::span<std::uint8_t> out, std::uint32_t at);
-    void write(const Pending& p);
+    void write(Pending& p);
     void write_edges(Pending& p);
+    void update_edges(Pending& p);  // from bytes_, the whole copy
+    void resolve_fetched();
 
+    std::recursive_mutex mutex_;  // of every public call but the constant ones
     Backend& backend_;
     std::span<std::uint8_t> mem1_;
+    std::span<std::uint8_t> raw_;  // where this reads and writes: the alias, or mem1_
+    const bool aliased_;           // raw_ can be used without opening pages
     std::uintptr_t base_ = 0;             // mem1_'s first host page
     std::vector<std::uint8_t> page_refs_;  // pending copies per host page
     std::vector<std::uint8_t> page_steps_;  // steps since a copy last covered the page

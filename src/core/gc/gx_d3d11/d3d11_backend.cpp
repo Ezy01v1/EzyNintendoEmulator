@@ -337,6 +337,10 @@ public:
     void prefetch_copy(std::uint32_t ticket) override;
     std::uint32_t begin_xfb_copy(Rect rect, float gamma, std::uint32_t filter_sum) override;
     std::uint32_t begin_texture_copy(const TextureCopy& copy, Rect src) override;
+    [[nodiscard]] bool copy_fetched(std::uint32_t ticket) const override {
+        const auto& slot = copies_[ticket - 1];
+        return !slot.fetching && slot.serial && slot.small_ready.load(std::memory_order_acquire) == slot.serial;
+    }
     void read_copy(std::uint32_t ticket, std::span<std::uint32_t> out) override;
     TextureHandle copy_texture(std::uint32_t ticket, EfbCopyFormat copy, TextureFormat format, int w, int h) override;
     SharedPicture show_copy(std::uint32_t ticket, int height) override;
