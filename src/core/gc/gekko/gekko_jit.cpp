@@ -1049,7 +1049,8 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
         auto physical = start - 0x80000000u;
         const bool fast = cached_code && physical < kFastRamSize;
         if (!fast) {
-            const auto translated = cpu.translate(start, true, false);
+            // Code in pages runs in the interpreter: its mapping can change under a block.
+            const auto translated = cpu.translate_block(start, true, false);
             if (!translated) break;
             physical = *translated;
         }

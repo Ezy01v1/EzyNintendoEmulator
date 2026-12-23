@@ -489,10 +489,14 @@ void op_dcbz_l(Gekko& cpu, u32 w) {
     if ((cpu.state().hid0 & Gekko::kHid0Dce) == 0) GekkoOps::raise_alignment(cpu, ea, w);
     zero_block(cpu, ea);
 }
-// No caches, store buffers or TLB are modeled: memory is always coherent, so these change
+// No caches or store buffers are modeled: memory is always coherent, so these change
 // nothing. (icbi will matter to a JIT: it is where compiled code gets invalidated.)
 void op_cache_no_effect(Gekko&, u32) {}
-void op_supervisor_no_effect(Gekko& cpu, u32) { GekkoOps::require_supervisor(cpu); }  // dcbi, tlbie, tlbsync
+void op_supervisor_no_effect(Gekko& cpu, u32) { GekkoOps::require_supervisor(cpu); }  // dcbi, tlbsync
+void op_tlbie(Gekko& cpu, u32 w) {
+    GekkoOps::require_supervisor(cpu);
+    cpu.invalidate_tlb(reg(cpu, rb(w)));
+}
 
 // ---- System --------------------------------------------------------------------------------------
 
@@ -674,7 +678,7 @@ void install_integer_ops(GekkoDecodeTables& t) {
     x31[278] = op_cache_no_effect;  // dcbt
     x31[279] = load_op<ea_x, load_half, false>;  // lhzx
     x31[284] = op_eqv;
-    x31[306] = op_supervisor_no_effect;  // tlbie
+    x31[306] = op_tlbie;
     x31[311] = load_op<ea_xu, load_half, true>;  // lhzux
     x31[316] = op_xor;
     x31[339] = op_mfspr;

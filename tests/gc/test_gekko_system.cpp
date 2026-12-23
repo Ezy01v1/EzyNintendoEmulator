@@ -129,6 +129,116 @@ TEST_CASE("an address no BAT covers raises DSI with DAR and DSISR") {
     CHECK(f.bus.read32(0x00500000) == 0);
 }
 
+namespace {
+// A page table of 64 KiB at 0x20000 and one page: VSID 0x123456 for segment 7.
+constexpr std::uint32_t kTable = 0x20000, kVsid = 0x123456;
+// Writes the entry of `ea` into slot `slot` of its group (the secondary one if asked).
+std::uint32_t map_page(GekkoFixture& f, std::uint32_t ea, std::uint32_t page, bool secondary = false, std::uint32_t slot = 0) {
+    std::uint32_t hash = (kVsid & 0x7FFFF) ^ ((ea >> 12) & 0xFFFF);
+    if (secondary) hash = ~hash;
+    const std::uint32_t at = kTable + ((hash << 6) & 0xFFC0) + slot * 8;
+    f.bus.write32(at, 0x80000000 | (kVsid << 7) | (secondary ? 0x40u : 0u) | ((ea >> 22) & 0x3F));
+    f.bus.write32(at + 4, page);
+    return at + 4;
+}
+void use_pages(GekkoFixture& f, std::uint32_t segment = kVsid) {
+    boot_bats(f.cpu);
+    f.cpu.set_spr(spr::kSdr1, kTable);
+    f.cpu.state().sr[7] = segment;
+    f.cpu.set_msr(kIr | kDr | kMe);
+}
+constexpr std::uint32_t tlbie(int rb) { return (31u << 26) | (static_cast<std::uint32_t>(rb) << 11) | (306u << 1); }
+}  // namespace
+
+TEST_CASE("pages translate what no BAT maps, with their R and C bits") {
+    GekkoFixture f;
+    use_pages(f);
+    const std::uint32_t pte = map_page(f, 0x7E345000, 0x00041000 | 2);
+    f.bus.write32(0x41678, 0xCAFEF00D);
+    f.cpu.set_gpr(4, 0x7E345678);
+    CHECK(f.cpu.translate(0x7E345678, false, true) == 0x41678u);
+    CHECK_FALSE(f.cpu.translate_block(0x7E345678, false, false).has_value());
+    CHECK(f.bus.read32(pte) == 0x00041002);  // looking changes nothing
+    load_at(f, 0x3000, 0x80003000, {lwz(3, 0, 4), stw(3, 4, 4)});
+    f.run(1);
+    CHECK(f.cpu.gpr(3) == 0xCAFEF00D);
+    CHECK(f.bus.read32(pte) == 0x00041102);  // R
+    f.run(1);
+    CHECK(f.bus.read32(0x4167C) == 0xCAFEF00D);
+    CHECK(f.bus.read32(pte) == 0x00041182);  // R and C
+
+    // The last slot of the secondary group.
+    map_page(f, 0x7E346000, 0x00050000 | 2, true, 7);
+    CHECK(f.cpu.translate(0x7E346010, false, false) == 0x50010u);
+    // A page that is not there: DSI, and the handler can map it and retry.
+    f.cpu.set_gpr(4, 0x7E347000);
+    f.cpu.set_pc(0x80003004);
+    f.run(1);
+    CHECK(f.cpu.pc() == 0x300);
+    CHECK(f.cpu.spr(spr::kDar) == 0x7E347004);
+    CHECK(f.cpu.spr(spr::kDsisr) == 0x42000000);
+    map_page(f, 0x7E347000, 0x00060000 | 2);
+    f.cpu.set_msr(kIr | kDr | kMe);
+    f.cpu.set_pc(f.cpu.spr(spr::kSrr0));
+    f.run(1);
+    CHECK(f.bus.read32(0x60004) == 0xCAFEF00D);
+}
+
+TEST_CASE("the TLB keeps a page until tlbie") {
+    GekkoFixture f;
+    use_pages(f);
+    const std::uint32_t pte = map_page(f, 0x7E345000, 0x00041000 | 2);
+    f.bus.write32(0x41000, 1);
+    f.bus.write32(0x42000, 2);
+    f.cpu.set_gpr(4, 0x7E345000);
+    load_at(f, 0x3000, 0x80003000, {lwz(3, 0, 4), lwz(5, 0, 4), tlbie(4), lwz(6, 0, 4)});
+    f.run(1);
+    f.bus.write32(pte, 0x00042000 | 2);
+    f.run(3);
+    CHECK(f.cpu.gpr(3) == 1);
+    CHECK(f.cpu.gpr(5) == 1);
+    CHECK(f.cpu.gpr(6) == 2);
+}
+
+TEST_CASE("page protection follows the segment's keys") {
+    // {segment bits, PP, load allowed, store allowed} for the supervisor.
+    struct Case { std::uint32_t key, pp; bool load, store; };
+    for (const auto& c : {Case{0, 0, true, true}, Case{0, 1, true, true}, Case{0, 2, true, true}, Case{0, 3, true, false},
+                          Case{0x40000000, 0, false, false}, Case{0x40000000, 1, true, false},
+                          Case{0x40000000, 2, true, true}, Case{0x40000000, 3, true, false},
+                          Case{0x20000000, 0, true, true}}) {
+        CAPTURE(c.key);
+        CAPTURE(c.pp);
+        GekkoFixture f;
+        use_pages(f, kVsid | c.key);
+        const std::uint32_t pte = map_page(f, 0x7E345000, 0x00041000 | c.pp);
+        f.cpu.set_gpr(4, 0x7E345000);
+        CHECK(f.cpu.translate(0x7E345000, false, false).has_value() == c.load);
+        CHECK(f.cpu.translate(0x7E345000, false, true).has_value() == c.store);
+        load_at(f, 0x3000, 0x80003000, {stw(3, 0, 4)});
+        f.run(1);
+        CHECK(f.cpu.pc() == (c.store ? 0x80003004u : 0x300u));
+        if (!c.store) CHECK(f.cpu.spr(spr::kDsisr) == 0x0A000000);
+        CHECK(((f.bus.read32(pte) & 0x80) != 0) == c.store);
+    }
+}
+
+TEST_CASE("code runs from pages, and not from a no-execute segment") {
+    GekkoFixture f;
+    use_pages(f);
+    map_page(f, 0x7E345000, 0x00003000 | 2);
+    load_at(f, 0x3000, 0x7E345000, {addi(3, 0, 5), addi(3, 3, 1)});
+    f.run(2);
+    CHECK(f.cpu.gpr(3) == 6);
+    CHECK(f.cpu.pc() == 0x7E345008);
+    f.cpu.state().sr[7] |= 0x10000000;
+    CHECK_FALSE(f.cpu.translate(0x7E345000, true, false).has_value());
+    f.cpu.set_pc(0x7E345000);
+    f.run(1);
+    CHECK(f.cpu.pc() == 0x400);
+    CHECK((f.cpu.spr(spr::kSrr1) & 0x78000000) == 0x10000000);
+}
+
 TEST_CASE("a fetch no IBAT covers raises ISI") {
     GekkoFixture f;
     auto& cpu = f.cpu;
@@ -316,7 +426,7 @@ TEST_CASE("sc, rfi, mtmsr, mfspr and mtspr of HID, SPRG, BAT, DEC, TB") {
     CHECK(cpu.gpr(8) == 1000);
     CHECK(cpu.gpr(9) == 0x89ABCDEF);
 
-    // Segment registers are stored (no page tables: BAT-only translation).
+    // Segment registers are stored.
     cpu.set_gpr(3, 0x20000005);
     cpu.set_gpr(4, 0xE0000000);
     f.load({mtsr(3, 3), mfsr(5, 3), mtsrin(3, 4), mfsrin(6, 4)});
