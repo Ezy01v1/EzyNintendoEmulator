@@ -56,15 +56,18 @@ std::string hex8(unsigned value) {
 [[noreturn]] void unmodeled(const char* block, std::uint32_t base, const char* what, std::uint32_t offset) {
     char b[16];
     std::snprintf(b, sizeof b, "%X", offset);
-    throw BusError(std::string(what) + " of the unmodeled " + block + " register at offset 0x" + b, base + offset);
+    throw UnmodeledRegister(std::string(what) + " of the unmodeled " + block + " register at offset 0x" + b, base + offset);
 }
 
-// Runs a state or loader call; a GxError gets the command's address in its message.
+// Runs a state or loader call; a GxError gets the command's address in its message, or goes to
+// the omissions (then this is false).
 template <typename Fn>
-void with_address(std::uint32_t at, Fn&& fn) {
+bool with_address(Omissions* omissions, std::uint32_t at, Fn&& fn) {
     try {
         fn();
+        return true;
     } catch (const gx::GxError& e) {
+        if (omissions && omissions->add(e.detail)) return false;
         throw gx::GxError(e.detail + " (the command at " + hex32(at) + ")", e.word_or_address);
     }
 }
@@ -383,7 +386,7 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
                 break;
             case 0x08:  // LOAD_CP_REG: register, value
                 if (left < 6) return;
-                with_address(here(), [&] { state_.load_cp(p[1], be32(p + 2)); });
+                with_address(omissions_, here(), [&] { state_.load_cp(p[1], be32(p + 2)); });
                 bytes = 6;
                 counted(GxCommand::LoadCpReg);
                 break;
@@ -400,7 +403,7 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
                 if (left < bytes) return;
                 std::array<std::uint32_t, 16> values{};
                 for (std::uint32_t i = 0; i < words; ++i) values[i] = be32(p + 5 + 4 * i);
-                with_address(here(), [&] {
+                with_address(omissions_, here(), [&] {
                     state_.load_xf(static_cast<std::uint16_t>(word), std::span(values).first(words));
                 });
                 counted(GxCommand::LoadXfReg);
@@ -411,7 +414,7 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
             case 0x30:
             case 0x38:  // LOAD_INDX_A..D: index, size - 1 and XF address (from the XF arrays in MEM1)
                 if (left < 5) return;
-                with_address(here(), [&] { state_.load_indexed((op >> 3) & 3, be32(p + 1)); });
+                with_address(omissions_, here(), [&] { state_.load_indexed((op >> 3) & 3, be32(p + 1)); });
                 bytes = 5;
                 counted(GxCommand::LoadIndexed);
                 break;
@@ -467,7 +470,7 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
                         ++primitives;
                     } while (source.list && op < 0xA8 && left - consumed >= 3 && primitives < 256 &&
                              (p[consumed] & 0xC7) == (op & 0xC7) && p[consumed] < 0xA8);
-                    with_address(here(), [&] {
+                    with_address(omissions_, here(), [&] {
                         raw_sink_.batch({{p, consumed}, last, *vertex_bytes, static_cast<std::uint8_t>(op & 7u)}, source.list);
                     });
                     counters_.commands[static_cast<std::size_t>(GxCommand::Primitive)] += primitives;
@@ -491,9 +494,11 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
                             const auto size = std::size_t{count} * *vertex_bytes;
                             if (size + 3 > left - consumed || (consumed && total_vertices + count > 4096)) break;
                             const auto first = batch_.size();
-                            with_address(address_of(source, pos + consumed), [&] {
-                                gx::append_vertices(batch_, state_, op & 7u, std::span(cmd + 3, size), count, read_);
-                            });
+                            if (!with_address(omissions_, address_of(source, pos + consumed), [&] {
+                                    gx::append_vertices(batch_, state_, op & 7u, std::span(cmd + 3, size), count, read_);
+                                })) {
+                                batch_.erase(batch_.begin() + static_cast<std::ptrdiff_t>(first), batch_.end());
+                            }
                             ranges_.push_back({static_cast<std::uint8_t>((*cmd & 0x78) >> 3), batch_.size() - first});
                             consumed += size + 3;
                             total_vertices += count;
@@ -504,7 +509,7 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
                         const auto& normal = batch_.back().normal;
                         state_.set_last_normal({normal[0], normal[1], normal[2]});
                     }
-                    batch_sink_(ranges_, batch_);
+                    with_address(omissions_, here(), [&] { batch_sink_(ranges_, batch_); });
                     counters_.commands[static_cast<std::size_t>(GxCommand::Primitive)] += ranges_.size();
                     counters_.primitives += ranges_.size();
                     counters_.vertices += total_vertices;
@@ -513,7 +518,7 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
                 }
                 if (draw_sink_) {
                     std::vector<gx::LoadedVertex> loaded;
-                    with_address(here(), [&] {
+                    with_address(omissions_, here(), [&] {
                         gx::ScopedTimer timer(backend_->profile, &gx::Profile::load_vertices);
                         loaded = gx::load_vertices(state_, op & 7u, std::span(p + 3, bytes - 3),
                                                    static_cast<std::uint16_t>(vertices), read_);
@@ -550,6 +555,7 @@ void GxFifo::call_display_list(std::uint32_t pointer, std::uint32_t raw_size) {
     std::size_t done = 0;
     run_commands(read_.subspan(address, size), source, done);
     if (done != size) {
+        if (omissions_ && omissions_->add("a display list that ends inside a command")) return;
         const std::uint32_t at = address + static_cast<std::uint32_t>(done);
         throw BusError("display list at " + hex32(address) + " (" + hex32(size) + " bytes) ends inside the command at " +
                            hex32(at),
@@ -561,7 +567,7 @@ void GxFifo::load_bp_reg(std::uint8_t reg, std::uint32_t value, std::uint32_t at
     if (deferred_ && reg == 0x65)  // a palette
         deferred_->prepare_access(state_.bp(0x64) << 5 & 0x01FFFFFF, std::size_t{value >> 10 & 0x7FF} * 32);
     // The state applies the BP mask (Dolphin's LoadBPReg) and stops on an unknown register.
-    with_address(at, [&] { state_.load_bp(std::uint32_t{reg} << 24 | value); });
+    with_address(omissions_, at, [&] { state_.load_bp(std::uint32_t{reg} << 24 | value); });
     const std::uint32_t stored = state_.bp(reg);
     if (reg == 0x66) ++mem1_epoch_;  // the guest says that it changed textures
     run_bp_effect(reg, stored, at);
@@ -573,6 +579,7 @@ void GxFifo::run_bp_effect(std::uint8_t reg, std::uint32_t stored, std::uint32_t
     switch (reg) {
         case kBpDrawDone:
             if ((stored & 0xFF) != 0x02) {
+                if (omissions_ && omissions_->add("BP draw done (0x45) with another value than 2")) return;
                 throw BusError("BP draw done (0x45) with the value " + hex32(stored) + " at " + hex32(at) +
                                    " is not modeled",
                                at);
@@ -601,7 +608,7 @@ void GxFifo::efb_copy(std::uint32_t copy, std::uint32_t at) {
     ++mem1_epoch_;
     if (fence_) fence_();
     gx::ScopedTimer timer(backend_->profile, &gx::Profile::efb_copy);
-    with_address(at, [&] { gx::efb_copy(state_, *backend_, mem1_, copy, at, writes_, deferred_); });
+    with_address(omissions_, at, [&] { gx::efb_copy(state_, *backend_, mem1_, copy, at, writes_, deferred_); });
 }
 
 // --- CP registers ---

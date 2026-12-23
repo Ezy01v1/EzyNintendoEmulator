@@ -114,6 +114,31 @@ TEST_CASE("MMIO accesses go to the handler registered for their block, by offset
     CHECK_THROWS_AS(memory.read32(0x0C00202C), BusError);
 }
 
+TEST_CASE("with omissions, what is not modeled reads 0 and is listed") {
+    struct Device final : MmioHandler {
+        std::uint16_t read16(std::uint32_t) override { throw UnmodeledRegister("a register", 0); }
+        std::uint32_t read32(std::uint32_t) override { throw BusError("something worse", 0); }
+        void write16(std::uint32_t, std::uint16_t) override { throw UnmodeledRegister("a register", 0); }
+        void write32(std::uint32_t, std::uint32_t) override {}
+    } device;
+    Memory memory;
+    memory.map_mmio(MmioBlock::Vi, &device);
+    CHECK_THROWS_AS(memory.read16(0x0C002000), UnmodeledRegister);
+    CHECK_THROWS_AS(memory.read32(0x08001000), BusError);  // the EFB
+    Omissions omissions;
+    memory.set_omissions(&omissions);
+    CHECK(memory.read16(0x0C002000) == 0);
+    memory.write16(0x0C002000, 1);
+    CHECK(memory.read32(0x08001000) == 0);
+    memory.write32(0x08001000, 1);
+    CHECK_THROWS_AS(memory.read32(0x0C002000), BusError);  // not a missing register
+    CHECK_THROWS_AS(memory.read32(0x02000000), BusError);
+    const auto list = omissions.list();
+    REQUIRE(list.size() == 2);
+    CHECK(list[0] == std::pair{std::string("a register"), std::uint64_t{2}});
+    CHECK(list[1].second == 2);
+}
+
 TEST_CASE("the write-gather pipe takes writes of every size in big-endian order") {
     Memory memory;
     CHECK_THROWS_AS(memory.write32(0x0C008000, 0), BusError);  // nothing behind it yet

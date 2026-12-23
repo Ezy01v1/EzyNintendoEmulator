@@ -1,6 +1,7 @@
 #include "gc/gx/primitives.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <utility>
 
@@ -84,7 +85,7 @@ void append(Assembler& as, std::uint8_t primitive) {
         case Primitive::LineStrip:
         case Primitive::Points:
             throw GxError(std::string(static_cast<Primitive>(primitive) == Primitive::Points ? "points" : "lines") +
-                              " (primitive " + std::to_string(primitive) + ") are not implemented yet",
+                              " (primitive " + std::to_string(primitive) + ") are not triangles yet",
                           primitive);
         default:
             throw GxError("primitive type " + std::to_string(primitive) + " does not exist", primitive);
@@ -92,6 +93,57 @@ void append(Assembler& as, std::uint8_t primitive) {
 }
 
 }  // namespace
+
+bool widen(const LineStyle& style, std::vector<PrimitiveRange>& ranges, std::vector<ClipVertex>& vertices) {
+    const auto wide = [](const PrimitiveRange& range) { return range.primitive >= static_cast<std::uint8_t>(Primitive::Lines); };
+    if (std::ranges::none_of(ranges, wide)) return false;
+    std::vector<ClipVertex> out;
+    // Two triangles between a and b, each moved to both sides by `x`, `y` of the screen (-1..1).
+    const auto grow = [](std::vector<ClipVertex>& to, const LineStyle::Size& size, const ClipVertex& v, float x, float y,
+                         float u, float t) {
+        auto& o = to.emplace_back(v);
+        o.pos[0] += x * v.pos[3];
+        o.pos[1] += y * v.pos[3];
+        for (unsigned i = 0; i < 8; ++i) {
+            if ((size.coordinates >> i & 1) == 0) continue;
+            o.tex[i][0] += u * size.texture;
+            o.tex[i][1] += t * size.texture;
+        }
+    };
+    const auto line = [&](const ClipVertex& a, const ClipVertex& b) {
+        const float dx = std::abs(b.pos[0] / b.pos[3] - a.pos[0] / a.pos[3]) * style.width;
+        const float dy = std::abs(b.pos[1] / b.pos[3] - a.pos[1] / a.pos[3]) * style.height;
+        const float x = dy > dx ? style.line.pixels / style.width : 0.0f;
+        const float y = dy > dx ? 0.0f : -style.line.pixels / style.height;
+        for (const auto& [v, side] : {std::pair{&a, -1.0f}, {&a, 1.0f}, {&b, -1.0f}, {&b, -1.0f}, {&a, 1.0f}, {&b, 1.0f}})
+            grow(out, style.line, *v, side * x, side * y, side > 0 ? 1.0f : 0.0f, 0.0f);
+    };
+    std::span<const ClipVertex> in = vertices;
+    for (const auto& range : ranges) {
+        if (range.count > in.size()) throw GxError("invalid primitive range", range.primitive);
+        const auto part = in.first(range.count);
+        in = in.subspan(range.count);
+        switch (static_cast<Primitive>(range.primitive)) {
+            case Primitive::Lines:
+                for (std::size_t i = 1; i < part.size(); i += 2) line(part[i - 1], part[i]);
+                break;
+            case Primitive::LineStrip:
+                for (std::size_t i = 1; i < part.size(); ++i) line(part[i - 1], part[i]);
+                break;
+            case Primitive::Points:
+                for (const auto& v : part) {
+                    const float x = style.point.pixels / style.width, y = style.point.pixels / style.height;
+                    for (const auto& [u, t] : {std::pair{0.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, 1.0f}, {0.0f, 1.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}})
+                        grow(out, style.point, v, (2 * u - 1) * x, (1 - 2 * t) * y, u, t);
+                }
+                break;
+            default: throw GxError("lines or points in a batch with triangles", range.primitive);
+        }
+    }
+    vertices = std::move(out);
+    ranges.assign(1, {static_cast<std::uint8_t>(Primitive::Triangles), vertices.size()});
+    return true;
+}
 
 std::vector<ClipVertex> assemble(std::uint8_t primitive, std::span<const ClipVertex> vertices, CullMode cull) {
     const PrimitiveRange whole{primitive, vertices.size()};

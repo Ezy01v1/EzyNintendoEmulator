@@ -40,6 +40,11 @@ struct BusError : GekkoError {
     bool pc_known;
 };
 
+// A device register that is not modeled: with Omissions, it reads 0 and ignores writes.
+struct UnmodeledRegister : BusError {
+    using BusError::BusError;
+};
+
 // Special-purpose register numbers (as mfspr/mtspr encode them, halves already swapped).
 namespace spr {
 inline constexpr int kXer = 1, kLr = 8, kCtr = 9, kDsisr = 18, kDar = 19, kDec = 22, kSdr1 = 25, kSrr0 = 26, kSrr1 = 27;

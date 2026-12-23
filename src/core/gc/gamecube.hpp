@@ -79,6 +79,10 @@ public:
     void dispatch_events();
     bool set_cpu_jit(bool enabled);
     void set_threaded_gx(bool enabled);
+    // Goes on without what is not modeled where it can (see Omissions), as a player wants, instead
+    // of stopping there. Off at the start.
+    void set_tolerant(bool enabled);
+    [[nodiscard]] const Omissions* omissions() const { return omissions_.get(); }
     // EFB copies stay on the GPU until something touches their bytes in MEM1. False if this
     // system cannot do it.
     bool set_deferred_copies(bool enabled);
@@ -146,6 +150,7 @@ private:
     void queue_batch(const gx::RawBatch& batch, bool in_mem1);
     [[nodiscard]] bool try_queue(const gx::RawBatch& batch, gx::CullMode cull, bool in_mem1);
 
+    std::unique_ptr<Omissions> omissions_;  // before all that points at it
     std::unique_ptr<gx::Backend> backend_;  // before gx_, which points at it
     gx::TextureCache texture_cache_;
     std::unique_ptr<Disc> disc_;

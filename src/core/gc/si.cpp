@@ -41,7 +41,7 @@ constexpr std::uint16_t kUseOrigin = 0x0080;
 [[noreturn]] void unmodeled(const char* what, std::uint32_t offset) {
     char b[16];
     std::snprintf(b, sizeof b, "%X", offset);
-    throw BusError(std::string(what) + " of the unmodeled serial interface register at offset 0x" + b, kBase + offset);
+    throw UnmodeledRegister(std::string(what) + " of the unmodeled serial interface register at offset 0x" + b, kBase + offset);
 }
 
 [[noreturn]] void device_error(const std::string& what, std::uint32_t value, std::uint32_t offset) {

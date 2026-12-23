@@ -144,8 +144,28 @@ BlendState blend_state(const State& state) {
 
 }  // namespace
 
+LineStyle line_style(const State& state) {
+    static constexpr std::array<float, 8> kGrowth = {0, 1.0f / 16, 1.0f / 8, 1.0f / 4, 1.0f / 2, 1, 1, 1};
+    const std::uint32_t size = state.bp(0x22);
+    LineStyle style;
+    style.line.pixels = static_cast<float>(size & 0xFF) / 6.0f;
+    style.point.pixels = static_cast<float>(size >> 8 & 0xFF) / 6.0f;
+    style.line.texture = kGrowth[size >> 16 & 7];
+    style.point.texture = kGrowth[size >> 19 & 7];
+    for (unsigned i = 0; i < 8; ++i) {
+        const std::uint32_t s = state.bp(static_cast<std::uint8_t>(0x30 + 2 * i));
+        style.line.coordinates = static_cast<std::uint8_t>(style.line.coordinates | (s >> 18 & 1) << i);
+        style.point.coordinates = static_cast<std::uint8_t>(style.point.coordinates | (s >> 19 & 1) << i);
+    }
+    const Viewport vp = state.viewport();
+    style.width = std::max(1.0f, std::abs(2.0f * vp.wd));
+    style.height = std::max(1.0f, std::abs(2.0f * vp.ht));
+    return style;
+}
+
 DrawState draw_state(const State& state) {
     DrawState d;
+    d.lines = line_style(state);
     const Viewport vp = state.viewport();
 
     // Scissor (ScissorResult and Best()).

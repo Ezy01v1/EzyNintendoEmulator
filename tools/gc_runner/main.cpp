@@ -19,6 +19,7 @@
 //   --cpu-jit: run supported blocks through the experimental Gekko JIT.
 //   --gc-async-copies: keep EFB copies on the GPU until something reads them (experimental).
 //   --gc-idle-skip: skip validated polling loops (experimental).
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -26,7 +27,9 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -95,6 +98,46 @@ bool parse_int(const char* text, int& value) {
     return ec == std::errc() && ptr == end && value >= 0;
 }
 
+// --press: what the pad holds from a field on.
+struct Press {
+    int from = 0, fields = 6;
+    ezy::gc::PadState pad;
+};
+std::optional<Press> parse_press(const std::string& text) {
+    Press press;
+    const auto colon = text.find(':');
+    if (colon == std::string::npos || !parse_int(text.substr(0, colon).c_str(), press.from)) return std::nullopt;
+    std::string names = text.substr(colon + 1);
+    if (const auto more = names.find(':'); more != std::string::npos) {
+        if (!parse_int(names.substr(more + 1).c_str(), press.fields)) return std::nullopt;
+        names.resize(more);
+    }
+    static const std::map<std::string, std::uint16_t> kButtons = {
+        {"left", 0x0001}, {"right", 0x0002}, {"down", 0x0004}, {"up", 0x0008}, {"z", 0x0010}, {"r", 0x0020},
+        {"l", 0x0040},    {"a", 0x0100},     {"b", 0x0200},    {"x", 0x0400},  {"y", 0x0800}, {"start", 0x1000}};
+    auto& pad = press.pad;
+    const std::map<std::string, std::pair<std::uint8_t*, std::uint8_t>> sticks = {
+        {"su", {&pad.stick_y, std::uint8_t{228}}}, {"sd", {&pad.stick_y, std::uint8_t{28}}},
+        {"sl", {&pad.stick_x, std::uint8_t{28}}},  {"sr", {&pad.stick_x, std::uint8_t{228}}},
+        {"cu", {&pad.c_y, std::uint8_t{228}}},     {"cd", {&pad.c_y, std::uint8_t{28}}},
+        {"cl", {&pad.c_x, std::uint8_t{28}}},      {"cr", {&pad.c_x, std::uint8_t{228}}}};
+    for (std::size_t at = 0; at <= names.size();) {
+        const auto end = std::min(names.find('+', at), names.size());
+        const auto name = names.substr(at, end - at);
+        if (const auto button = kButtons.find(name); button != kButtons.end()) {
+            pad.buttons = static_cast<std::uint16_t>(pad.buttons | button->second);
+            if (name == "l") pad.trigger_l = 255;
+            if (name == "r") pad.trigger_r = 255;
+        } else if (const auto stick = sticks.find(name); stick != sticks.end()) {
+            *stick->second.first = stick->second.second;
+        } else {
+            return std::nullopt;
+        }
+        at = end + 1;
+    }
+    return press;
+}
+
 // --dump-end.
 void print_jit_stats(const ezy::gc::GameCube& gc) {
     if (const auto* jit = gc.cpu_jit()) {
@@ -151,7 +194,8 @@ int usage() {
               << "       [--screenshot out.bmp [--screenshot-every N [--screenshot-from N]]]\n"
               << "       [--profile out.csv [--profile-from N]] [--gx-profile-from N]\n"
               << "       [--trace N] [--dump-end] [--gx-warp] [--cpu-jit] [--gc-idle-skip] [--gc-dual-core] [--gc-async-copies] [--gc-anisotropic]\n"
-              << "       [--wav out.wav]\n";
+              << "       [--wav out.wav] [--tolerant] [--press field:button[+button...][:fields]]...\n"
+              << "       buttons: a b x y z l r start up down left right, su sd sl sr (the stick), cu cd cl cr\n";
     return 2;
 }
 
@@ -162,6 +206,8 @@ int main(int argc, char* argv[]) {
     int fields = 600, trace = 64, stats_every = 60, screenshot_every = 0, screenshot_from = 0;
     int profile_from = 0, gx_profile_from = 0;
     std::string screenshot, profile_path, wav;
+    std::vector<Press> presses;
+    bool tolerant = false;
     bool dump_end = false, gx_warp = false, cpu_jit = false, idle_skip = false, threaded_gx = false, anisotropic = false;
     bool async_copies = false;
     for (int i = 2; i < argc; ++i) {
@@ -196,6 +242,12 @@ int main(int argc, char* argv[]) {
             if (!parse_int(argv[++i], screenshot_every) || screenshot_every <= 0) return usage();
         } else if (arg == "--screenshot-from" && i + 1 < argc) {
             if (!parse_int(argv[++i], screenshot_from) || screenshot_from <= 0) return usage();
+        } else if (arg == "--tolerant") {
+            tolerant = true;
+        } else if (arg == "--press" && i + 1 < argc) {
+            const auto press = parse_press(argv[++i]);
+            if (!press) return usage();
+            presses.push_back(*press);
         } else if (arg == "--wav" && i + 1 < argc) {
             wav = argv[++i];
         } else if (arg == "--screenshot" && i + 1 < argc) {
@@ -229,6 +281,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "The experimental GameCube CPU JIT is unavailable in this build.\n";
         return 2;
     }
+    gc->set_tolerant(tolerant);
     gc->set_idle_skip(idle_skip);
     gc->set_threaded_gx(threaded_gx);
     if (async_copies && !gc->set_deferred_copies(true)) {
@@ -259,8 +312,12 @@ int main(int argc, char* argv[]) {
     bool periodic_capture_failed = false;
     auto& timings = gc->backend().profile;
     timings.enabled = gx_profile_from == 1;
-    if (screenshot_every > 0 || gx_profile_from > 1) {
+    if (screenshot_every > 0 || gx_profile_from > 1 || !presses.empty()) {
         on_field = [&](int field) {
+            for (const auto& press : presses) {
+                if (field == press.from) gc->set_pad(press.pad);
+                if (field == press.from + press.fields) gc->set_pad({});
+            }
             if (field == gx_profile_from - 1) timings.enabled = true;
             if (screenshot_every > 0 && field >= screenshot_from && field % screenshot_every == 0) {
                 if (dump_end) {
@@ -316,6 +373,8 @@ int main(int argc, char* argv[]) {
     }
     if (cpu_jit) std::cerr << "Gekko JIT instructions: " << gc->jit_instructions() << '\n';
     if (idle_skip) std::cerr << "Gekko skipped polling instructions: " << gc->idle_instructions() << '\n';
+    if (const auto* omissions = gc->omissions())
+        for (const auto& [what, times] : omissions->list()) std::cout << "Left out " << times << " times: " << what << '\n';
     if (dump_end) dump_state(*gc);
     if (!wav.empty() && !write_wav(wav, gc->dsp().samples(), gc->ai().dma_sample_rate())) {
         std::cerr << "Could not write " << wav << '\n';

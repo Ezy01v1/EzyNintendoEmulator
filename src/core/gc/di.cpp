@@ -35,7 +35,7 @@ std::string hex32(std::uint32_t value) {
 [[noreturn]] void unmodeled(const char* what, std::uint32_t offset) {
     char b[16];
     std::snprintf(b, sizeof b, "%X", offset);
-    throw BusError(std::string(what) + " of the unmodeled DVD interface register at offset 0x" + b, kBase + offset);
+    throw UnmodeledRegister(std::string(what) + " of the unmodeled DVD interface register at offset 0x" + b, kBase + offset);
 }
 
 [[noreturn]] void command_error(const std::string& what, std::uint32_t cmd0) {

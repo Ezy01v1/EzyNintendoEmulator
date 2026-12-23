@@ -8,6 +8,7 @@
 #include "gc/gekko/cpu_bus.hpp"
 #include "gc/guest_ram.hpp"
 #include "gc/mmio.hpp"
+#include "gc/omissions.hpp"
 
 namespace ezy::gc {
 
@@ -19,7 +20,8 @@ namespace ezy::gc {
 //   0x0C008000-0x0C008FFF  the write-gather pipe (writes only)
 //   0xE0000000-0xE0003FFF  the locked cache, 16 KiB, only while HID2[LCE] is set
 // Anything else throws BusError with the address (as does an MMIO block nobody registered),
-// so an access the emulator does not model stops it instead of reading 0. Not mapped yet:
+// so an access the emulator does not model stops it instead of reading 0 (with Omissions, the
+// registers and the EFB read 0 and ignore writes). Not mapped yet:
 // the EFB (0x08000000) and the IPL ROM (0xFFF00000), which the HLE boot does not need.
 //
 // The locked cache follows HID2[LCE] (design: "cuando HID2 la activa"): the Gekko reports
@@ -40,6 +42,8 @@ public:
 
     // Registers (or with nullptr, removes) the handler of a register block. Not owned.
     void map_mmio(MmioBlock block, MmioHandler* handler) { mmio_[static_cast<std::size_t>(block)] = handler; }
+    // Not owned; nullptr (the default): an access that is not modeled throws.
+    void set_omissions(Omissions* omissions) { omissions_ = omissions; }
     // The write-gather pipe's consumer (or nullptr). Not owned.
     void set_write_gather_pipe(WriteGatherPipe* pipe) { pipe_ = pipe; }
     [[nodiscard]] static constexpr std::uint32_t mmio_block_base(MmioBlock block) {
@@ -78,11 +82,14 @@ private:
     // Everything that is not RAM: MMIO, the pipe, or a BusError.
     std::uint64_t read_io(std::uint32_t paddr, int bytes);
     void write_io(std::uint32_t paddr, std::uint64_t value, int bytes);
+    std::uint64_t read_device(std::uint32_t paddr, int bytes);
+    void write_device(std::uint32_t paddr, std::uint64_t value, int bytes);
 
     GuestRam mem1_{kMem1Size};
     std::vector<std::uint8_t> locked_cache_;
     std::array<MmioHandler*, kMmioBlockCount> mmio_{};
     WriteGatherPipe* pipe_ = nullptr;
+    Omissions* omissions_ = nullptr;
     bool locked_cache_enabled_ = false;  // HID2[LCE], as the Gekko last reported it
 };
 

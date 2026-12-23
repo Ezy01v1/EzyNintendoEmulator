@@ -15,6 +15,7 @@ std::string hex32(std::uint32_t value) {
     return text;
 }
 
+constexpr std::uint32_t kEfbBase = 0x08000000, kEfbSize = 0x04000000;
 constexpr const char* kBlockNames[kMmioBlockCount] = {"CP", "PE", "VI", "PI", "MI", "DSP", "DI", "SI", "EXI", "AI"};
 
 std::uint64_t load_be(const std::uint8_t* p, int bytes) {
@@ -55,6 +56,23 @@ MmioHandler& Memory::mmio(std::uint32_t paddr, std::uint32_t& offset) {
 }
 
 std::uint64_t Memory::read_io(std::uint32_t paddr, int bytes) {
+    try {
+        return read_device(paddr, bytes);
+    } catch (const UnmodeledRegister& e) {
+        if (!omissions_ || !omissions_->add(e.detail)) throw;
+        return 0;
+    }
+}
+
+void Memory::write_io(std::uint32_t paddr, std::uint64_t value, int bytes) {
+    try {
+        write_device(paddr, value, bytes);
+    } catch (const UnmodeledRegister& e) {
+        if (!omissions_ || !omissions_->add(e.detail)) throw;
+    }
+}
+
+std::uint64_t Memory::read_device(std::uint32_t paddr, int bytes) {
     if (paddr >= kMmioBase && paddr < kMmioEnd) {
         if (bytes == 2 || bytes == 4) {
             std::uint32_t offset = 0;
@@ -64,12 +82,13 @@ std::uint64_t Memory::read_io(std::uint32_t paddr, int bytes) {
         throw BusError(std::to_string(bytes * 8) + "-bit read of the hardware register at " + hex32(paddr), paddr);
     }
     if (paddr - kPipeBase < kPipeSize) throw BusError("read of the write-gather pipe at " + hex32(paddr), paddr);
+    if (paddr - kEfbBase < kEfbSize) throw UnmodeledRegister("the CPU's access to the EFB is not modeled", paddr);
     if (!locked_cache_enabled_ && paddr - kLockedCacheBase < kLockedCacheSize)
         throw BusError("access to the locked cache at " + hex32(paddr) + " while HID2[LCE] is clear", paddr);
     throw BusError(std::to_string(bytes * 8) + "-bit read of the unmapped physical address " + hex32(paddr), paddr);
 }
 
-void Memory::write_io(std::uint32_t paddr, std::uint64_t value, int bytes) {
+void Memory::write_device(std::uint32_t paddr, std::uint64_t value, int bytes) {
     if (paddr >= kMmioBase && paddr < kMmioEnd) {
         if (bytes == 2 || bytes == 4) {
             std::uint32_t offset = 0;
@@ -87,6 +106,7 @@ void Memory::write_io(std::uint32_t paddr, std::uint64_t value, int bytes) {
         pipe_->write(std::span<const std::uint8_t>(data, static_cast<std::size_t>(bytes)));
         return;
     }
+    if (paddr - kEfbBase < kEfbSize) throw UnmodeledRegister("the CPU's access to the EFB is not modeled", paddr);
     if (!locked_cache_enabled_ && paddr - kLockedCacheBase < kLockedCacheSize)
         throw BusError("access to the locked cache at " + hex32(paddr) + " while HID2[LCE] is clear", paddr);
     throw BusError(std::to_string(bytes * 8) + "-bit write of the unmapped physical address " + hex32(paddr), paddr);

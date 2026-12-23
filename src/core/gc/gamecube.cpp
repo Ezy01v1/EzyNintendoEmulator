@@ -97,8 +97,12 @@ void GameCube::draw_now(std::span<const gx::PrimitiveRange> ranges, std::vector<
         gx::ScopedTimer timer(backend_->profile, stage);
         return work();
     };
-    const auto clip = measure(&gx::Profile::transform, [&] { return gx::transform(gx_.state(), vertices); });
-    const auto triangles = measure(&gx::Profile::assemble, [&] { return gx::assemble_batch(ranges, clip, cull); });
+    auto clip = measure(&gx::Profile::transform, [&] { return gx::transform(gx_.state(), vertices); });
+    const auto triangles = measure(&gx::Profile::assemble, [&] {
+        std::vector<gx::PrimitiveRange> parts(ranges.begin(), ranges.end());
+        if (gx::widen(gx::line_style(gx_.state()), parts, clip)) cull = gx::CullMode::None;
+        return gx::assemble_batch(parts, clip, cull);
+    });
     if (triangles.empty()) return;
     const auto draw = prepare_draw();
     measure(&gx::Profile::draw, [&] { backend_->draw(draw, triangles); });
@@ -144,9 +148,18 @@ GameCube::~GameCube() {
     }
 }
 
+void GameCube::set_tolerant(bool enabled) {
+    const bool threaded = draws_ != nullptr;
+    set_threaded_gx(false);
+    omissions_ = enabled ? std::make_unique<Omissions>() : nullptr;
+    memory_.set_omissions(omissions_.get());
+    gx_.set_omissions(omissions_.get());
+    set_threaded_gx(threaded);
+}
+
 void GameCube::set_threaded_gx(bool enabled) {
     if (enabled && !draws_) {
-        draws_ = std::make_unique<gx::DrawQueue>(*backend_, memory_.mem1_alias());
+        draws_ = std::make_unique<gx::DrawQueue>(*backend_, memory_.mem1_alias(), 2, omissions_.get());
         if (!memory_.mem1_alias().empty()) {
             gx_.set_raw_sink({[this](const gx::RawBatch& batch, bool in_mem1) { queue_batch(batch, in_mem1); },
                               [this] { draws_->wait_loaded(); }});

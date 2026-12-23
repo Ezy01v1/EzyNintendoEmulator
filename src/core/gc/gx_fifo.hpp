@@ -20,6 +20,7 @@
 #include "gc/gx/vertex_loader.hpp"
 #include "gc/gx_vertex.hpp"
 #include "gc/mmio.hpp"
+#include "gc/omissions.hpp"
 
 namespace ezy::gc {
 
@@ -223,6 +224,8 @@ public:
     };
     void set_raw_sink(RawSink sink) { raw_sink_ = std::move(sink); }
     void set_bp_sink(BpSink sink) { bp_sink_ = std::move(sink); }
+    // Not owned; nullptr (the default): what is not modeled throws.
+    void set_omissions(Omissions* omissions) { omissions_ = omissions; }
 
 private:
     struct CpRegs final : MmioHandler {
@@ -289,6 +292,7 @@ private:
     std::span<std::uint8_t> mem1_;
     Mem1Writes writes_;
     gx::DeferredCopies* deferred_ = nullptr;
+    Omissions* omissions_ = nullptr;
     CpRegs cp_regs_{*this};
     PeRegs pe_regs_{*this};
 

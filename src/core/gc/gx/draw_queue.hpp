@@ -14,6 +14,7 @@
 #include "gc/gx/primitives.hpp"
 #include "gc/gx/transform.hpp"
 #include "gc/gx/vertex_loader.hpp"
+#include "gc/omissions.hpp"
 
 namespace ezy::gc::gx {
 
@@ -56,6 +57,7 @@ class DrawQueue {
     bool stopping_ = false;
     std::exception_ptr failure_;
     std::span<const std::uint8_t> mem1_;
+    Omissions* omissions_;
     std::vector<Prepared> spare_;  // used last, taken first: still in the cache
     std::thread drawer_;
     std::vector<std::thread> preparers_;
@@ -77,6 +79,7 @@ class DrawQueue {
                 spare_.pop_back();
             }
             lock.unlock();
+            bool loaded = false;
             try {
                 ranges.clear();
                 vertices.clear();
@@ -86,14 +89,28 @@ class DrawQueue {
                 }
                 lock.lock();
                 if (!--unloaded_) loaded_.notify_all();
+                loaded = true;
                 lock.unlock();
                 {
                     ScopedTimer timer(backend_.profile, &Profile::transform);
                     clip = transform(job.xf, vertices, std::move(clip));
                 }
                 ScopedTimer timer(backend_.profile, &Profile::assemble);
-                job.prepared.indices = assemble_indices(ranges, clip, job.cull, std::move(job.prepared.indices));
+                const auto cull = widen(job.draw.lines, ranges, clip) ? CullMode::None : job.cull;
+                job.prepared.indices = assemble_indices(ranges, clip, cull, std::move(job.prepared.indices));
                 if (!job.prepared.indices.empty()) pack_vertices(clip, job.draw.pixel.texgens, job.prepared.vertices);
+            } catch (const GxError& e) {
+                if (!omissions_ || !omissions_->add(e.detail)) {
+                    lock.lock();
+                    fail();
+                    return;
+                }
+                job.prepared.indices.clear();
+                if (!loaded) {
+                    lock.lock();
+                    if (!--unloaded_) loaded_.notify_all();
+                    lock.unlock();
+                }
             } catch (...) {
                 if (!lock.owns_lock()) lock.lock();
                 fail();
@@ -140,12 +157,19 @@ class DrawQueue {
                     }
                     {
                         ScopedTimer timer(backend_.profile, &Profile::assemble);
-                        triangles = assemble_indices(job.ranges, clip, job.cull, std::move(triangles));
+                        const auto cull = widen(job.draw.lines, job.ranges, clip) ? CullMode::None : job.cull;
+                        triangles = assemble_indices(job.ranges, clip, cull, std::move(triangles));
                     }
                     if (!triangles.empty()) {
                         ScopedTimer timer(backend_.profile, &Profile::draw);
                         backend_.draw_indexed(job.draw, clip, triangles);
                     }
+                }
+            } catch (const GxError& e) {
+                if (!omissions_ || !omissions_->add(e.detail)) {
+                    lock.lock();
+                    fail();
+                    return;
                 }
             } catch (...) {
                 lock.lock();
@@ -194,8 +218,9 @@ public:
     static constexpr std::size_t kJobs = 512;
 
     // With `mem1`, a view of it for other threads, push() also takes raw batches.
-    explicit DrawQueue(Backend& backend, std::span<const std::uint8_t> mem1 = {}, unsigned preparers = 2)
-        : backend_(backend), mem1_(mem1), drawer_([this] { draw(); }) {
+    explicit DrawQueue(Backend& backend, std::span<const std::uint8_t> mem1 = {}, unsigned preparers = 2,
+                       Omissions* omissions = nullptr)
+        : backend_(backend), mem1_(mem1), omissions_(omissions), drawer_([this] { draw(); }) {
         for (unsigned i = 0; !mem1.empty() && i < preparers; ++i) preparers_.emplace_back([this] { prepare(); });
     }
     ~DrawQueue() {

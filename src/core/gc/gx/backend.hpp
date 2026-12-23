@@ -122,11 +122,25 @@ struct TextureSampler {
     auto operator<=>(const TextureSampler&) const = default;
 };
 
+// How wide lines and points are (BP 0x22, and the texture coordinates BP 0x30 + 2n changes
+// across them). The GPU gets them as triangles (gx::widen).
+struct LineStyle {
+    struct Size {
+        float pixels = 0;            // the side of a point, or the width of a line
+        float texture = 0;           // what the coordinate grows from one side to the other
+        std::uint8_t coordinates = 0;  // which texture coordinates do
+        bool operator==(const Size&) const = default;
+    } line, point;
+    float width = 1, height = 1;  // the viewport
+    bool operator==(const LineStyle&) const = default;
+};
+
 // Everything a draw needs besides its vertices. The defaults draw colour 0 unblended,
 // untextured and without depth into the whole EFB. `textures` and `samplers` are by texture map
 // (the stages' texmap); a stage that samples needs its texture bound.
 struct DrawState {
     DrawViewport viewport;
+    LineStyle lines;
     Rect scissor{0, 0, kEfbWidth, kEfbHeight};
     DepthState depth;
     BlendState blend;

@@ -7,6 +7,11 @@
 
 namespace ezy::gc::gx {
 
+// BP 0x22 (SU_LPSIZE): the line width in bits 0-7 and the point size in bits 8-15, in sixths of
+// a pixel; how much a texture coordinate grows across them in bits 16-18 and 19-21 (0, 1/16,
+// 1/8, 1/4, 1/2, 1). BP 0x30 + 2n bits 18 and 19 choose the coordinates, for lines and points.
+LineStyle line_style(const State& state);
+
 // The parts of a DrawState that this task owns, from the GX registers (Dolphin master,
 // VideoCommon/BPFunctions.cpp ComputeScissorRects and SetScissorAndViewport, read 2026-11-28):
 // - scissor: BP 0x20 (top-left) and 0x21 (bottom-right), x in bits 12-22, y in bits 0-10, an

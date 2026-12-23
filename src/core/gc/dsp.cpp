@@ -46,7 +46,7 @@ std::string hex32(std::uint32_t value) {
 [[noreturn]] void unmodeled(const std::string& what, std::uint32_t offset) {
     char b[16];
     std::snprintf(b, sizeof b, "%X", offset);
-    throw BusError(what + " of the unmodeled DSP interface register at offset 0x" + b, kBase + offset);
+    throw UnmodeledRegister(what + " of the unmodeled DSP interface register at offset 0x" + b, kBase + offset);
 }
 
 void set_high(std::uint32_t& reg, std::uint16_t value) { reg = (reg & 0xFFFF) | (std::uint32_t{value} << 16); }

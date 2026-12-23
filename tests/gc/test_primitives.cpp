@@ -77,6 +77,63 @@ TEST_CASE("every primitive type yields the expected triangles") {
     }
 }
 
+TEST_CASE("lines and points become triangles of their width") {
+    gx::LineStyle style;
+    style.width = 100;
+    style.height = 50;
+    style.line = {2, 0.5f, 1};
+    style.point = {10, 1, 2};
+    const auto range = [](Primitive p, std::size_t n) { return std::vector{gx::PrimitiveRange{static_cast<std::uint8_t>(p), n}}; };
+
+    // Triangles stay as they are.
+    auto ranges = range(Primitive::Triangles, 3);
+    std::vector<gx::ClipVertex> v(3);
+    CHECK_FALSE(gx::widen(style, ranges, v));
+    CHECK(v.size() == 3);
+
+    // A flat line, 2 of 50 pixels high, or 4/50 of the screen from -1 to 1.
+    v = {xy(-0.5f, 0), xy(0.5f, 0)};
+    ranges = range(Primitive::Lines, 2);
+    REQUIRE(gx::widen(style, ranges, v));
+    REQUIRE(v.size() == 6);
+    CHECK(ranges[0].count == 6);
+    for (const auto& o : v) {
+        CHECK(std::abs(o.pos[0]) == 0.5f);
+        CHECK(std::abs(o.pos[1]) == doctest::Approx(2.0 / 50));
+        CHECK(o.tex[0][0] == (o.pos[1] < 0 ? 0.5f : 0.0f));  // the texture runs from the top
+        CHECK(o.tex[1][0] == 0);
+    }
+    // A steep one grows sideways, by the same on screen at any depth.
+    v = {xy(0, -0.5f), xy(0.1f, 0.5f)};
+    for (auto& o : v)
+        for (float& c : o.pos) c *= 4;
+    ranges = range(Primitive::LineStrip, 2);
+    REQUIRE(gx::widen(style, ranges, v));
+    CHECK(v[1].pos[0] / v[1].pos[3] == doctest::Approx(2.0 / 100));
+    CHECK(v[1].pos[1] / v[1].pos[3] == doctest::Approx(-0.5));
+    // Strips share their points; an odd one of a list is dropped.
+    v.assign(5, xy(0, 0));
+    ranges = range(Primitive::LineStrip, 5);
+    CHECK(gx::widen(style, ranges, v));
+    CHECK(v.size() == 24);
+    v.assign(5, xy(0, 0));
+    ranges = range(Primitive::Lines, 5);
+    CHECK(gx::widen(style, ranges, v));
+    CHECK(v.size() == 12);
+
+    v = {xy(0.25f, 0.25f)};
+    ranges = range(Primitive::Points, 1);
+    REQUIRE(gx::widen(style, ranges, v));
+    REQUIRE(v.size() == 6);
+    CHECK(v[0].pos[0] == doctest::Approx(0.25 - 0.1));
+    CHECK(v[0].pos[1] == doctest::Approx(0.25 + 0.2));
+    CHECK(v[5].pos[0] == doctest::Approx(0.25 + 0.1));
+    CHECK(v[5].pos[1] == doctest::Approx(0.25 - 0.2));
+    CHECK(v[5].tex[1][0] == 1);
+    CHECK(v[5].tex[1][1] == 1);
+    CHECK(v[5].tex[0][0] == 0);
+}
+
 TEST_CASE("a primitive with skipped vertices is assembled from the vertices loaded") {
     // A quad whose 4th vertex had position index 0xFF: the loader gives 3 vertices, and
     // Dolphin's IndexGenerator, handed the loaded count, draws them as one triangle.

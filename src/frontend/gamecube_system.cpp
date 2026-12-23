@@ -111,6 +111,7 @@ std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::pa
         std::cerr << "The experimental GameCube CPU JIT is unavailable in this build.\n";
         return nullptr;
     }
+    machine->set_tolerant(true);
     machine->set_idle_skip(idle_skip);
     machine->set_threaded_gx(threaded_gx);
     if (async_copies && !machine->set_deferred_copies(true)) {
@@ -160,6 +161,7 @@ void GameCubeSystem::step_instruction() {
 void GameCubeSystem::reset() {
     try {
         if (auto machine = gc::GameCube::create(disc_, make_gx_backend(anisotropic_, shader_cache_))) {
+            machine->set_tolerant(true);
             machine->set_cpu_jit(cpu_jit_);
             machine->set_idle_skip(idle_skip_);
             machine->set_threaded_gx(threaded_gx_);

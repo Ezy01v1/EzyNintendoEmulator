@@ -967,11 +967,55 @@ TEST_CASE("the machine draws the FIFO's primitives through transform and assembl
     CHECK(profile.draw.calls == 1);
     profile.enabled = false;
     CHECK(backend.draws() == 1);
-    // Lines are not implemented yet: the draw stops with a GX error.
+    // A line is two triangles, whatever is culled.
     Cmds lines;
-    lines.bp(0x00, 0).u8(0xA8).u16(2).f32(0).f32(0).f32(0).f32(1).f32(1).f32(0);
-    CHECK_THROWS_AS(gc->gx().write(lines.pad().b), gx::GxError);
-    CHECK(profile.load_vertices.calls == 2);
+    lines.bp(0x00, 3u << 14).bp(0x22, 6).u8(0xA8).u16(2).f32(0).f32(0).f32(-0.5f).f32(1).f32(1).f32(-0.5f);
+    gc->gx().write(lines.pad().b);
+    CHECK(backend.draws() == 2);
+    CHECK(backend.triangles() == 3);
+}
+
+TEST_CASE("a tolerant machine leaves out the draws it cannot do and goes on") {
+    DiscBuilder builder;
+    const auto image = builder.write("gx_tolerant");
+    for (const bool threaded : {false, true}) {
+        CAPTURE(threaded);
+        auto gc = GameCube::create(image);
+        REQUIRE(gc != nullptr);
+        gc->set_threaded_gx(threaded);
+        gc->set_tolerant(true);
+        gc->memory().write16(0x0C000000 + kCpCtrl, kGpLink);  // the FIFO is only the pipe's
+        auto& mem = gc->memory();
+        for (const std::uint32_t reg : {kCpBase, kCpWptr, kCpRptr}) {
+            mem.write16(0x0C000000 + reg, 0x0000);
+            mem.write16(0x0C000000 + reg + 2, 0x0010);
+        }
+        mem.write16(0x0C000000 + kCpEnd, 0x7FE0);
+        mem.write16(0x0C000000 + kCpEnd + 2, 0x0010);
+        mem.write32(0x0C003000 + kPiFifoBase, 0x00100000);
+        mem.write32(0x0C003000 + kPiFifoEnd, 0x00107FE0);
+        mem.write32(0x0C003000 + kPiFifoWptr, 0x00100000);
+        mem.write16(0x0C000000 + kCpCtrl, kGpRead | kGpLink);
+        const auto f = [](float v) { return std::bit_cast<std::uint32_t>(v); };
+        const auto triangle = [](Cmds& c, std::uint32_t opcode) {
+            c.u8(opcode).u16(3);
+            c.f32(-0.5f).f32(-0.5f).f32(-0.5f).f32(0).f32(0.5f).f32(-0.5f).f32(0.5f).f32(-0.5f).f32(-0.5f);
+        };
+        Cmds c;
+        c.xf_values(0, {f(1), 0, 0, 0, 0, f(1), 0, 0, 0, 0, f(1), 0});
+        c.xf_values(0x101A, {f(320), f(-264), f(16777215), f(662), f(606), f(16777215)});
+        c.xf_values(0x1020, {f(1), 0, f(1), 0, f(1), 0, 1});
+        c.cp(0x50, 1u << 9).cp(0x70, 1u | 4u << 1);
+        c.bp(0x05, 0);              // no such register
+        c.bp(0x00, 1u << 19);
+        triangle(c, 0x90);          // z freeze
+        c.bp(0x00, 0);
+        triangle(c, 0x90);
+        gc->gx().write(c.pad().b);
+        gc->set_threaded_gx(false);
+        CHECK(static_cast<gx::NullBackend&>(gc->backend()).triangles() == 1);
+        CHECK(gc->omissions()->list().size() >= 2);
+    }
 }
 
 TEST_CASE("the render queue preserves strip boundaries, drains across wraps and relays errors") {
@@ -1005,7 +1049,7 @@ TEST_CASE("the render queue preserves strip boundaries, drains across wraps and 
     CHECK(backend.profile.drain.calls == 2);
     CHECK(backend.draws() == kDraws);
     CHECK(backend.triangles() == 2 * kDraws);
-    const std::array invalid{gx::PrimitiveRange{static_cast<std::uint8_t>(gx::Primitive::Lines), 6}};
+    const std::array invalid{gx::PrimitiveRange{strip, 7}};
     vertices.resize(6);
     queue.push(xf, {}, gx::CullMode::None, invalid, vertices);
     CHECK_THROWS_AS(queue.drain(), gx::GxError);

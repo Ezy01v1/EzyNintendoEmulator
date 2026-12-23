@@ -21,7 +21,7 @@ constexpr std::uint32_t kStored = kPstat | kAisfr | kAiintMsk | kAiintVld | kAid
 [[noreturn]] void unmodeled(const char* what, std::uint32_t offset) {
     char b[16];
     std::snprintf(b, sizeof b, "%X", offset);
-    throw BusError(std::string(what) + " of the unmodeled audio interface register at offset 0x" + b, kBase + offset);
+    throw UnmodeledRegister(std::string(what) + " of the unmodeled audio interface register at offset 0x" + b, kBase + offset);
 }
 }  // namespace
 

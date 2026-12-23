@@ -23,7 +23,7 @@ constexpr std::uint64_t kCyclesPerSample = 36;  // 486 MHz / 13.5 MHz
 [[noreturn]] void unmodeled(const char* what, std::uint32_t offset) {
     char b[16];
     std::snprintf(b, sizeof b, "%X", offset);
-    throw BusError(std::string(what) + " of the unmodeled video interface register at offset 0x" + b, kBase + offset);
+    throw UnmodeledRegister(std::string(what) + " of the unmodeled video interface register at offset 0x" + b, kBase + offset);
 }
 
 bool is_di_high(std::uint32_t offset) { return offset >= 0x30 && offset <= 0x3C && (offset & 3) == 0; }

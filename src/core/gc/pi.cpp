@@ -15,7 +15,7 @@ constexpr std::uint32_t kBase = Memory::mmio_block_base(MmioBlock::Pi);
 [[noreturn]] void unmodeled(const char* what, std::uint32_t offset) {
     char b[16];
     std::snprintf(b, sizeof b, "%X", offset);
-    throw BusError(std::string(what) + " of the unmodeled processor interface register at offset 0x" + b,
+    throw UnmodeledRegister(std::string(what) + " of the unmodeled processor interface register at offset 0x" + b,
                    kBase + offset);
 }
 }  // namespace
