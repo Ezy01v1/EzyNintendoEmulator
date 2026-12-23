@@ -107,6 +107,23 @@ std::uint64_t zero_line(jit::Context* ctx, std::uint64_t at, std::uint64_t ram_s
     return 1;
 }
 
+std::uint64_t divide(jit::Context*, std::uint64_t left, std::uint64_t right, std::uint64_t is_signed) noexcept {
+    const auto a = static_cast<std::uint32_t>(left), b = static_cast<std::uint32_t>(right);
+    if (!is_signed) return b == 0 ? 0 : a / b;
+    if (b == 0 || (a == 0x80000000u && b == ~0u)) return a >> 31 ? 0xFFFFFFFFu : 0u;
+    return static_cast<std::uint32_t>(static_cast<std::int32_t>(a) / static_cast<std::int32_t>(b));
+}
+
+// mtmsr that only switches interrupts, or RI. Anything else can change what the chain relies on.
+enum : std::uint32_t { kRefused = 0, kDone = 1, kDoneAndLeave = 2 };
+std::uint64_t switch_interrupts(jit::Context* ctx, std::uint64_t value, std::uint64_t, std::uint64_t) noexcept {
+    auto& state = static_cast<Gekko*>(ctx->user)->state();
+    const auto msr = static_cast<std::uint32_t>(value);
+    if ((state.msr ^ msr) & ~(Gekko::kMsrEe | 2u)) return kRefused;
+    state.msr = msr;
+    return (msr & Gekko::kMsrEe) && (state.external_interrupt || state.decrementer_pending) ? kDoneAndLeave : kDone;
+}
+
 // The JIT has checked the entire aligned range, so no partial fault is possible.
 template<bool Store>
 std::uint64_t transfer_words(jit::Context* ctx, std::uint64_t first, std::uint64_t addr, std::uint64_t) noexcept {
@@ -156,8 +173,8 @@ constexpr std::uint32_t kUnlinked = 2;  // it may run at any effective address
 
 class GekkoBlock {
 public:
-    GekkoBlock(std::uint32_t ram_size, std::uint32_t physical, bool anywhere)
-        : ram_size_(ram_size), code_page_(physical & ~(kPageBytes - 1)), start_(0x80000000u + physical), anywhere_(anywhere) {}
+    GekkoBlock(std::uint32_t ram_size, std::uint32_t physical, bool anywhere, jit::Helper system_call)
+        : system_call_(system_call), ram_size_(ram_size), code_page_(physical & ~(kPageBytes - 1)), start_(0x80000000u + physical), anywhere_(anywhere) {}
 
     bool emit(std::uint32_t word, std::uint32_t offset) {
         const auto opcode = word >> 26;
@@ -187,6 +204,14 @@ public:
             store_gpr(rd(word), ir_.add_offset(ra(word) == 0 ? imm(0) : gpr(ra(word)),
                                                  opcode == 14 ? simm(word) : uimm(word) << 16));
             return true;
+        case 17: { // sc
+            if (word != 0x44000002u || anywhere_) return false;
+            flush_gprs();
+            const auto done = ir_.call(system_call_, wide(start_ + offset), wide(0), wide(0));
+            ir_.exit_if(ir_.compare(Cond::Eq, ir_.convert(Op::Trunc, Type::I32, done), imm(0)), add_exit(offset, pc_delta(offset)));
+            gprs_[9] = gprs_[10] = {};
+            return true;
+        }
         case 16: // bc
         case 18: // b
             branch(word, offset, opcode == 16);
@@ -248,6 +273,15 @@ public:
             if ((xo & 31) == 23 && (d <= 45 || (d >= 48 && d <= 55)))
                 return memory(word, offset, d, true);
             if (xo == 1014) return zero(word, offset, false);
+            if (xo == 146) { // mtmsr
+                flush_gprs();
+                requirements_ |= kSupervisor;
+                const auto result = ir_.convert(Op::Trunc, Type::I32,
+                                                ir_.call(switch_interrupts, ir_.convert(Op::Zext32, Type::I64, gpr(rd(word))), wide(0), wide(0)));
+                ir_.exit_if(ir_.compare(Cond::Eq, result, imm(kRefused)), add_exit(offset, pc_delta(offset)));
+                ir_.exit_if(ir_.compare(Cond::Eq, result, imm(kDoneAndLeave)), add_exit(offset + 4, pc_delta(offset + 4)));
+                return true;
+            }
             return emit_extended(word);
         }
         default:
@@ -545,7 +579,7 @@ private:
             else store(field, gpr(rd(word)));
             return true;
         }
-        case 54: case 86: case 246: case 278: case 598: case 854: case 982:
+        case 54: case 86: case 246: case 278: case 598: case 854: case 982: // (598: sync)
             return true; // cache hints and barriers, as in the single-threaded interpreter
         case 470: // dcbi
             requirements_ |= kSupervisor;
@@ -590,6 +624,12 @@ private:
         case 60: case 412: {
             const auto inv = ir_.binary(Op::Xor, gpr(rb(word)), imm(~0u));
             produce(ra(word), ir_.binary(xo10(word) == 60 ? Op::And : Op::Or, gpr(rd(word)), inv), rc(word));
+            return true;
+        }
+        case 459: case 491: { // divwu, divw, without OE
+            const auto operand = [&](int index) { return ir_.convert(Op::Zext32, Type::I64, gpr(index)); };
+            const auto quotient = ir_.call(divide, operand(ra(word)), operand(rb(word)), wide(xo10(word) == 491));
+            produce(rd(word), ir_.convert(Op::Trunc, Type::I32, quotient), rc(word));
             return true;
         }
         case 235: // mullw
@@ -698,6 +738,7 @@ private:
         branched_ = true;
     }
 
+    jit::Helper system_call_;
     std::uint32_t ram_size_;
     std::uint32_t requirements_ = 0;
     std::uint32_t code_page_;
@@ -834,7 +875,7 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key, s
 
     const bool linked = !(key & kUnlinked);
     GekkoBlock builder(std::min((key & kFullRam) ? kFullRamSize : kFastRamSize, static_cast<std::uint32_t>(ram_.size())),
-                       physical, !linked);
+                       physical, !linked, system_call);
     std::uint32_t compiled = 0;
     while (compiled < count && builder.emit(instruction_word(words[compiled]), compiled * 4u)) {
         ++compiled;
@@ -901,6 +942,31 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key, s
     compile_ns_ += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - started).count());
     return stored;
+}
+
+// The SDK's system call only flushes the write buffer: it sets a HID0 bit and clears it again,
+// for which there is nothing to do here. With exactly that handler, does all of it, with the
+// time it takes. Otherwise gives 0.
+std::uint64_t GekkoJit::system_call(jit::Context* ctx, std::uint64_t pc, std::uint64_t, std::uint64_t) noexcept {
+    // mfspr r9,HID0; ori r10,r9,8; mtspr HID0,r10; isync; sync; mtspr HID0,r9; rfi
+    constexpr std::array<std::uint32_t, 7> kHandler{0x7D30FAA6, 0x612A0008, 0x7D50FBA6, 0x4C00012C, 0x7C0004AC, 0x7D30FBA6, 0x4C000064};
+    auto& chain = *reinterpret_cast<Chain*>(ctx);
+    auto& state = static_cast<Gekko*>(ctx->user)->state();
+    // No event before the end of this block.
+    if (chain.left < static_cast<std::int32_t>(kBlockWords + kHandler.size())) return 0;
+    // Entering and leaving the exception has to give this MSR back.
+    if (state.msr & (Gekko::kMsrIp | Gekko::kMsrPow | Gekko::kMsrIle | Gekko::kMsrLe)) return 0;
+    for (std::size_t i = 0; i < kHandler.size(); ++i) {
+        std::uint32_t word;
+        std::memcpy(&word, ctx->ram + 0xC00 + 4 * i, 4);
+        if (instruction_word(word) != kHandler[i]) return 0;
+    }
+    state.srr0 = static_cast<std::uint32_t>(pc) + 4;
+    state.srr1 = state.msr & 0x87C0FFFFu;
+    state.gpr[9] = state.hid0;
+    state.gpr[10] = state.hid0 | 8u;
+    chain.left -= static_cast<std::int32_t>(kHandler.size());
+    return 1;
 }
 
 // The store that completes a burst of the write-gather pipe, and with it the CP's work.
@@ -1005,7 +1071,8 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
         // Links must not come back here before the next cooldown ends.
         const auto cool_down = [&](std::uint32_t pc, Translation& failed) {
             if (trace) return;
-            cool(pc);
+            if (failed.fn) pause(pc);
+            else cool(pc);
             failed.valid = false;
             if (linked) targets_[numbers_[failed.physical >> 2]] = dispatcher_.miss;
         };
@@ -1037,6 +1104,7 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
             }
         } else {
             if (total && current && fast) ++linked_blocks_;
+            chain.left = 0;
             result = t->fn(&chain.context);
         }
         settle_fprf(state);

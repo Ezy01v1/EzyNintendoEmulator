@@ -298,13 +298,11 @@ bool GameCube::set_cpu_jit(bool enabled) {
 std::uint64_t GameCube::cycles_until_interrupt() const {
     const auto event = scheduler_.cycles_until_event();
     const auto& state = cpu_.state();
-    if ((state.msr & Gekko::kMsrEe) != 0) {
-        if (state.external_interrupt || state.decrementer_pending) return 0;
-        if ((state.dec & 0x80000000u) != 0) return event;
-        const auto decrementer_cycles = (std::uint64_t{state.dec} + 1u) * 12u - cycle_remainder_;
-        return std::min(event, decrementer_cycles);
-    }
-    return event;
+    if ((state.msr & Gekko::kMsrEe) != 0 && (state.external_interrupt || state.decrementer_pending)) return 0;
+    // Also with interrupts off: native code can switch them on.
+    if ((state.dec & 0x80000000u) != 0) return event;
+    const auto decrementer_cycles = (std::uint64_t{state.dec} + 1u) * 12u - cycle_remainder_;
+    return std::min(event, decrementer_cycles);
 }
 
 // A block that starts at `pc`, after the instruction at `before`, is worth compiling if the code

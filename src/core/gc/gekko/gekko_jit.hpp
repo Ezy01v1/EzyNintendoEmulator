@@ -66,14 +66,16 @@ public:
     }
     // Without counting a visit.
     [[nodiscard]] bool hot(std::uint32_t pc) const { return visits_[(pc >> 2) % visits_.size()] == kThreshold; }
-    // Whether the instruction at `pc` is known to need the interpreter.
+    // Whether the instruction at `pc` is known to need the interpreter, always or just now.
     [[nodiscard]] bool interpreted(std::uint32_t pc) const {
         const auto physical = pc - 0x80000000u;
         if (physical >= ram_.size() || (physical & 3u)) return false;
         const auto number = numbers_[physical >> 2];
-        return number && linked_[number].words && !linked_[number].fn;
+        return number && linked_[number].words && (!linked_[number].fn || !linked_[number].valid);
     }
     void cool(std::uint32_t pc) { visits_[(pc >> 2) % visits_.size()] = 0; }
+    // After one failure of a block that can run: an access to a device, or a unit switched off.
+    void pause(std::uint32_t pc) { visits_[(pc >> 2) % visits_.size()] = kThreshold - 8; }
 
 private:
     // What runs at one guest address.
@@ -101,6 +103,7 @@ private:
     static constexpr std::uint32_t kMissed = 127;  // no exit retires so many instructions
     static Dispatcher make_dispatcher(std::int32_t targets);
 
+    static std::uint64_t system_call(jit::Context* ctx, std::uint64_t pc, std::uint64_t, std::uint64_t) noexcept;
     static std::uint32_t fill_gather(jit::Context* ctx, std::uint64_t value, std::uint32_t bytes) noexcept;
     [[nodiscard]] static bool interrupted(const GekkoState& state);
     std::uint32_t execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last, bool trace);

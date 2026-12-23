@@ -685,6 +685,55 @@ TEST_CASE("Gekko JIT locked cache accesses, quantized values and dcbz match the 
 #endif
 }
 
+TEST_CASE("Gekko JIT interrupt switches, divisions and the SDK's system call match the interpreter") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1(), 1, true);
+    ram.set_mem1_writes(jit.writes());
+    const std::array handler{0x7D30FAA6u, 0x612A0008u, 0x7D50FBA6u, 0x4C00012Cu, 0x7C0004ACu, 0x7D30FBA6u, 0x4C000064u};
+    for (unsigned i = 0; i < handler.size(); ++i) ram.write32(0xC00 + 4 * i, handler[i]);
+    constexpr std::uint32_t kSc = 0x44000002;
+    const std::array code{addi(9, 9, 5), kSc, add(11, 9, 10), divw(5, 3, 4, false, true), divwu(6, 3, 4), x_form(31, 8, 0, 0, 146),
+                          addi(12, 12, 1), b(-28)};
+    for (unsigned i = 0; i < code.size(); ++i) ram.write32(0x3000 + 4 * i, code[i]);
+    std::mt19937 random(11);
+    const auto value = [&] { return std::array{0u, 1u, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu, random(), random() % 100}[random() % 7]; };
+    for (int round = 0; round < 2000; ++round) {
+        Gekko cpu(ram), ref(ram);
+        map_link_ram(cpu);
+        cpu.set_pc(0x80003000);
+        for (int i = 3; i < 13; ++i) cpu.set_gpr(i, value());
+        cpu.set_spr(spr::kHid0, 0x0011C464);
+        // One in four switches something else, and is left to the interpreter.
+        cpu.set_gpr(8, cpu.msr() ^ (round & 1 ? Gekko::kMsrEe : 0u) ^ (round % 4 == 3 ? Gekko::kMsrFp : 0u));
+        cpu.set_external_interrupt(round % 5 == 0);
+        ref.state() = cpu.state();
+        std::uint32_t last = 0;
+        const auto limit = 20 + random() % 300;
+        const auto count = jit.run_chain(cpu, limit, last);
+        REQUIRE(count <= limit);
+        for (std::uint32_t i = 0; i < count; ++i) ref.step();
+        REQUIRE(cpu.pc() == ref.pc());
+        REQUIRE(cpu.msr() == ref.msr());
+        REQUIRE(cpu.state().gpr == ref.state().gpr);
+        REQUIRE(cpu.cr() == ref.cr());
+        REQUIRE(cpu.state().srr0 == ref.state().srr0);
+        REQUIRE(cpu.state().srr1 == ref.state().srr1);
+        REQUIRE(cpu.state().hid0 == ref.state().hid0);
+#if defined(_WIN64)
+        if (round % 20 == 1 && limit > 200) CHECK(count > 100);
+#endif
+    }
+    // Another handler is run, not skipped.
+    ram.write32(0xC04, 0x612A0009);
+    Gekko cpu(ram);
+    map_link_ram(cpu);
+    cpu.set_pc(0x80003000);
+    std::uint32_t last = 0;
+    CHECK(jit.run_chain(cpu, 200, last) == 1);
+    CHECK(cpu.pc() == 0x80003004);
+}
+
 TEST_CASE("Gekko JIT extended additions and algebraic shifts match the interpreter") {
     if (!GekkoJit::available()) return;
     Memory ram;
