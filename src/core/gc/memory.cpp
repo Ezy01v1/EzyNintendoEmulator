@@ -69,13 +69,6 @@ std::uint64_t Memory::read_io(std::uint32_t paddr, int bytes) {
     throw BusError(std::to_string(bytes * 8) + "-bit read of the unmapped physical address " + hex32(paddr), paddr);
 }
 
-bool Memory::try_gather(std::uint32_t paddr, std::uint32_t value, unsigned bytes) noexcept {
-    if (!pipe_ || paddr - kPipeBase >= kPipeSize || (bytes != 1 && bytes != 4)) return false;
-    std::uint8_t data[4];
-    store_be(data, value, static_cast<int>(bytes));
-    return pipe_->try_partial({data, bytes});
-}
-
 void Memory::write_io(std::uint32_t paddr, std::uint64_t value, int bytes) {
     if (paddr >= kMmioBase && paddr < kMmioEnd) {
         if (bytes == 2 || bytes == 4) {

@@ -56,7 +56,7 @@ public:
     std::uint16_t read16(std::uint32_t paddr) override;
     std::uint32_t read32(std::uint32_t paddr) override;
     std::uint64_t read64(std::uint32_t paddr) override;
-    bool try_gather(std::uint32_t paddr, std::uint32_t value, unsigned bytes) noexcept override;
+    jit::GatherBuffer* gather_buffer() noexcept override { return pipe_ ? pipe_->buffer() : nullptr; }
     void write8(std::uint32_t paddr, std::uint8_t value) override;
     void write16(std::uint32_t paddr, std::uint16_t value) override;
     void write32(std::uint32_t paddr, std::uint32_t value) override;

@@ -86,6 +86,12 @@ struct GekkoState {
     std::uint32_t reservation_address = 0;  // the EA lwarx used; stwcx. stores only to the same one
     bool external_interrupt = false;   // the level of the interrupt line (PI)
     bool decrementer_pending = false;  // DEC went from >= 0 to negative; taken when MSR[EE]
+    // Only within native code: what FPSCR[FPRF] still has to be set from (gekko_jit.cpp).
+    struct alignas(16) LateFprf {
+        static constexpr std::uint64_t kNone = ~std::uint64_t{0};
+        std::uint64_t result = kNone;
+        std::uint32_t compare = 0, unused = 0;
+    } late_fprf;
 };
 
 class Gekko;

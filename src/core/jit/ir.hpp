@@ -17,8 +17,8 @@ enum class Op : std::uint8_t {
     Add, Sub, And, Or, Xor, Nor, Shl, Shr, Sar, Rol, Mul, MulHiS, MulHiU,
     Sext8, Sext16, Sext32, Zext32, Trunc,           // to the result type
     Compare, OrderBits, Select, OverflowAdd, OverflowSub, CarryAdd,
-    AddOffset, GuardRam, LoadRam, StoreRam, Barrier, NoteRamWrite, Call,
-    WidenSingles, PackSingles, ExitIf, Exit,
+    AddOffset, GuardRam, LoadRam, StoreRam, StoreChecked, Barrier, NoteRamWrite, Call,
+    WidenSingles, PackSingles, FloatMath, FloatOrder, ExitIf, Exit,
 };
 
 enum class SingleLayout : std::uint8_t { Duplicate, HighLow, AppendOne };
@@ -28,6 +28,37 @@ struct Value { std::uint32_t id = ~0U; };
 using ExitId = std::uint32_t;
 using Helper = std::uint64_t (*)(Context*, std::uint64_t, std::uint64_t, std::uint64_t) noexcept;
 
+// PowerPC arithmetic on guest registers, two doubles each, at these guest offsets: d = a + b,
+// a - b, a * c, a * c + b or a * c - b. Handled inline only while the rounding mode, the low
+// two bits of the byte at guest offset `mode`, is 0 (to nearest) and every
+// lane is an exact case: the result a zero or in the normal range of its format, `c` of a
+// single operation already a 24-bit value, a fused result not halfway between two singles.
+// Anything else calls `slow` (nullptr: never inline) with the two arguments, before d changes.
+struct FloatOp {
+    enum class Kind : std::uint8_t { Add, Sub, Mul, MulAdd, MulSub };
+    enum class Factor : std::uint8_t { Same, First, Second };  // the lane of c each lane uses
+    Kind kind{};
+    Factor factor{};
+    bool pair = false;     // both lanes; otherwise the first, copied to the second if `single`
+    bool single = false;   // round the result to a single
+    bool negate = false;   // after rounding
+    std::uint32_t d = 0, a = 0, b = 0, c = 0, mode = 0;
+    // 16 bytes that receive the first lane of an inline result, then eight zero bytes.
+    std::uint32_t note = 0;
+    Helper slow = nullptr;
+    std::uint64_t arg0 = 0, arg1 = 0;
+};
+[[nodiscard]] bool host_has_fma();
+
+// What a checked store may reach: aligned addresses in [0, limit) but not the 4 KiB page
+// `own_page`, and Context::gather through the 4 KiB window at `gather`.
+struct StoreCheck {
+    unsigned alignment = 1;
+    std::uint32_t limit = 0;     // the whole access must fit below it
+    std::uint32_t own_page = 0;
+    std::uint32_t gather = 0;
+};
+
 // One IR instruction. Operands and the result are value ids.
 struct Inst {
     static constexpr std::uint32_t kNone = ~0U;
@@ -36,7 +67,8 @@ struct Inst {
     std::uint8_t aux = 0;        // Cond, ContextField, or byte count of a RAM access or guest store (0: whole value)
     std::uint32_t result = kNone;
     std::uint32_t a = kNone, b = kNone, c = kNone;
-    std::uint64_t imm = 0;       // constant, guest offset, Helper address, ExitId, Barrier flags
+    std::uint64_t imm = 0;       // constant, guest offset, Helper address, ExitId, Barrier flags, FloatOp index
+    // StoreChecked::imm: low 32 bits = slow exit, high 32 bits = StoreCheck index.
     // GuardRam::imm: low 32 bits = slow exit, high 32 bits = exclusive aligned bound.
     // Barrier::imm: bit 0 = write; bits 32-63 = the exit its slow path takes.
     static constexpr unsigned kBarrierExitShift = 32;
@@ -52,6 +84,8 @@ public:
     [[nodiscard]] std::uint32_t exit_tag(ExitId exit) const { return exits_[exit].tag; }
     [[nodiscard]] std::size_t value_count() const { return types_.size(); }
     [[nodiscard]] Type type_of(std::uint32_t value) const { return types_[value]; }
+    [[nodiscard]] const FloatOp& float_op(const Inst& inst) const { return floats_[inst.imm]; }
+    [[nodiscard]] const StoreCheck& store_check(const Inst& inst) const { return checks_[inst.imm >> 32]; }
 
 private:
     friend class IrBuilder;
@@ -63,6 +97,8 @@ private:
     };
     std::vector<Exit> exits_;
     std::vector<Type> types_;
+    std::vector<FloatOp> floats_;
+    std::vector<StoreCheck> checks_;
 };
 
 // Builds an IrBlock. Every misuse throws std::logic_error: type errors when the op is
@@ -89,6 +125,9 @@ public:
     void guard_ram(Value paddr, unsigned bytes, std::uint32_t limit, ExitId slow);
     Value load_ram(Type type, Value paddr, unsigned bytes); // big-endian, zero-extended; paddr is I32, checked by the front-end
     void store_ram(Value paddr, Value value, unsigned bytes);  // the low `bytes` of value, big-endian
+    // guard_ram() and store_ram() in one, or a store to the gather buffer that does not fill it.
+    // Any other store leaves through `slow` before it happens.
+    void store_checked(Value paddr, Value value, unsigned bytes, const StoreCheck& check, ExitId slow);
     // paddr must be below Context::ram_size and the access must not cross a 4 KiB page;
     // the front-end checks this (like load_ram).
     // The renderer's memory barrier, inline and call-free (nothing to do without
@@ -104,6 +143,10 @@ public:
     // Gekko stfs (Scalar) or PSQ (First/Pair). Read guest double(s)
     // and return truncated bits in RAM order, first lane high for Pair.
     Value pack_singles(std::uint32_t offset, SingleStore format);
+    void float_math(const FloatOp& op);                     // a fused kind needs host_has_fma()
+    // One-hot less/equal/greater (8/2/4) of the first doubles at a and b. If they are unordered,
+    // calls slow and gives 1. The other fields are not used.
+    Value float_order(const FloatOp& op);
     Value call(Helper helper, Value a, Value b, Value c);   // I64; use constant(I64, 0) for unused arguments
     ExitId add_exit();                                      // return the sequential exit id
     ExitId add_exit(std::uint32_t tag);                     // return a caller-defined constant instead
@@ -136,6 +179,8 @@ private:
     std::vector<IrBlock::Exit> exit_ops_;
     std::vector<ExitInfo> exits_;
     std::vector<ValueInfo> values_;
+    std::vector<FloatOp> floats_;
+    std::vector<StoreCheck> checks_;
     std::uint32_t region_ = kBody;
     bool terminated_ = false;
 };

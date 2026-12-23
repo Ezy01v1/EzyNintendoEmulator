@@ -78,31 +78,24 @@ GxFifo::GxFifo(Pi& pi, std::span<std::uint8_t> mem1) : pi_(pi), mem1_(mem1), sta
 
 // --- The write-gather pipe ---
 
-bool GxFifo::try_partial(std::span<const std::uint8_t> bytes) noexcept {
-    if (bytes.size() >= kBurst - gathered_) return false;
-    std::memcpy(gather_.data() + gathered_, bytes.data(), bytes.size());
-    gathered_ += bytes.size();
-    return true;
-}
-
 void GxFifo::write(std::span<const std::uint8_t> bytes) {
     while (!bytes.empty()) {
-        const auto n = std::min<std::size_t>(bytes.size(), kBurst - gathered_);
-        std::memcpy(gather_.data() + gathered_, bytes.data(), n);
-        gathered_ += static_cast<decltype(gathered_)>(n);
-        if (gathered_ == kBurst) burst();
+        const auto n = std::min<std::size_t>(bytes.size(), kBurst - gather_.count);
+        std::memcpy(gather_.data + gather_.count, bytes.data(), n);
+        gather_.count += static_cast<std::uint32_t>(n);
+        if (gather_.count == kBurst) burst();
         bytes = bytes.subspan(n);
     }
 }
 
 void GxFifo::burst() {
-    gathered_ = 0;  // first: a burst that throws is dropped, the next store starts a new one
+    gather_.count = 0;  // first: a burst that throws is dropped, the next store starts a new one
     const std::uint32_t at = pi_.fifo_write_pointer();
     if (std::uint64_t{at} + kBurst > mem1_.size()) {
         throw BusError("the write-gather pipe's burst to " + hex32(at) + " is outside MEM1", at);
     }
     writes_.note(at, kBurst);
-    std::copy(gather_.begin(), gather_.end(), mem1_.begin() + at);
+    std::copy_n(gather_.data, kBurst, mem1_.begin() + at);
     counters_.fifo_bytes += kBurst;
     pi_.set_fifo_write_pointer(at == pi_.fifo_end() ? pi_.fifo_base() : at + kBurst);
     if (cp_ctrl_ & kGpLinkEnable) {  // Dolphin's GatherPipeBursted
@@ -113,7 +106,7 @@ void GxFifo::burst() {
 }
 
 void GxFifo::reset_pipe() {
-    gathered_ = 0;
+    gather_.count = 0;
     pending_.clear();
     pending_blocks_.clear();
     pending_pos_ = 0;

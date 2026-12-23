@@ -11,7 +11,7 @@ namespace ezy::jit {
 
 class IrBlock;
 struct Compiled;
-struct ThreadedAbi;
+struct LinkedAbi;
 
 using BlockFn = std::uint32_t (*)(Context*) noexcept;      // returns the tag of the exit taken
 
@@ -32,7 +32,7 @@ public:
     void reset();
 
 private:
-    friend Compiled compile(const IrBlock& block, CodeBuffer& buffer, ThreadedAbi abi);
+    friend Compiled compile(const IrBlock& block, CodeBuffer& buffer, const LinkedAbi& abi);
     struct Impl;  // jit/code_buffer_impl.hpp, private to ezy_jit
     std::unique_ptr<Impl> impl_;
 };

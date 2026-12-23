@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <span>
 
+#include "jit/context.hpp"
+
 namespace ezy::gc {
 
 // The hardware register blocks at physical 0x0C000000 (YAGCD, "Hardware registers"; the
@@ -44,7 +46,8 @@ class WriteGatherPipe {
 public:
     virtual ~WriteGatherPipe() = default;
     virtual void write(std::span<const std::uint8_t> bytes) = 0;
-    virtual bool try_partial(std::span<const std::uint8_t>) noexcept { return false; }
+    // The bytes of the burst in progress, if others may add to them.
+    virtual jit::GatherBuffer* buffer() noexcept { return nullptr; }
 };
 
 }  // namespace ezy::gc

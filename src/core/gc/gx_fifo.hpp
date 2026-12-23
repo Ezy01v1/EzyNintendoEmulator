@@ -153,7 +153,7 @@ public:
     GxFifo(const GxFifo&) = delete;
     GxFifo& operator=(const GxFifo&) = delete;
 
-    bool try_partial(std::span<const std::uint8_t> bytes) noexcept override;
+    jit::GatherBuffer* buffer() noexcept override { return &gather_; }
     void write(std::span<const std::uint8_t> bytes) override;
     // The PI's FIFO reset (PI 0x18 bit 0, GXAbortFrame): the gathered bytes and the CP's
     // partial command are dropped (Dolphin's ResetGatherPipe and ResetVideoBuffer).
@@ -256,8 +256,8 @@ private:
     CpRegs cp_regs_{*this};
     PeRegs pe_regs_{*this};
 
-    std::array<std::uint8_t, kBurst> gather_{};
-    std::size_t gathered_ = 0;
+    jit::GatherBuffer gather_;
+    static_assert(jit::GatherBuffer::kSize == kBurst);
 
     // CP
     std::uint16_t cp_ctrl_ = 0, perf_select_ = 0;

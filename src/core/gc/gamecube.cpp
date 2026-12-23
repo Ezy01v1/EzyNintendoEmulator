@@ -147,8 +147,8 @@ void GameCube::execute_field(InstructionProfile* profile) {
         return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
             Clock::now() - start).count());
     };
-    // A debugger or caller may have edited the public RAM span between fields.
-    if (cpu_jit_) cpu_jit_->begin_field();
+    // Whoever has asked for the memory may have edited RAM directly between fields.
+    if (cpu_jit_ && memory_shared_) cpu_jit_->recheck_code();
     const std::uint64_t fields_before = vi_.fields();
     if constexpr (!Profile) {
         if (!cpu_jit_ && !idle_skip_) {
@@ -159,7 +159,12 @@ void GameCube::execute_field(InstructionProfile* profile) {
     while (vi_.fields() == fields_before) {
         std::uint32_t last = cpu_.pc();
         if constexpr (!Profile) {
-            if (!cpu_jit_ || !cpu_jit_->ready(last) || !run_jit_block(last)) step();
+            if (!cpu_jit_ || !cpu_jit_->ready(last) || !run_jit_block(last)) {
+                step();
+            } else if (cpu_jit_->interpret_next() && vi_.fields() == fields_before) {
+                last = cpu_.pc();
+                step();
+            }
         } else {
             std::uint32_t count = 0;
             if (cpu_jit_ && cpu_jit_->ready(last)) {
@@ -214,6 +219,7 @@ bool GameCube::set_cpu_jit(bool enabled) {
     dsp_.set_mem1_writes(writes);
     exi_.set_mem1_writes(writes);
     gx_.set_mem1_writes(writes);
+    texture_cache_.set_mem1_writes(writes);
     cpu_.set_fastmem(enabled ? memory_.mem1() : std::span<std::uint8_t>{});
     if (!enabled) cpu_jit_.reset();
     return true;
@@ -350,6 +356,12 @@ Image GameCube::xfb() const {
         for (const auto at : {vi_.xfb_top(), vi_.xfb_bottom()}) deferred_->prepare_access(at, 255 * 32 * 576);
     }
     return vi_.xfb_image(memory_.mem1());
+}
+
+gx::SharedPicture GameCube::shared_xfb() const {
+    if (!deferred_) return {};
+    const auto scan = vi_.scanout();
+    return scan.height ? deferred_->show(scan.address, scan.stride, scan.width, scan.height) : gx::SharedPicture{};
 }
 
 Stats GameCube::stats() const {

@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "gc/mem1_writes.hpp"
+#include "jit/context.hpp"
 
 namespace ezy::gc {
 
@@ -17,8 +18,9 @@ public:
 
     void set_mem1_writes(Mem1Writes writes) { writes_ = writes; }
     Mem1Writes mem1_writes() const { return writes_; }
-    // Only buffer a partial burst. Completing one can invoke GX and throw.
-    virtual bool try_gather(std::uint32_t, std::uint32_t, unsigned) noexcept { return false; }
+    // Where the write-gather pipe collects its bytes, for code that never completes a burst
+    // there itself. nullptr if there is no pipe.
+    virtual jit::GatherBuffer* gather_buffer() noexcept { return nullptr; }
 
     virtual std::uint8_t read8(std::uint32_t paddr) = 0;
     virtual std::uint16_t read16(std::uint32_t paddr) = 0;

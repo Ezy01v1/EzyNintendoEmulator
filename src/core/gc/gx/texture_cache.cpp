@@ -91,16 +91,20 @@ TextureHandle TextureCache::lookup(const State& state, unsigned unit, std::uint6
         tlut = static_cast<TlutFormat>(palette_reg >> 10);
         palette = state.palette((palette_reg & 0x3FF) * 256, count);
     }
-    // The byte comparison detects changes from every MEM1 writer, including DMA.
+    // The byte comparison detects changes from every MEM1 writer, including DMA. It is not
+    // needed while no page of the texture has been written.
     // Only a new backend texture needs a content hash.
+    const auto written = writes_.generations && size ? writes_.sum(address, size) : 0;
     const auto [first, last] = by_address_.equal_range(address);
     for (auto it = first; it != last; ++it) {
         const auto entry = it->second;
         if (entry->key.image == image && entry->key.palette == palette_reg &&
             entry->key.levels == levels && std::ranges::equal(entry->palette, palette) &&
-            ((epoch && entry->verified_epoch == epoch) || std::ranges::equal(entry->bytes, bytes))) {
+            ((epoch && entry->verified_epoch == epoch) || (writes_.generations && entry->written == written) ||
+             std::ranges::equal(entry->bytes, bytes))) {
             // TLUT loads can change the palette even within a single display list.
             entry->verified_epoch = epoch;
+            entry->written = written;
             entries_.splice(entries_.begin(), entries_, entry);
             return entry->handle;
         }
@@ -119,7 +123,7 @@ TextureHandle TextureCache::lookup(const State& state, unsigned unit, std::uint6
     const auto cost = bytes.size_bytes() + palette.size_bytes() + decoded.size() * sizeof(std::uint32_t);
     // Finish queued draws before creating a resource or recycling a texture handle.
     if (fence_) fence_();
-    entries_.push_front({key, {bytes.begin(), bytes.end()}, {palette.begin(), palette.end()}, {}, cost, epoch});
+    entries_.push_front({key, {bytes.begin(), bytes.end()}, {palette.begin(), palette.end()}, {}, cost, epoch, written});
     try {
         entries_.front().handle = backend_.texture(key, width(image), height(image), decoded);
         by_address_.emplace(address, entries_.begin());

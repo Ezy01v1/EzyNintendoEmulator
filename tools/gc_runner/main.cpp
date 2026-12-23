@@ -81,11 +81,9 @@ bool parse_int(const char* text, int& value) {
 // --dump-end.
 void print_jit_stats(const ezy::gc::GameCube& gc) {
     if (const auto* jit = gc.cpu_jit()) {
-        std::cout << "JIT direct links " << jit->direct_links() << ", partial FIFO stores " << jit->partial_stores() << '\n';
-        std::cout << "JIT calls " << jit->blocks() << ", retiring 0-2 instructions " << jit->short_blocks()
-                  << ", code bytes " << jit->code_bytes() << ", cache flushes " << jit->flushes()
-                  << ", native links " << jit->linked_blocks() << '\n'
-                  << "JIT threaded links " << jit->threaded_links() << '\n';
+        std::cout << "JIT entries " << jit->entries() << ", continuing a chain " << jit->linked_blocks() << ", translations "
+                  << jit->compiled() << ", code bytes " << jit->code_bytes() << ", cache flushes " << jit->flushes()
+                  << ", partial FIFO stores " << jit->partial_stores() << '\n';
     }
 }
 

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "gc/gx/backend.hpp"
+#include "gc/mem1_writes.hpp"
 
 namespace ezy::gc::gx {
 
@@ -24,6 +25,11 @@ public:
     void set_resident(Resident resident) { resident_ = std::move(resident); }
     // Called before the bytes of a texture are read from MEM1.
     void set_before_read(std::function<void(std::uint32_t address, std::size_t bytes)> f) { before_read_ = std::move(f); }
+    // With generations, textures on pages nobody has written need no comparison.
+    void set_mem1_writes(Mem1Writes writes) {
+        writes_ = writes;
+        for (auto& entry : entries_) entry.written = ~std::uint64_t{0};
+    }
     // Binds, with their samplers, the texture maps draw.pixel reads: those of the TEV stages
     // that sample and those of the indirect stages in use (even with no texgens).
     // Nonzero epochs belong to one FIFO and must change whenever MEM1 could have changed.
@@ -38,12 +44,14 @@ private:
         TextureHandle handle;
         std::size_t cost;
         std::uint64_t verified_epoch;
+        std::uint64_t written;  // Mem1Writes::sum of its pages when the bytes were last equal
     };
 
     Backend& backend_;
     std::function<void()> fence_;
     Resident resident_;
     std::function<void(std::uint32_t, std::size_t)> before_read_;
+    Mem1Writes writes_;
     std::list<Entry> entries_;
     std::unordered_multimap<std::uint32_t, std::list<Entry>::iterator> by_address_;
     std::size_t resident_bytes_ = 0;

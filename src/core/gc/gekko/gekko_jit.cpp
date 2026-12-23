@@ -6,14 +6,11 @@
 #include <bit>
 #include <cstddef>
 #include <cstring>
+#include <new>
 #include <vector>
 
 #if defined(_M_X64) || defined(__x86_64__)
 #include <emmintrin.h>
-#if defined(_MSC_VER) && !defined(__clang__)
-#include <immintrin.h>
-#include <intrin.h>
-#endif
 #endif
 
 #include "gc/gekko/gekko_fp.hpp"
@@ -40,6 +37,9 @@ constexpr std::uint32_t pc_delta(std::uint32_t bytes) { return bytes << 5; }
 constexpr std::size_t kArenaBudget = 32 * 1024 * 1024;
 constexpr std::size_t kCodeBudget = 128 * 1024 * 1024; // allocated as blocks are compiled
 constexpr std::uint32_t kPageBytes = 1u << jit::CodePages::kPageShift;
+// The write-gather pipe through the SDK's uncached mapping, as an offset from 0x80000000.
+constexpr std::uint32_t kPipeWindow = 0xC0000000u + Memory::kPipeBase - 0x80000000u;
+constexpr std::uint32_t kPollingBranch = 0x4182FFF8u;  // beq -8
 
 constexpr std::uint32_t gpr_offset(int index) {
     return static_cast<std::uint32_t>(offsetof(GekkoState, gpr)) + 4u * static_cast<std::uint32_t>(index);
@@ -59,167 +59,22 @@ constexpr std::uint32_t fpr_offset(int index, int lane = 0) {
                                       sizeof(double) * lane);
 }
 
+// Inline arithmetic leaves FPSCR[FPRF] to be computed when somebody can read it: the first
+// lane of the latest result, then the FPCC of a later compare if there was one.
+void settle_fprf(GekkoState& state) {
+    auto& late = state.late_fprf;
+    if (late.result != GekkoState::LateFprf::kNone) fp::set_fprf(state, fp::classify_double(fp::from_bits(late.result)));
+    if (late.compare) state.fpscr = (state.fpscr & ~Gekko::kFpscrFpcc) | (late.compare << 12);
+    late = {};
+}
+
 // Only register arithmetic is admitted here. MSR[FP] is guarded at block entry,
 // so the selected handlers cannot trap or access the bus across a native frame.
 std::uint64_t arithmetic(jit::Context* ctx, std::uint64_t op, std::uint64_t word, std::uint64_t) noexcept {
-    reinterpret_cast<GekkoOp>(op)(*static_cast<Gekko*>(ctx->user), static_cast<std::uint32_t>(word));
-    return 0;
-}
-
-#if defined(_M_X64) || defined(__x86_64__)
-// Values widened from singles already have the required mantissa. Keep the
-// scalar rounding rules for double sources, including subnormals and NaNs.
-inline __m128d pair_factor(const PairedSingle& c) {
-    if (((fp::bits(c.ps0) | fp::bits(c.ps1)) & 0x0FFFFFFFull) == 0)
-        return std::bit_cast<__m128d>(c);
-    return _mm_set_pd(fp::round_frc(c.ps1), fp::round_frc(c.ps0));
-}
-
-template<bool Negate>
-inline bool finish_pair(Gekko& cpu, std::uint32_t w, __m128d value) {
-    auto& state = cpu.state();
-    if (state.fpscr & Gekko::kFpscrNi) {
-        // Flush before narrowing: a value just below the smallest normal
-        // single can round up to it. Retain the sign bit on flushed lanes.
-        const auto magnitude = _mm_andnot_pd(_mm_set1_pd(-0.0), value);
-        const auto tiny = _mm_cmplt_pd(magnitude, _mm_set1_pd(0x1p-126));
-        value = _mm_xor_pd(value, _mm_and_pd(tiny, magnitude));
-    }
-    auto singles = _mm_cvtpd_ps(value);
-    const auto exp = _mm_set1_epi32(0x7F800000);
-    const auto special = _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(singles), exp), exp);
-    if (_mm_movemask_ps(_mm_castsi128_ps(special)) & 3) return false;
-    if constexpr (Negate) singles = _mm_xor_ps(singles, _mm_set1_ps(-0.0f));
-    fp::fpr(cpu, rd(w)) = std::bit_cast<PairedSingle>(_mm_cvtps_pd(singles));
-    const auto first = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_castps_si128(singles)));
-    fp::set_fprf(state, fp::classify((first >> 31) != 0, false, (first & 0x7F800000) == 0,
-                                    (first & 0x7FFFFF) == 0));
-    return true;
-}
-#endif
-
-// The common arithmetic forms do not change sticky flags when their result is
-// finite. Keep the interpreter's exact path for non-default rounding and special
-// results, before committing either lane. The source registers can alias frD.
-template<int Opcode, int Xo>
-std::uint64_t fast_math(jit::Context* ctx, std::uint64_t op, std::uint64_t word, std::uint64_t unused) noexcept {
     auto& cpu = *static_cast<Gekko*>(ctx->user);
-    auto& state = cpu.state();
-    const auto w = static_cast<std::uint32_t>(word);
-    if (state.fpscr & Gekko::kFpscrRn) return arithmetic(ctx, op, word, unused);
-    if constexpr (Opcode == 4) {
-#if defined(_M_X64) || defined(__x86_64__)
-        const auto a = std::bit_cast<__m128d>(fp::fpr(cpu, ra(w)));
-        __m128d value;
-        if constexpr (Xo == 20 || Xo == 21) {
-            const auto b = std::bit_cast<__m128d>(fp::fpr(cpu, rb(w)));
-            value = Xo == 21 ? _mm_add_pd(a, b) : _mm_sub_pd(a, b);
-        } else {
-            const auto& c = fp::fpr(cpu, rc_field(w));
-            const auto factor = Xo == 25 ? pair_factor(c)
-                                         : _mm_set1_pd(fp::round_frc(Xo == 12 ? c.ps0 : c.ps1));
-            value = _mm_mul_pd(a, factor);
-        }
-        if (!finish_pair<false>(cpu, w, value)) return arithmetic(ctx, op, word, unused);
-#else
-        return arithmetic(ctx, op, word, unused);
-#endif
-    } else {
-        const double a = cpu.ps0(ra(w));
-        double v;
-        if constexpr (Xo == 25) {
-            const double c = cpu.ps0(rc_field(w));
-            v = a * (Opcode == 59 ? fp::round_frc(c) : c);
-        } else {
-            v = Xo == 21 ? a + cpu.ps0(rb(w)) : a - cpu.ps0(rb(w));
-        }
-        v = Opcode == 59 ? fp::force_single(state.fpscr, v) : fp::force_double(state.fpscr, v);
-        if (!fp::is_finite(v)) return arithmetic(ctx, op, word, unused);
-        auto& dest = fp::fpr(cpu, rd(w));
-        dest.ps0 = v;
-        if constexpr (Opcode == 59) dest.ps1 = v;
-        fp::set_fprf(state, Opcode == 59 ? fp::classify_single(v) : fp::classify_double(v));
-    }
-    fp::record(cpu, w);
+    settle_fprf(cpu.state());
+    reinterpret_cast<GekkoOp>(op)(cpu, static_cast<std::uint32_t>(word));
     return 0;
-}
-
-#if defined(_M_X64) && defined(_MSC_VER) && !defined(__clang__)
-// Emit the helper only on machines with hardware FMA and OS-managed AVX state.
-bool host_fma() {
-    int regs[4]{};
-    __cpuid(regs, 1);
-    constexpr int features = (1 << 12) | (1 << 27) | (1 << 28);
-    return (regs[2] & features) == features && (_xgetbv(0) & 6) == 6;
-}
-
-template<int Opcode, int Xo>
-__declspec(noinline) std::uint64_t fused_math(jit::Context* ctx, std::uint64_t op, std::uint64_t word,
-                                             std::uint64_t unused) noexcept {
-    auto& cpu = *static_cast<Gekko*>(ctx->user);
-    auto& state = cpu.state();
-    const auto w = static_cast<std::uint32_t>(word);
-    if (state.fpscr & Gekko::kFpscrRn) return arithmetic(ctx, op, word, unused);
-    const auto& c = fp::fpr(cpu, rc_field(w));
-    const __m128d factor = [&] {
-        if constexpr (Opcode == 63) return _mm_set_sd(c.ps0);
-        else if constexpr (Opcode == 59) return _mm_set_sd(fp::round_frc(c.ps0));
-        else if constexpr (Xo == 14 || Xo == 15) return _mm_set1_pd(fp::round_frc(Xo == 14 ? c.ps0 : c.ps1));
-        else return pair_factor(c);
-    }();
-    const auto a = std::bit_cast<__m128d>(fp::fpr(cpu, ra(w)));
-    const auto b = std::bit_cast<__m128d>(fp::fpr(cpu, rb(w)));
-    constexpr bool sub = Xo == 28 || Xo == 30;
-    __m128d r;
-    if constexpr (Opcode == 4) r = sub ? _mm_fmsub_pd(a, factor, b) : _mm_fmadd_pd(a, factor, b);
-    else r = sub ? _mm_fmsub_sd(a, factor, b) : _mm_fmadd_sd(a, factor, b);
-    const auto result = std::bit_cast<PairedSingle>(r);
-    if constexpr (Opcode != 63) {
-        // A halfway result needs the exact rounding correction in fp::madd.
-        const auto halfway = [](double v) { return (fp::bits(v) & 0x1FFFFFFFu) == 0x10000000u; };
-        if (halfway(result.ps0) || (Opcode == 4 && halfway(result.ps1)))
-            return arithmetic(ctx, op, word, unused);
-    }
-    if constexpr (Opcode == 4) {
-        if (!finish_pair<(Xo >= 30)>(cpu, w, r)) return arithmetic(ctx, op, word, unused);
-    } else {
-        double v = Opcode == 59 ? fp::force_single(state.fpscr, result.ps0)
-                                : fp::force_double(state.fpscr, result.ps0);
-        if (!fp::is_finite(v)) return arithmetic(ctx, op, word, unused);
-        if constexpr (Xo >= 30) v = -v;
-        auto& dest = fp::fpr(cpu, rd(w));
-        dest.ps0 = v;
-        if constexpr (Opcode == 59) dest.ps1 = v;
-        fp::set_fprf(state, Opcode == 59 ? fp::classify_single(v) : fp::classify_double(v));
-    }
-    fp::record(cpu, w);
-    return 0;
-}
-#endif
-
-template<int Opcode>
-jit::Helper math_helper(int xo) {
-#if defined(_M_X64) && defined(_MSC_VER) && !defined(__clang__)
-    static const bool fused = host_fma();
-    if (fused) {
-        if (xo == 28) return fused_math<Opcode, 28>;
-        if (xo == 29) return fused_math<Opcode, 29>;
-        if (xo == 30) return fused_math<Opcode, 30>;
-        if (xo == 31) return fused_math<Opcode, 31>;
-        if constexpr (Opcode == 4) {
-            if (xo == 14) return fused_math<4, 14>;
-            if (xo == 15) return fused_math<4, 15>;
-        }
-    }
-#endif
-    if (xo == 20) return fast_math<Opcode, 20>;
-    if (xo == 21) return fast_math<Opcode, 21>;
-    if (xo == 25) return fast_math<Opcode, 25>;
-    if constexpr (Opcode == 4) {
-        if (xo == 12) return fast_math<4, 12>;
-        if (xo == 13) return fast_math<4, 13>;
-    }
-    return arithmetic;
 }
 
 std::uint64_t leading_zeros(jit::Context*, std::uint64_t value, std::uint64_t, std::uint64_t) noexcept {
@@ -274,34 +129,15 @@ bool matches_code(const std::uint32_t* code, unsigned words, const std::uint8_t*
     return std::memcmp(saved, live, size) == 0;
 }
 
-// A failed memory guard leaves all prior GPR changes visible. Consume a run
-// of simple stores from that point, stopping before any observable burst.
-// The caller already reserved cycles for the entire validated block.
-unsigned gather_stores(Gekko& cpu, const std::uint32_t* code, unsigned words, bool& burst) {
-    const auto& regs = cpu.state().gpr;
-    unsigned retired = 0;
-    while (retired < words) {
-        const auto word = instruction_word(code[retired]);
-        const auto op = word >> 26;
-        if (op != 36 && op != 38) break;
-        const auto ea = (ra(word) ? regs[ra(word)] : 0u) + simm(word);
-        const unsigned bytes = op == 36 ? 4u : 1u;
-        if (ea & (bytes - 1)) break;
-        const auto addr = cpu.translate(ea, false, true);
-        if (!addr || *addr - Memory::kPipeBase >= Memory::kPipeSize) break;
-        if (!cpu.bus().try_gather(*addr, regs[rd(word)], bytes)) {
-            burst = true;
-            break;
-        }
-        ++retired;
-    }
-    return retired;
-}
+// Blocks are found by physical address and these bits, which differ from every address in MEM1.
+constexpr std::uint32_t kFullRam = 1;     // DBATs map the last 8 MiB too
+constexpr std::uint32_t kValid = 2;       // never 0, which is a slot nothing may enter
+constexpr std::uint32_t kAlias = 1u << 31;  // entered at another address than 0x80000000 + physical
 
 class GekkoBlock {
 public:
-    GekkoBlock(std::uint32_t ram_size, std::uint32_t pc)
-        : ram_size_(ram_size), code_page_(pc & ~(kPageBytes - 1)) {}
+    GekkoBlock(std::uint32_t ram_size, std::uint32_t physical, bool alias)
+        : ram_size_(ram_size), code_page_(physical & ~(kPageBytes - 1)), start_(0x80000000u + physical), alias_(alias) {}
 
     bool emit(std::uint32_t word, std::uint32_t offset) {
         const auto opcode = word >> 26;
@@ -397,14 +233,17 @@ public:
 
     bool complete() const { return branched_; }
     std::span<const jit::BlockExit> exits() const { return exits_; }
+    // Per exit: the next PC it leaves for, relative to the block (kStoredPc: in GekkoState::pc),
+    // or kNoLink where the instruction at that PC has to be interpreted.
+    static constexpr std::uint32_t kNoLink = 1;
+    std::span<const std::uint32_t> next_pcs() const { return next_pcs_; }
 
     jit::IrBlock finish(std::uint32_t bytes) {
         flush_gprs();
         if (branched_ && branch_tag_ == kStoredPc) {
             store(offsetof(GekkoState, pc), next_pc_);
-            store(offsetof(GekkoState, npc), next_pc_);
         }
-        ir_.exit(add_exit(bytes, branched_ ? branch_tag_ : pc_delta(bytes)));
+        ir_.exit(add_exit(bytes, branched_ ? branch_tag_ : pc_delta(bytes), true));
         exits_.back().kind = requirements_;
         return ir_.finish();
     }
@@ -448,11 +287,49 @@ private:
         requirements_ |= kNeedsFp;
         const auto& t = gekko_decode_tables();
         const auto handler = (pair ? t.op4 : opcode == 59 ? t.op59 : t.op63)[xo];
-        const auto helper = pair ? math_helper<4>(a) : opcode == 59 ? math_helper<59>(a) : math_helper<63>(a);
-        // Comparisons and record forms may update CR in the helper.
+        jit::FloatOp f{.pair = pair, .single = opcode != 63, .d = fpr_offset(d), .a = fpr_offset(ra(word)),
+                       .b = fpr_offset(b), .c = fpr_offset(rc_field(word)), .mode = offsetof(GekkoState, fpscr),
+                       .note = offsetof(GekkoState, late_fprf), .slow = arithmetic,
+                       .arg0 = reinterpret_cast<std::uintptr_t>(handler), .arg1 = word};
+        if ((opcode == 63 && (xo == 0 || xo == 32)) || (pair && (xo & ~96) == 0)) {
+            if (pair && (xo & 64)) f.a += sizeof(double), f.b += sizeof(double);
+            const auto order = ir_.float_order(f);
+            store(offsetof(GekkoState, late_fprf) + offsetof(GekkoState::LateFprf, compare), order);
+            const auto shift = static_cast<std::uint32_t>(28 - 4 * crfd(word));
+            const auto kept = ir_.binary(Op::And, load(offsetof(GekkoState, cr)), imm(~(0xFu << shift)));
+            store(offsetof(GekkoState, cr), ir_.binary(Op::Or, kept, ir_.binary(Op::Shl, order, imm(shift))));
+            return true;
+        }
+        if (!rc(word) && inline_float(f, a)) {
+            ir_.float_math(f);
+            return true;
+        }
+        // Record forms update CR in the helper.
         cr_ = {};
-        ir_.call(helper, wide(reinterpret_cast<std::uintptr_t>(handler)), wide(word), wide(0));
+        ir_.call(arithmetic, wide(reinterpret_cast<std::uintptr_t>(handler)), wide(word), wide(0));
         return true;
+    }
+
+    // Completes `f` for the operation with the 5-bit extended opcode `xo`.
+    static bool inline_float(jit::FloatOp& f, int xo) {
+        using Kind = jit::FloatOp::Kind;
+        using Factor = jit::FloatOp::Factor;
+        if (f.pair && xo >= 12 && xo <= 15) {
+            f.kind = xo < 14 ? Kind::Mul : Kind::MulAdd;
+            f.factor = xo & 1 ? Factor::Second : Factor::First;
+        } else {
+            switch (xo) {
+            case 20: f.kind = Kind::Sub; break;
+            case 21: f.kind = Kind::Add; break;
+            case 25: f.kind = Kind::Mul; break;
+            case 28: case 30: f.kind = Kind::MulSub; break;
+            case 29: case 31: f.kind = Kind::MulAdd; break;
+            default: return false;
+            }
+            f.negate = xo >= 30;
+        }
+        static const bool fma = jit::host_has_fma();
+        return f.kind < Kind::MulAdd || fma;
     }
 
     Value imm(std::uint32_t value) { return ir_.constant(Type::I32, value); }
@@ -483,8 +360,10 @@ private:
         }
     }
 
-    jit::ExitId add_exit(std::uint32_t offset, std::uint32_t pc_tag) {
+    jit::ExitId add_exit(std::uint32_t offset, std::uint32_t pc_tag, bool link = false) {
         exits_.push_back({.cycles = offset / 4, .instructions = offset / 4});
+        next_pcs_.push_back(!link ? kNoLink : pc_tag == kStoredPc ? kStoredPc
+                                  : static_cast<std::uint32_t>(static_cast<std::int32_t>(pc_tag) >> 5));
         // Return the retired prefix directly. The dispatcher never has to
         // follow a second pointer to look up this count after a native call.
         return ir_.add_exit((offset / 4) | pc_tag);
@@ -530,10 +409,21 @@ private:
         // unaligned, but both halves must fit in the guarded RAM range.
         const auto alignment = paired || multiple ? 4u : bytes;
         const auto tail = bytes - alignment;
+        if (is_store && !multiple) {
+            Value value;
+            if (is_double) value = ir_.load_guest(Type::I64, fpr_offset(rd(word)));
+            else if (floating_point) {
+                const auto format = !paired ? jit::SingleStore::Scalar :
+                                    bytes == 4 ? jit::SingleStore::First : jit::SingleStore::Pair;
+                value = ir_.pack_singles(fpr_offset(rd(word)), format);
+            } else value = gpr(rd(word));
+            ir_.store_checked(addr, value, bytes, {alignment, ram_size_, code_page_, kPipeWindow}, fallback);
+            if (update) store_gpr(ra(word), ir_.add_offset(addr, 0x80000000u));
+            return true;
+        }
         ir_.guard_ram(addr, alignment, ram_size_ - tail, fallback);
         if (is_store) {
             // Reject starts in [code_page - tail, code_page + page_size).
-            // A single unsigned distance covers pairs and stmw spanning two pages.
             const auto distance = ir_.add_offset(addr, tail - code_page_);
             ir_.exit_if(ir_.compare(Cond::LtU, distance, imm(kPageBytes + tail)), fallback);
         }
@@ -545,16 +435,7 @@ private:
             }
             return true;
         }
-        if (is_store) {
-            Value value;
-            if (is_double) value = ir_.load_guest(Type::I64, fpr_offset(rd(word)));
-            else if (floating_point) {
-                const auto format = !paired ? jit::SingleStore::Scalar :
-                                    bytes == 4 ? jit::SingleStore::First : jit::SingleStore::Pair;
-                value = ir_.pack_singles(fpr_offset(rd(word)), format);
-            } else value = gpr(rd(word));
-            ir_.store_ram(addr, value, bytes);
-        } else if (is_double) {
+        if (is_double) {
             store(fpr_offset(rd(word)), ir_.load_ram(Type::I64, addr, bytes));
         } else if (floating_point) {
             const auto layout = !paired ? jit::SingleLayout::Duplicate :
@@ -688,45 +569,47 @@ private:
         const bool relative = !indirect && !aa(word);
         const bool forward = relative && tests_condition && displacement > 4 && displacement <= 128 &&
                              forward_exits_ < 2;
-        const bool select = tests_condition && !forward;
-        Value entry, sequential, target;
-        if (link || select) {
-            entry = load(offsetof(GekkoState, pc));
-            sequential = ir_.add_offset(entry, offset + 4);
-        }
         // Read an indirect target before updating LR or CTR.
         if (indirect)
-            target = ir_.binary(Op::And, load(xo10(word) == 16 ? offsetof(GekkoState, lr) : offsetof(GekkoState, ctr)), imm(~3u));
-        else if (!relative) target = imm(displacement);
-        else if (select) target = ir_.add_offset(entry, offset + displacement);
-        else if (!forward) branch_tag_ = pc_delta(offset + displacement);
-        if (link) store(offsetof(GekkoState, lr), sequential);
-        next_pc_ = target;
-        if (conditional) {
+            next_pc_ = ir_.binary(Op::And, load(xo10(word) == 16 ? offsetof(GekkoState, lr) : offsetof(GekkoState, ctr)), imm(~3u));
+        else if (!relative) next_pc_ = imm(displacement);
+        branch_tag_ = relative ? pc_delta(offset + displacement) : kStoredPc;
+        if (link)
+            store(offsetof(GekkoState, lr), alias_ ? ir_.add_offset(load(offsetof(GekkoState, pc)), offset + 4)
+                                                   : imm(start_ + offset + 4));
+        if (tests_condition) {
             const int options = rd(word);
+            // The side that leaves here: the branch if it is relative, else falling through.
             Value count_ok;
             if ((options & 4) == 0) {
                 const auto count = ir_.binary(Op::Sub, load(offsetof(GekkoState, ctr)), imm(1));
                 store(offsetof(GekkoState, ctr), count);
-                count_ok = ir_.compare((options & 2) != 0 ? Cond::Eq : Cond::Ne, count, imm(0));
+                count_ok = ir_.compare(((options & 2) != 0) == (relative || (options & 16) == 0) ? Cond::Eq : Cond::Ne,
+                                       count, imm(0));
             }
             Value condition_ok;
             if ((options & 16) == 0) {
                 const auto mask = 1u << (31 - ra(word));
                 const auto bit = ir_.binary(Op::And, load(offsetof(GekkoState, cr)), imm(mask));
-                condition_ok = ir_.compare(Cond::Eq, bit, imm((options & 8) != 0 ? mask : 0));
+                condition_ok = ir_.compare(Cond::Eq, bit,
+                                           imm(((options & 8) != 0) == (relative || (options & 4) == 0) ? mask : 0));
             }
-            if ((options & 20) != 20) {
-                const auto taken = (options & 4) ? condition_ok : (options & 16) ? count_ok
-                                                                                 : ir_.binary(Op::And, count_ok, condition_ok);
+            auto leave = (options & 4) ? condition_ok : count_ok;
+            if ((options & 20) == 0) {
+                leave = ir_.binary(Op::And, count_ok, condition_ok);
+                if (!relative) leave = ir_.compare(Cond::Eq, leave, imm(0));
+            }
+            if (!relative) {
+                ir_.exit_if(leave, add_exit(offset + 4, pc_delta(offset + 4), true));
+            } else {
+                ir_.exit_if(leave, add_exit(offset + 4, branch_tag_, true));
                 // Keep short forward conditional fall-through paths in one native
-                // block. The taken side commits the PC and retires only its prefix.
+                // block. The taken side retires only its prefix.
                 if (forward) {
-                    ir_.exit_if(taken, add_exit(offset + 4, pc_delta(offset + displacement)));
                     ++forward_exits_;
                     return;
                 }
-                next_pc_ = ir_.select(taken, target, sequential);
+                branch_tag_ = pc_delta(offset + 4);
             }
         }
         branched_ = true;
@@ -735,7 +618,10 @@ private:
     std::uint32_t ram_size_;
     std::uint32_t requirements_ = 0;
     std::uint32_t code_page_;
+    std::uint32_t start_;  // the block's effective address, unless it is an alias
+    bool alias_;
     std::vector<jit::BlockExit> exits_;
+    std::vector<std::uint32_t> next_pcs_;
     jit::IrBuilder ir_;
     std::array<Value, 32> gprs_{};
     std::uint32_t dirty_gprs_ = 0;
@@ -747,33 +633,64 @@ private:
 
 }  // namespace
 
+namespace {
+constexpr std::size_t kSlots = 1u << 20;
+constexpr std::size_t kPageSize = 4096;
+constexpr std::size_t rounded(std::size_t bytes) { return (bytes + kPageSize - 1) & ~(kPageSize - 1); }
+}  // namespace
+
 GekkoJit::GekkoJit(std::span<std::uint8_t> ram, std::uint32_t min_words, bool track_writes)
     : ram_(ram), min_words_(std::max(1u, min_words)), cache_(static_cast<std::uint32_t>(ram.size()), kCodeBudget) {
-    if (track_writes && dispatcher_.enter) {
-        generations_.resize((ram.size() + kPageBytes - 1) >> Mem1Writes::shift);
-        chain_.generations = generations_.data();
+    const auto pages = (ram.size() + kPageBytes - 1) >> Mem1Writes::shift;
+    const auto generations = rounded(sizeof(Chain));
+    const auto index = generations + rounded(pages * sizeof(std::uint64_t));
+    const auto slots = index + rounded(ram.size());
+    storage_.reset(std::calloc(1, slots + kSlots * sizeof(Slot) + kPageSize));
+    if (!storage_) throw std::bad_alloc();
+    auto* base = reinterpret_cast<std::uint8_t*>(rounded(reinterpret_cast<std::uintptr_t>(storage_.get())));
+    chain_ = new (base) Chain{};
+    page_generations_ = reinterpret_cast<std::uint64_t*>(base + generations);
+    slot_of_ = reinterpret_cast<std::uint32_t*>(base + index);
+    slots_ = reinterpret_cast<Slot*>(base + slots);
+    if (track_writes) {
+        dispatcher_ = make_dispatcher(static_cast<std::int32_t>(slots));
+        generations_ = page_generations_;
     }
     // Enter newly encountered code earlier, but keep the longer cooldown
     // after an unsupported instruction or a failed memory guard.
-    visits_.fill(kThreshold - 48);
-    chain_.context.ram = ram.data();
-    chain_.context.ram_size = static_cast<std::uint32_t>(ram.size());
+    std::ranges::fill(visits_, static_cast<std::uint8_t>(kThreshold - 48));
+    chain_->context.ram = ram.data();
+    chain_->context.ram_size = static_cast<std::uint32_t>(ram.size());
 }
 
 bool GekkoJit::available() { return jit::available(); }
 
 void GekkoJit::flush() {
-    std::fill(dispatch_.begin(), dispatch_.end(), Dispatch{});
+    for (std::size_t i = 1; i < slot_address_.size(); ++i) {
+        slot_of_[slot_address_[i] >> 2] = 0;
+        slots_[i] = {};
+    }
+    slot_address_.resize(1);
     cache_.flush();
 }
 
-void GekkoJit::begin_field() {
-    for (auto& generation : generations_) ++generation;
+void GekkoJit::recheck_code() {
+    if (!generations_) return;
+    for (std::size_t page = 0; page < (ram_.size() + kPageBytes - 1) >> Mem1Writes::shift; ++page) ++generations_[page];
 }
 
-bool GekkoJit::valid(Dispatch& slot, std::uint32_t physical) const {
+std::uint32_t GekkoJit::slot_index(std::uint32_t physical) {
+    auto& index = slot_of_[physical >> 2];
+    if (!index) {
+        index = static_cast<std::uint32_t>(slot_address_.size());
+        slot_address_.push_back(physical);
+    }
+    return index;
+}
+
+bool GekkoJit::valid(Slot& slot, std::uint32_t physical) const {
     const auto* live = ram_.data() + physical;
-    if (!chain_.generations) return matches_code(slot.code, slot.words(), live);
+    if (!generations_) return matches_code(slot.code, slot.words(), live);
     const auto generation = generations_[physical >> Mem1Writes::shift];
 #ifdef NDEBUG
     if (slot.generation == generation) return true;
@@ -783,10 +700,10 @@ bool GekkoJit::valid(Dispatch& slot, std::uint32_t physical) const {
     return true;
 }
 
-void GekkoJit::resolve(Dispatch& slot, std::uint32_t physical, bool full_ram) {
-    const auto* block = cache_.find(physical, full_ram);
+std::uint32_t GekkoJit::resolve(std::uint32_t physical, std::uint32_t key) {
+    const auto* block = cache_.find(physical, key);
     if (!block || !matches_code(block->code.data(), block->words, ram_.data() + physical))
-        block = &compile(physical, full_ram);
+        block = &compile(physical, key);
     const auto needs = block->fn ? block->exits.back().kind : 0u;
     static_assert(kBlockWords <= 255);
     // dcbi/dcbf/dcbst + addi rN,rN,32 + bdnz -8. These cache hints
@@ -800,22 +717,23 @@ void GekkoJit::resolve(Dispatch& slot, std::uint32_t physical, bool full_ram) {
             reg && step == (0x38000020u | (reg << 21) | (reg << 16)))
             flags |= kCacheLoop;
     }
-    slot = {block->code.data(), block->fn, physical | static_cast<unsigned>(full_ram),
-            flags | (block->words << 24)};
-    if (!block->fn) slot.tag |= kCold;
-    if (chain_.generations) slot.generation = generations_[physical >> Mem1Writes::shift];
+    const auto index = slot_index(physical);  // compile() may have dropped them all
+    slots_[index] = {block->code.data(), block->fn, block->fn ? physical | key : 0u, flags | (block->words << 24),
+                     generations_ ? generations_[physical >> Mem1Writes::shift] : 0};
+    return index;
 }
 
-const jit::Block& GekkoJit::compile(std::uint32_t physical, bool full_ram) {
+const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key) {
     const auto started = std::chrono::steady_clock::now();
-    if (cache_.arena_bytes() >= kArenaBudget) flush();
+    if (cache_.arena_bytes() >= kArenaBudget || slot_address_.size() + 2 * kBlockWords >= kSlots) flush();
     const auto bytes = std::min(ram_.size() - physical,
                                 static_cast<std::size_t>(kPageBytes - (physical & (kPageBytes - 1))));
     std::array<std::uint32_t, kBlockWords> words{};
     const auto count = std::min(words.size(), bytes / sizeof(words[0]));
     std::memcpy(words.data(), ram_.data() + physical, count * sizeof(words[0]));
 
-    GekkoBlock builder(std::min(full_ram ? kFullRamSize : kFastRamSize, static_cast<std::uint32_t>(ram_.size())), physical);
+    GekkoBlock builder(std::min((key & kFullRam) ? kFullRamSize : kFastRamSize, static_cast<std::uint32_t>(ram_.size())),
+                       physical, (key & kAlias) != 0);
     std::uint32_t compiled = 0;
     while (compiled < count && builder.emit(instruction_word(words[compiled]), compiled * 4u)) {
         ++compiled;
@@ -823,27 +741,50 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, bool full_ram) {
     }
 
     // Remember fallback PCs as well as the blocks admitted by the caller.
-    jit::Block block{.fn = nullptr, .key = static_cast<std::uint32_t>(full_ram), .paddr = physical, .words = 1,
-                     .min_cycles = 0, .exits = {}, .code = {}};
+    jit::Block block{.fn = nullptr, .key = key, .paddr = physical, .words = 1, .min_cycles = 0, .exits = {}, .code = {}};
     if (compiled >= min_words_) {
         const auto ir = builder.finish(compiled * 4u);
         // All current helpers leave LR alone, including quantized transfers.
-        jit::ThreadedAbi abi{dispatcher_.continuation, offsetof(GekkoState, lr), chain_.generations};
-        // Only the final exit is guaranteed to retire the whole block. The
-        // normal dispatcher handles dynamic branches, polling and self loops.
-        const auto tag = ir.exit_tag(static_cast<jit::ExitId>(ir.exit_count() - 1));
-        const auto delta = static_cast<std::int32_t>(tag & ~127u) >> 5;
-        const auto dest = physical + static_cast<std::uint32_t>(delta);
-        if (dispatcher_.direct && physical < kFastRamSize && dest < kFastRamSize &&
-            (tag & ~127u) != kStoredPc && dest != physical && dest != physical + compiled * 4 - 12) {
-            abi.direct = dispatcher_.direct;
-            abi.source = 0x80000000u + physical;
-            abi.destination = 0x80000000u + dest;
-            abi.target_slot = &dispatch_[(dest >> 2) & 0xFFFFu];
-        }
+        jit::LinkedAbi abi{.leave = dispatcher_.leave, .cached_word = offsetof(GekkoState, lr), .write_generations = generations_};
+        std::array<jit::ExitLink, 2 * kBlockWords + 1> links{};
+        const auto find_links = [&] {
+            if (!abi.leave || (key & kAlias) || physical >= kFastRamSize) return;
+            const auto next = builder.next_pcs();
+            for (std::size_t i = 0; i < next.size(); ++i) {
+                if (next[i] == GekkoBlock::kNoLink) continue;
+                auto& link = links[i];
+                link = {.count = builder.exits()[i].instructions};
+                link.last = 0x80000000u + physical + 4 * link.count - 4;
+                if (next[i] == kStoredPc) {
+                    link.kind = jit::ExitLink::Kind::Dynamic;
+                    continue;
+                }
+                const auto dest = physical + next[i];
+                // run_chain() has to see polling loops come round.
+                const bool polls = 0x80000000u + dest == link.last - 8 &&
+                                   instruction_word(words[link.count - 1]) == kPollingBranch;
+                if (dest >= kFastRamSize || dest >= ram_.size() || polls) continue;
+                link.kind = jit::ExitLink::Kind::Static;
+                link.slot = slot_index(dest) * static_cast<std::uint32_t>(sizeof(Slot));
+                link.tag = dest | key;
+                link.generation = (dest >> Mem1Writes::shift) * static_cast<std::uint32_t>(sizeof(std::uint64_t));
+            }
+            const auto at = [&](const void* p) {
+                return static_cast<std::int32_t>(static_cast<const std::uint8_t*>(p) - reinterpret_cast<const std::uint8_t*>(chain_));
+            };
+            abi.table = {.slots = at(slots_), .fn = offsetof(Slot, fn), .tag = offsetof(Slot, tag),
+                         .requirements = offsetof(Slot, requirements), .generation = offsetof(Slot, generation),
+                         .generations = at(generations_), .left = offsetof(Chain, left), .blocked = offsetof(Chain, blocked),
+                         .last = offsetof(Chain, last), .current = offsetof(Chain, current), .index = at(slot_of_),
+                         .guest_pc = offsetof(GekkoState, pc), .base = 0x80000000u,
+                         .limit = std::min(kFastRamSize, static_cast<std::uint32_t>(ram_.size())), .tag_bits = key};
+            abi.links = std::span(links).first(next.size());
+        };
+        find_links();
         auto result = jit::compile(ir, cache_.code(), abi);
         if (result.error == jit::CompileError::OutOfSpace) {
             flush();
+            find_links();
             result = jit::compile(ir, cache_.code(), abi);
         }
         if (result.fn != nullptr) {
@@ -861,17 +802,18 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, bool full_ram) {
 
 std::uint32_t GekkoJit::run(Gekko& cpu, std::uint64_t cycle_limit) {
     std::uint32_t last = 0;
-    return execute<false>(cpu, cycle_limit, last);
+    return execute(cpu, cycle_limit, last, true);
 }
 
 std::uint32_t GekkoJit::run_chain(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last) {
     // A timer or interrupt can cut a hot block short. Back off only when
     // the block itself cannot run, never for a short scheduling slice.
-    return execute<true>(cpu, cycle_limit, last);
+    return execute(cpu, cycle_limit, last, false);
 }
 
-template<bool Chain>
-std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last) {
+// With `trace`, stop after the first block that runs, at its own exit.
+std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last, bool trace) {
+    interpret_next_ = false;
     if (cycle_limit < min_words_) return 0;
     auto& state = cpu.state();
     if ((state.msr & Gekko::kMsrEe) != 0 && (state.external_interrupt || state.decrementer_pending)) return 0;
@@ -879,7 +821,7 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
     // Native blocks cannot change translation, GQRs, interrupt masks or device state.
     // Keep these guards for the entire chain, but validate live code at each branch.
     const bool cached_code = (state.msr & Gekko::kMsrIr) && maps_fast_ram(state.ibat);
-    const bool full_ram = maps_upper_ram(state.dbat);
+    const auto full_ram = maps_upper_ram(state.dbat) ? kFullRam : 0u;
     std::uint32_t unavailable = 0;
     if (!(state.msr & Gekko::kMsrDr) || !maps_fast_ram(state.dbat)) unavailable |= kNeedsRam;
     if (!(state.msr & Gekko::kMsrFp)) unavailable |= kNeedsFp;
@@ -888,132 +830,92 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
     // GQR0 is the only inlined format. Other GQRs use checked transfers.
     if (state.gqr[0] & 0x70000u) unavailable |= 1u << 8;
     if (state.gqr[0] & 7u) unavailable |= 1u << 16;
-    chain_.context.guest = reinterpret_cast<std::uint8_t*>(&state);
-    chain_.context.user = &cpu;
-    // Stop after the first non-empty block in single-block (tracing) mode.
-    constexpr std::uint32_t chain_budget = Chain ? 1024u : 1u;
-    chain_.slots = dispatch_.data();
-    chain_.limit = static_cast<std::uint32_t>(std::min<std::uint64_t>(cycle_limit, ~0u));
-    chain_.stop = Chain && cached_code ? static_cast<std::uint32_t>(
-        std::min<std::uint64_t>(chain_budget, cycle_limit - min_words_ + 1)) : 0u;
-    chain_.mode = static_cast<unsigned>(full_ram);
-    chain_.blocked = unavailable | kCacheLoop;
+    auto& chain = *chain_;
+    chain.context.guest = reinterpret_cast<std::uint8_t*>(&state);
+    chain.context.user = &cpu;
+    chain.blocked = unavailable | kCacheLoop;
+    // DBAT1 as the SDK sets it, not shadowed by the two mappings of cached RAM DBAT0 can have.
+    const bool pipe = (state.msr & Gekko::kMsrDr) && maps_fast_ram(state.dbat) && state.dbat[2] == 0xC0001FFFu &&
+                      state.dbat[3] == 0x2Au;
+    chain.context.gather = pipe ? cpu.bus().gather_buffer() : nullptr;
+    chain.context.gather_full = 0;
+    const auto limit = static_cast<std::uint32_t>(std::min<std::uint64_t>(cycle_limit, 1u << 30));
     std::uint32_t total = 0;
-    do {
+    while (limit - total >= min_words_) {
         const auto start = state.pc;
         auto physical = start - 0x80000000u;
-        if (!cached_code || physical >= kFastRamSize) {
+        const bool fast = cached_code && physical < kFastRamSize;
+        if (!fast) {
             const auto translated = cpu.translate(start, true, false);
             if (!translated) break;
             physical = *translated;
         }
         if ((physical & 3u) || std::uint64_t{physical} + 4 > ram_.size()) break;
-        auto& slot = dispatch_[(physical >> 2) & 0xFFFFu];
-        const auto tag = physical | static_cast<unsigned>(full_ram);
-        if constexpr (Chain) {
-            // The caller checked the entry PC. A live hot slot already met the
-            // threshold. Only cold transitions need the separate visit table.
-            if (total && slot.tag != tag && !ready(start)) break;
-        }
-        if (!slot.code || slot.tag != tag || !valid(slot, physical))
-            resolve(slot, physical, full_ram);
-        if (!slot.fn) {
-            if constexpr (Chain) cool(start);
-            break;
-        }
-        if (slot.words() > cycle_limit - total) break;
+        const auto key = kValid | full_ram | (start == 0x80000000u + physical ? 0u : kAlias);
+        auto index = slot_of_[physical >> 2];
+        const bool known = index && slots_[index].tag == (physical | key);
+        // The caller checked the entry PC. A live slot already met the threshold.
+        // Only cold transitions need the separate visit table.
+        if (!trace && total && !known && !ready(start)) break;
+        const bool current = known && valid(slots_[index], physical);
+        if (!current) index = resolve(physical, key);
+        const auto& slot = slots_[index];
         const auto needs = slot.requirements & 0x00FFFFFFu;
-        if (needs & unavailable) {
-            if constexpr (Chain) cool(start);
+        // Links must not come back here before the next cooldown ends.
+        const auto cool_down = [&](std::uint32_t pc, std::uint32_t at) {
+            if (trace) return;
+            cool(pc);
+            slots_[at].tag = 0;
+        };
+        if (slot.fn && slot.words() > limit - total) break;
+        if (!slot.fn || (needs & unavailable)) {
+            cool_down(start, index);
             break;
         }
-        if constexpr (Chain) {
-            if (needs & kCacheLoop) {
-                const auto budget = std::min<std::uint64_t>(chain_budget - total + 2, cycle_limit - total);
-                const auto trips = std::min(state.ctr ? state.ctr : ~0u, static_cast<std::uint32_t>(budget / 3));
-                state.gpr[rd(instruction_word(slot.code[1]))] += trips * 32;
-                state.ctr -= trips;
-                if (!state.ctr) state.pc += 12;
-                state.npc = state.pc;
-                blocks_ += trips;
-                last = start + 8;
-                total += trips * 3;
-                continue;
-            }
+        if (!trace && (needs & kCacheLoop)) {
+            const auto trips = std::min(state.ctr ? state.ctr : ~0u, (limit - total) / 3);
+            state.gpr[rd(instruction_word(slot.code[1]))] += trips * 32;
+            state.ctr -= trips;
+            if (!state.ctr) state.pc += 12;
+            state.npc = state.pc;
+            last = start + 8;
+            total += trips * 3;
+            continue;
         }
-        auto* current = &slot;
+        ++entries_;
+        if (total && current && fast) ++linked_blocks_;
+        // Links stay in cached low RAM, where the address of each block is known.
+        const auto left = !trace && fast ? static_cast<std::int32_t>(limit - total) : 0;
+        chain.left = left;
+        chain.current = index * static_cast<std::uint32_t>(sizeof(Slot));
+        const auto result = dispatcher_.enter ? dispatcher_.enter(chain_) : slot.fn(&chain.context);
+        settle_fprf(state);
         auto entry = start;
-        for (;;) {
-            std::uint32_t result;
-            if (dispatcher_.enter) {
-                chain_.current = current;
-                chain_.entry = entry;
-                chain_.total = total;
-                result = dispatcher_.enter(&chain_);
-                if (total != chain_.total) {
-                    total = chain_.total;
-                    entry = chain_.entry;
-                    current = chain_.current;
-                    last = chain_.last;
-                }
-            } else {
-                result = current->fn(&chain_.context);
-            }
-            auto count = result & 127u;
-            bool burst = false;
-            if constexpr (Chain) {
-                if (count < current->words() && (result & ~127u) == pc_delta(count * 4)) {
-                    const auto gathered = gather_stores(cpu, current->code + count, current->words() - count, burst);
-                    partial_stores_ += gathered;
-                    count += gathered;
-                    result = pc_delta(count * 4) | count;
-                }
-            }
-            ++blocks_;
-            if (count <= 2) ++short_blocks_;
-            if (burst) {
-                // Leave the completing instruction for step(). The next
-                // visit can gather again without a 192-visit cooldown.
-                state.npc = state.pc = entry + count * 4;
-                if (count) last = entry + (count - 1) * 4;
-                return total + count;
-            }
-            if (!count) {
-                if constexpr (Chain) cool(entry);
-                return total;
-            }
-            total += count;
-            const auto tag_bits = result & ~127u;
-            if (tag_bits != kStoredPc) {
-                const auto delta = static_cast<std::int32_t>(tag_bits) >> 5;
-                state.npc = state.pc = entry + static_cast<std::uint32_t>(delta);
-            }
-            if constexpr (Chain) {
-                last = entry + (count - 1) * 4;
-                const auto next = state.pc;
-                if (next == last - 8 && instruction_word(current->code[count - 1]) == 0x4182FFF8u)
-                    return total;
-                if (total >= chain_budget || cycle_limit - total < min_words_) return total;
-                // Native stores cannot touch the executing page. Other
-                // destinations require validation after the store.
-                if (next == entry) {
-                    if (cycle_limit - total < current->words()) return total;
-                    continue;
-                }
-                const auto dest = next - 0x80000000u;
-                if (!cached_code || dest >= kFastRamSize || (dest & 3u)) break;
-                auto& target = dispatch_[(dest >> 2) & 0xFFFFu];
-                if (target.tag != (dest | static_cast<unsigned>(full_ram)) ||
-                    (target.requirements & (unavailable | kCacheLoop)) ||
-                    target.words() > cycle_limit - total || !valid(target, dest)) break;
-                ++linked_blocks_;
-                current = &target;
-                entry = next;
-            } else {
-                break; // The single-block budget is now exhausted.
-            }
+        if (chain.left != left) {
+            total = limit - static_cast<std::uint32_t>(chain.left);
+            last = chain.last;
+            index = chain.current / static_cast<std::uint32_t>(sizeof(Slot));
+            entry = 0x80000000u + slot_address_[index];
         }
-    } while (total < chain_budget && cycle_limit - total >= min_words_);
+        const auto& ended = slots_[index];
+        const auto count = result & 127u;
+        if (count) last = entry + (count - 1) * 4;
+        total += count;
+        const auto tag_bits = result & ~127u;
+        if (tag_bits != kStoredPc) state.pc = entry + static_cast<std::uint32_t>(static_cast<std::int32_t>(tag_bits) >> 5);
+        state.npc = state.pc;
+        if (trace) break;
+        // Leave the store that completes a burst for step(). The block needs no cooldown.
+        if (chain.context.gather_full) {
+            interpret_next_ = true;
+            break;
+        }
+        if (!count) {
+            cool_down(entry, index);
+            break;
+        }
+        if (state.pc == last - 8 && instruction_word(ended.code[count - 1]) == kPollingBranch) break;
+    }
     return total;
 }
 

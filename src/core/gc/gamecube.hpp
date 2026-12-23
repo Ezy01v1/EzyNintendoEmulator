@@ -91,6 +91,8 @@ public:
     // The picture the VI is showing: ARGB, the XFB's width (640 or less) and the frame's height
     // (see Vi::xfb_image).
     [[nodiscard]] Image xfb() const;
+    // The same picture without leaving the GPU, or an empty one: then use xfb().
+    [[nodiscard]] gx::SharedPicture shared_xfb() const;
     [[nodiscard]] Stats stats() const;
     // Controller 1 (PadState is in gc/si.hpp; the SI's channel 0 reports it).
     void set_pad(const PadState& pad) { si_.set_pad(pad); }
@@ -107,7 +109,11 @@ public:
     [[nodiscard]] std::uint64_t cycles() const { return scheduler_.now(); }
 
     // Parts, for tests, the runner and the later tasks' peripherals.
-    Memory& memory() { return memory_; }
+    // Editing RAM through mem1() is safe between fields only.
+    Memory& memory() {
+        memory_shared_ = true;
+        return memory_;
+    }
     Gekko& cpu() { return cpu_; }
     Scheduler& scheduler() { return scheduler_; }
     Pi& pi() { return pi_; }
@@ -135,6 +141,7 @@ private:
     gx::TextureCache texture_cache_;
     std::unique_ptr<Disc> disc_;
     Memory memory_;
+    bool memory_shared_ = false;  // memory() was called
     Gekko cpu_;
     Scheduler scheduler_;
     Pi pi_;

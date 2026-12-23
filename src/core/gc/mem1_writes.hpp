@@ -20,6 +20,12 @@ struct Mem1Writes {
         const auto last = (at + bytes - 1) >> shift;
         for (auto page = at >> shift; page <= last; ++page) ++generations[page];
     }
+    // Generations only grow, so an equal sum means that nothing in the range was written.
+    std::uint64_t sum(std::size_t at, std::size_t bytes) const noexcept {
+        std::uint64_t total = 0;
+        for (auto page = at >> shift; page <= (at + bytes - 1) >> shift; ++page) total += generations[page];
+        return total;
+    }
 };
 
 }  // namespace ezy::gc

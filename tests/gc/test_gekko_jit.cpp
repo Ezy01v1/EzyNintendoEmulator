@@ -3,8 +3,12 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstring>
+#include <random>
+#include <vector>
 
 #include "disc_builder.hpp"
+#include "common/float_bits.hpp"
 #include "gc/gamecube.hpp"
 #include "gc/gekko/gekko_jit.hpp"
 #include "ppc_asm.hpp"
@@ -454,8 +458,8 @@ TEST_CASE("Gekko tracked direct links revalidate after a pair crosses into the d
     while (!jit.ready(dest)) {}
     std::uint32_t last = 0;
     REQUIRE(jit.run_chain(cpu, 12, last) == 12);
-#if defined(_M_X64)
-    CHECK(jit.direct_links() > 0);
+#if defined(_WIN64)
+    CHECK(jit.entries() < 6);  // six blocks: the later ones were reached by links
 #endif
     CHECK(cpu.gpr(3) == 1);
     cpu.set_gpr(4, dest - 4);
@@ -469,7 +473,7 @@ TEST_CASE("Gekko tracked direct links revalidate after a pair crosses into the d
     REQUIRE(jit.run_chain(cpu, 4, last) == 4);
     CHECK(cpu.gpr(3) == 7);
     ram.mem1()[0x5003] = 9;
-    jit.begin_field();
+    jit.recheck_code();
     REQUIRE(jit.run_chain(cpu, 4, last) == 4);
     CHECK(cpu.gpr(3) == 9);
 }
@@ -498,14 +502,16 @@ TEST_CASE("Gekko partial GX stores respect BAT permissions, reset and burst boun
     CHECK(jit.run_chain(cpu, 2, last) == 0);
     CHECK(jit.partial_stores() == 0);
     cpu.set_spr(spr::kDbat1l, 0x2A);
-    REQUIRE(jit.run_chain(cpu, 2, last) == 1);
-    CHECK(last == 0x80003000);
-    CHECK(cpu.pc() == 0x80003004);
+    // The block goes on after a store that fits.
+    REQUIRE(jit.run_chain(cpu, 2, last) == 2);
+    CHECK(last == 0x80003004);
+    CHECK(cpu.pc() == 0x80003000);
+    CHECK_FALSE(jit.interpret_next());
     fifo.reset_pipe();
     pi.set_fifo_write_pointer(0x5000);
     fifo.write(std::array<std::uint8_t, 27>{});
     cpu.set_pc(0x80003000);
-    REQUIRE(jit.run_chain(cpu, 2, last) == 1);
+    REQUIRE(jit.run_chain(cpu, 2, last) == 2);
     cpu.set_pc(0x80003010);
     CHECK(jit.run_chain(cpu, 2, last) == 0);
     CHECK(fifo.counters().fifo_bytes == 0);
@@ -520,7 +526,7 @@ TEST_CASE("Gekko partial GX stores respect BAT permissions, reset and burst boun
     CHECK(fifo.counters().fifo_bytes == 64);
     CHECK(ram.read8(0x503F) == 0x56);
     cpu.set_pc(0x80003010);
-    REQUIRE(jit.run_chain(cpu, 2, last) == 1);
+    REQUIRE(jit.run_chain(cpu, 2, last) == 2);
     fifo.write(std::array<std::uint8_t, 30>{});
     CHECK(ram.read16(0x5040) == 0x7878);
     CHECK(jit.partial_stores() == 3);
@@ -533,6 +539,7 @@ TEST_CASE("Gekko partial GX stores respect BAT permissions, reset and burst boun
     fifo.write(std::array<std::uint8_t, 23>{});
     cpu.set_pc(0x80003020);
     REQUIRE(jit.run_chain(cpu, 4, last) == 2);
+    CHECK(jit.interpret_next());
     CHECK(cpu.pc() == 0x80003028);
     CHECK(last == 0x80003024);
     CHECK(jit.partial_stores() == 5);
@@ -561,10 +568,7 @@ TEST_CASE("Gekko native links respect live destination bytes, tracing and cycle 
     std::uint32_t last = 0;
     REQUIRE(jit.run_chain(cpu, 17, last) == 16);
     CHECK(jit.linked_blocks() > 0);
-#if defined(_M_X64)
-    CHECK(jit.threaded_links() > 0);
-#endif
-    CHECK(jit.blocks() == 8);
+    CHECK(jit.entries() == 8);
     CHECK(cpu.gpr(3) == 4);
     CHECK(cpu.gpr(4) == 8);
     CHECK(cpu.pc() == a);
@@ -916,8 +920,7 @@ TEST_CASE("Gekko JIT leaves short blocks to the interpreter when requested") {
     ram.write32(0x3018, b(8));
     REQUIRE(jit.run(cpu, 16) == 3);
     CHECK(cpu.gpr(3) == 43);
-    CHECK(jit.blocks() == 1);
-    CHECK(jit.short_blocks() == 0);
+    CHECK(jit.entries() == 1);
 }
 
 TEST_CASE("Gekko JIT supports indexed and update forms with signed halfwords and aliasing") {
@@ -1324,4 +1327,166 @@ TEST_CASE("Gekko JIT guards floating memory operations and paired quantization")
     ram.write32(0x3014, stfd(5, 0, 4));
     REQUIRE(jit.run(cpu, 2) == 2);
     CHECK(ram.read64(0x4008) == ram.read64(0x4000));
+}
+
+// Random blocks over three pages that jump to each other every way a link can: straight on,
+// both sides of a condition, counted loops, calls, returns and computed jumps, with stores into
+// data, into each other's code, and into a page that holds both.
+TEST_CASE("chains of linked blocks match the interpreter") {
+    if (!GekkoJit::available()) return;
+    std::uint64_t entries = 0, retired = 0;
+    for (unsigned seed = 1; seed <= 200; ++seed) {
+        CAPTURE(seed);
+        std::mt19937 rng(seed);
+        const auto pick = [&](std::uint32_t n) { return static_cast<int>(rng() % n); };
+        Memory ram, ref_ram;
+        constexpr int kBlocks = 48;
+        constexpr std::uint32_t kStep = 0x100;
+        const auto at = [&](int block) { return 0x3000u + static_cast<std::uint32_t>(block) * kStep; };
+        const auto put = [&](std::uint32_t& to, std::uint32_t word) {
+            ram.write32(to, word);
+            ref_ram.write32(to, word);
+            to += 4;
+        };
+        for (int block = 0; block < kBlocks; ++block) {
+            auto to = at(block);
+            for (int n = pick(7); n > 0; --n) {
+                const int d = 3 + pick(6), a = 3 + pick(6), b = 3 + pick(6), f = pick(6);
+                switch (pick(14)) {
+                case 0: case 1: put(to, addi(d, a, pick(200) - 100)); break;
+                case 2: put(to, rlwinm(d, a, pick(32), pick(32), pick(32), pick(2) != 0)); break;
+                case 3: put(to, lwz(d, 4 * pick(64), 16)); break;
+                case 4: put(to, stw(d, 4 * pick(64), 16)); break;
+                case 5: put(to, stb(d, pick(256), 17)); break;
+                case 6: put(to, d_form(11, 4 * pick(8), a, pick(20) - 10)); break;       // cmpi
+                case 7: put(to, d_form(10, 4 * pick(8), a, pick(20))); break;            // cmpli
+                case 8: put(to, subf(d, a, b, pick(2) != 0, false)); break;
+                case 9: put(to, stfs(f, 4 * pick(64), 16)); break;
+                case 10: put(to, ps_add(f, pick(6), pick(6))); break;
+                case 11: put(to, stw(24 + pick(4), 0, 20 + pick(4))); break;             // rewrites a block
+                case 12: put(to, addic_(d, a, pick(9) - 4)); break;
+                default: put(to, lwz(d, 1 + 4 * pick(2), 16)); break;                    // sometimes unaligned
+                }
+            }
+            const auto to_block = [&](int other) { return static_cast<int>(at(other)) - static_cast<int>(to); };
+            const int other = pick(kBlocks);
+            switch (pick(8)) {
+            case 0: put(to, b(to_block(other))); break;
+            case 1: put(to, bl(to_block(other))); break;
+            case 2: put(to, bc(pick(2) ? 12 : 4, pick(32), to_block(other))); break;
+            case 3: put(to, bc(16, 0, to_block(block))); break;                          // bdnz to itself
+            case 4: put(to, bc(pick(2) ? 8 : 0, pick(32), to_block(other), pick(2) != 0)); break;
+            case 5: put(to, bclr(pick(2) ? 20 : 12, pick(32), pick(2) != 0)); break;
+            case 6: put(to, bc(pick(2) ? 12 : 4, pick(32), 8)); put(to, addi(3, 3, 1)); break;  // a short skip
+            default:
+                put(to, mtspr(spr::kCtr, 28 + pick(3)));
+                put(to, x_form(19, pick(2) ? 20 : 4, pick(32), 0, 528));                 // bcctr
+                break;
+            }
+            put(to, bclr(pick(2) ? 20 : 4, pick(32), false));
+            put(to, b(to_block(pick(kBlocks))));
+        }
+        GekkoJit jit(ram.mem1(), 1, true);
+        ram.set_mem1_writes(jit.writes());
+        Gekko cpu(ram), ref(ref_ram);
+        map_link_ram(cpu);
+        cpu.set_msr(cpu.msr() | Gekko::kMsrFp);
+        for (int i = 3; i < 9; ++i) cpu.set_gpr(i, rng());
+        for (int i = 0; i < 6; ++i) cpu.set_ps(i, i * 1.25, -i);
+        cpu.set_gpr(16, 0x80008000u);
+        cpu.set_gpr(17, 0x80000000u + at(pick(kBlocks)) + 0x80);  // beside code, on its page
+        for (int i = 20; i < 24; ++i) cpu.set_gpr(i, 0x80000000u + at(pick(kBlocks)));
+        for (int i = 24; i < 28; ++i) cpu.set_gpr(i, addi(3 + pick(6), 3 + pick(6), i));
+        for (int i = 28; i < 31; ++i) cpu.set_gpr(i, 0x80000000u + at(pick(kBlocks)));
+        cpu.set_lr(0x80000000u + at(pick(kBlocks)));
+        cpu.set_ctr(5);
+        cpu.set_pc(0x80003000u);
+        ref.state() = cpu.state();
+        for (int slice = 0; slice < 400; ++slice) {
+            if (cpu.pc() - 0x80003000u >= kBlocks * kStep) break;  // nothing there: a real program would crash
+            std::uint32_t last = 0, before = ref.pc();
+            while (!jit.ready(cpu.pc())) {}
+            const auto limit = static_cast<std::uint32_t>(1 + pick(pick(4) ? 40 : 3000));
+            auto count = jit.run_chain(cpu, limit, last);
+            REQUIRE(count <= limit);
+            retired += count;
+            const bool native = count != 0;
+            if (!count) count = 1, cpu.step();
+            for (std::uint32_t i = 0; i < count; ++i) before = ref.pc(), ref.step();
+            if (native) CHECK(last == before);
+            REQUIRE(cpu.pc() == ref.pc());
+            REQUIRE(cpu.state().npc == ref.state().npc);
+            REQUIRE(cpu.state().gpr == ref.state().gpr);
+            REQUIRE(std::memcmp(cpu.state().fpr.data(), ref.state().fpr.data(), sizeof(ref.state().fpr)) == 0);
+            REQUIRE(cpu.cr() == ref.cr());
+            REQUIRE(cpu.xer() == ref.xer());
+            REQUIRE(cpu.lr() == ref.lr());
+            REQUIRE(cpu.ctr() == ref.ctr());
+            REQUIRE(cpu.fpscr() == ref.fpscr());
+        }
+        CHECK(std::equal(ram.mem1().begin() + 0x3000, ram.mem1().begin() + 0x9000, ref_ram.mem1().begin() + 0x3000));
+        entries += jit.entries();
+    }
+    CHECK(retired > 100'000);
+    MESSAGE("instructions " << retired << ", entries " << entries);
+}
+
+TEST_CASE("inline floating-point operations match the interpreter for every kind of operand") {
+    if (!GekkoJit::available()) return;
+    std::mt19937_64 rng(7);
+    const auto pick = [&](unsigned n) { return static_cast<int>(rng() % n); };
+    const auto single = [&] {
+        constexpr std::uint32_t kEdges[]{0, 1, 0x007FFFFF, 0x00800000, 0x00800001, 0x3F800000, 0x3F800001, 0x7F7FFFFF,
+                                         0x7F800000, 0x7F800001, 0x7FC00000, 0x33800000, 0x4B800000};
+        const auto bits = pick(3) ? static_cast<std::uint32_t>(0x3F000000 + rng() % 0x01800000) : kEdges[pick(13)];
+        return ezy::single_to_double(bits | static_cast<std::uint32_t>(rng() & 1) << 31);
+    };
+    const auto operand = [&]() -> std::uint64_t {
+        constexpr std::uint64_t kEdges[]{0x380FFFFFFFFFFFFF, 0x3810000000000000, 0x380FFFFFF0000000, 0x47EFFFFFE0000000,
+                                         0x47EFFFFFF0000000, 0x47DFFFFFFFFFFFFF, 0x0000000000000001, 0x7FEFFFFFFFFFFFFF,
+                                         0x3FF0000010000000, 0x3FF0000008000000, 0x3FF0000007FFFFFF, 0x7FF0000000000001};
+        const auto sign = rng() << 63;
+        switch (pick(8)) {
+        case 0: return kEdges[pick(12)] | sign;
+        case 1: return 0x3FE0000000000000 + (rng() >> 11) + sign;
+        case 2: return rng();
+        default: return single();
+        }
+    };
+    constexpr int kScalar[]{20, 21, 25, 28, 29, 30, 31}, kPair[]{12, 13, 14, 15, 20, 21, 25, 28, 29, 30, 31};
+    unsigned kept = 0;
+    for (int round = 0; round < 3000; ++round) {
+        CAPTURE(round);
+        Memory ram;
+        GekkoJit jit(ram.mem1());
+        Gekko cpu(ram), ref(ram);
+        cpu.set_pc(0x3000);
+        cpu.set_msr(Gekko::kMsrFp);
+        cpu.set_fpscr((pick(4) ? 4u : 0u) | (pick(12) ? 0u : static_cast<unsigned>(pick(4))) | static_cast<unsigned>(pick(32)) << 12);
+        cpu.set_cr(static_cast<std::uint32_t>(rng()));
+        for (int i = 0; i < 8; ++i)
+            cpu.set_ps(i, std::bit_cast<double>(operand()), std::bit_cast<double>(operand()));
+        constexpr int kOps = 6;
+        for (int i = 0; i < kOps; ++i) {
+            const auto reg = [&](int shift) { return static_cast<std::uint32_t>(pick(8)) << shift; };
+            std::uint32_t word = reg(21) | reg(16) | reg(11) | reg(6);
+            switch (pick(5)) {
+            case 0: word = 63u << 26 | static_cast<std::uint32_t>(pick(8)) << 23 | reg(16) | reg(11) | (pick(2) ? 64u : 0u); break;
+            case 1: word = 4u << 26 | static_cast<std::uint32_t>(pick(8)) << 23 | reg(16) | reg(11) | static_cast<std::uint32_t>(pick(4)) << 6; break;
+            case 2: word |= 63u << 26 | static_cast<std::uint32_t>(kScalar[pick(7)]) << 1; break;
+            case 3: word |= 59u << 26 | static_cast<std::uint32_t>(kScalar[pick(7)]) << 1; break;
+            default: word |= 4u << 26 | static_cast<std::uint32_t>(kPair[pick(11)]) << 1; break;
+            }
+            ram.write32(0x3000 + 4 * i, word);
+        }
+        ram.write32(0x3000 + 4 * kOps, b(4));
+        ref.state() = cpu.state();
+        for (int i = 0; i <= kOps; ++i) ref.step();
+        REQUIRE(jit.run(cpu, 32) == kOps + 1);
+        REQUIRE(std::memcmp(cpu.state().fpr.data(), ref.state().fpr.data(), sizeof(ref.state().fpr)) == 0);
+        REQUIRE(cpu.fpscr() == ref.fpscr());
+        REQUIRE(cpu.cr() == ref.cr());
+        ++kept;
+    }
+    CHECK(kept == 3000);
 }

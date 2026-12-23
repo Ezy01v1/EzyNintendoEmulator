@@ -165,6 +165,21 @@ void IrBuilder::store_ram(Value paddr, Value value, unsigned bytes) {
     push({.op = Op::StoreRam, .type = type, .aux = static_cast<std::uint8_t>(bytes), .a = paddr.id, .b = value.id});
 }
 
+void IrBuilder::store_checked(Value paddr, Value value, unsigned bytes, const StoreCheck& check, ExitId slow) {
+    check_exit(slow);
+    if (region_ != kBody) fail("jit IR: an exit region cannot jump");
+    if (use(paddr) != Type::I32) fail("jit IR: a physical address is I32");
+    const auto type = use(value);
+    check_bytes(type, bytes);
+    check_bytes(Type::I64, check.alignment);
+    if (check.alignment > bytes || check.limit < bytes) fail("jit IR: invalid store check");
+    auto& info = exits_[slow];
+    info.first_jump = std::min(info.first_jump, static_cast<std::uint32_t>(body_.size()));
+    checks_.push_back(check);
+    push({.op = Op::StoreChecked, .type = type, .aux = static_cast<std::uint8_t>(bytes), .a = paddr.id, .b = value.id,
+          .imm = (std::uint64_t{checks_.size() - 1} << 32) | slow});
+}
+
 void IrBuilder::barrier(Value paddr, unsigned bytes, bool write, ExitId slow) {
     check_exit(slow);
     if (region_ != kBody) fail("jit IR: an exit region cannot jump");
@@ -192,6 +207,19 @@ Value IrBuilder::pack_singles(std::uint32_t offset, SingleStore format) {
     const auto limit = format == SingleStore::Pair ? 0x7FFF'FFF0u : 0x7FFF'FFF8u;
     if (offset > limit || format > SingleStore::Pair) fail("jit IR: invalid single store");
     return define({.op = Op::PackSingles, .type = Type::I64, .aux = static_cast<std::uint8_t>(format), .imm = offset});
+}
+
+void IrBuilder::float_math(const FloatOp& op) {
+    if (op.slow == nullptr) fail("jit IR: null helper");
+    if (op.kind >= FloatOp::Kind::MulAdd && !host_has_fma()) fail("jit IR: this host has no fused operations");
+    floats_.push_back(op);
+    push({.op = Op::FloatMath, .imm = floats_.size() - 1});
+}
+
+Value IrBuilder::float_order(const FloatOp& op) {
+    if (op.slow == nullptr) fail("jit IR: null helper");
+    floats_.push_back(op);
+    return define({.op = Op::FloatOrder, .type = Type::I32, .imm = floats_.size() - 1});
 }
 
 Value IrBuilder::call(Helper helper, Value a, Value b, Value c) {
@@ -254,6 +282,8 @@ IrBlock IrBuilder::finish() {
     IrBlock block;
     block.body_ = std::move(body_);
     block.exits_ = std::move(exit_ops_);
+    block.floats_ = std::move(floats_);
+    block.checks_ = std::move(checks_);
     block.types_.reserve(values_.size());
     for (const auto& value : values_) block.types_.push_back(value.type);
     *this = IrBuilder{};
