@@ -130,6 +130,7 @@ public:
 private:
     GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> backend);
     template<bool Profile> void execute_field(InstructionProfile* profile);
+    void end_field();
     void record_pc(std::uint32_t pc);
     void dispatch_due_events();
     void retire(std::uint32_t cycles);

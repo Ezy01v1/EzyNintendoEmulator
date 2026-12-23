@@ -9,7 +9,7 @@ namespace ezy::gc {
 
 // The way in and out of a chain of blocks. Between the two, blocks jump to each other
 // (jit::LinkTable) with these registers and the 32-byte home area for calls in place.
-GekkoJit::Dispatcher GekkoJit::make_dispatcher(std::int32_t slots) {
+GekkoJit::Dispatcher GekkoJit::make_dispatcher(std::int32_t targets) {
 #if EZY_JIT_AVAILABLE && defined(_WIN64)
     using namespace asmjit;
     using namespace asmjit::x86;
@@ -32,7 +32,11 @@ GekkoJit::Dispatcher GekkoJit::make_dispatcher(std::int32_t slots) {
     a.mov(r13, qword_ptr(r15, offsetof(jit::Context, ram)));
     a.mov(r12d, dword_ptr(r14, offsetof(GekkoState, lr)));
     a.mov(eax, dword_ptr(r15, offsetof(Chain, current)));
-    a.jmp(qword_ptr(r15, rax, 0, slots + static_cast<std::int32_t>(offsetof(Slot, fn))));
+    a.jmp(qword_ptr(r15, rax, 3, targets));
+    // A link to a block that cannot run now: EAX has its address.
+    const auto miss = a.offset();
+    a.mov(dword_ptr(r14, offsetof(GekkoState, pc)), eax);
+    a.mov(eax, Imm(kMissed));
     // EAX holds the exit's tag.
     const auto leave = a.offset();
     a.mov(dword_ptr(r14, offsetof(GekkoState, lr)), r12d);
@@ -42,9 +46,10 @@ GekkoJit::Dispatcher GekkoJit::make_dispatcher(std::int32_t slots) {
     Dispatcher result;
     if (errors.failed || runtime.add(&result.enter, &code) != Error::kOk) return {};
     result.leave = reinterpret_cast<std::uintptr_t>(result.enter) + leave;
+    result.miss = reinterpret_cast<std::uintptr_t>(result.enter) + miss;
     return result;
 #else
-    (void)slots;
+    (void)targets;
     return {};
 #endif
 }

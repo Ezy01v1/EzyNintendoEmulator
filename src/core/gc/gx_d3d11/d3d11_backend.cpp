@@ -7,15 +7,18 @@
 #undef DrawState
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <optional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "gc/gx/efb_copy.hpp"
@@ -328,6 +331,8 @@ public:
                                                        std::span<std::uint32_t> scratch) override {
         return read_back(rect, scratch, depth, true);
     }
+    bool queues_calls() const override { return true; }
+    void prefetch_copy(std::uint32_t ticket) override;
     std::uint32_t begin_xfb_copy(Rect rect, float gamma, std::uint32_t filter_sum) override;
     std::uint32_t begin_texture_copy(const TextureCopy& copy, Rect src) override;
     void read_copy(std::uint32_t ticket, std::span<std::uint32_t> out) override;
@@ -338,6 +343,8 @@ public:
     void release_texture(TextureHandle handle) noexcept override;
 
 private:
+    // With a drawing thread, it owns the context and everything not said to be the producer's.
+    void clear_now(Rect rect, std::uint32_t rgba, std::uint32_t z, bool color, bool alpha, bool depth);
     ID3D11DepthStencilState* depth_state(bool enable, D3D11_COMPARISON_FUNC func, bool write);
     ID3D11BlendState* write_mask_state(bool color, bool alpha);
     ID3D11BlendState* blend_state(const BlendState& blend);
@@ -363,12 +370,27 @@ private:
     ComPtr<ID3D11Texture2D> xfb_, xfb_staging_;
     ComPtr<ID3D11Buffer> copy_params_;
     std::vector<UINT> xfb_rows_;
+    static constexpr std::size_t kSmallCopy = 64;
     // A deferred copy: its image, the staging texture it was copied to as it was made, and the
     // decoded texture, if a draw asked for it. Free slots are reused by size; a slot's texture
     // keeps its handle.
+    // The slots are the producer's. Work on the drawing thread reads only the interfaces of a
+    // slot that never change, or takes its own references. Slots never move.
     struct CopySlot {
         UINT width = 0, height = 0;
         bool used = false;
+        std::uint64_t fetched = 0;  // the queued read into `pixels`
+        bool fetching = false;
+        std::vector<std::uint32_t> pixels;
+        // Small copies are read soon after: the drawing thread fetches them in passing.
+        std::uint64_t serial = 0;
+        std::array<std::uint32_t, kSmallCopy> few{};
+        std::atomic<std::uint64_t> small_ready{0};  // the serial of what `few` holds
+        std::uint64_t shown = 0;    // the queued decoding to `picture`
+        bool picture_queued = false;
+        SharedPicture picture{};
+        ComPtr<ID3D11UnorderedAccessView> picture_target;
+        ComPtr<IDXGIKeyedMutex> picture_lock;
         ComPtr<ID3D11Texture2D> image, staging;
         ComPtr<ID3D11ShaderResourceView> image_view;
         ComPtr<ID3D11UnorderedAccessView> image_target;
@@ -376,16 +398,24 @@ private:
         ComPtr<ID3D11UnorderedAccessView> texture_target;
         TextureHandle texture{};
     };
-    std::vector<CopySlot> copies_;
+    std::deque<CopySlot> copies_;
+    std::uint64_t copy_serial_ = 0;
+    struct SmallFetch {
+        CopySlot* slot;
+        std::uint64_t serial;
+    };
+    std::deque<SmallFetch> small_fetches_;  // the drawing thread's, oldest first
+    bool flush_small_ = false;
+    void poll_small_copies();
     ComPtr<ID3D11ComputeShader> cs_texture_, cs_decode_;
     ComPtr<ID3D11ShaderResourceView> depth_view_;
     ComPtr<ID3D11Buffer> texture_copy_params_, decode_params_;
     ComPtr<ID3D11ComputeShader> cs_show_;
     ComPtr<ID3D11Buffer> show_params_;
-    ComPtr<ID3D11UnorderedAccessView> shown_target_;
-    ComPtr<IDXGIKeyedMutex> shown_lock_;
-    SharedPicture shown_{};
-    bool share_picture(int width, int height);
+    bool share_ = false;  // somebody shows XFB copies: decode them as they are made
+    bool share_picture(CopySlot& slot, int height);
+    void queue_picture(CopySlot& slot);
+    void read_slot(ID3D11Texture2D* staging, UINT width, UINT height, std::span<std::uint32_t> out);
     std::uint32_t copy_slot(UINT width, UINT height);
     CopySlot& used_slot(std::uint32_t ticket);
     TextureHandle add_view(ComPtr<ID3D11ShaderResourceView> view);
@@ -439,6 +469,7 @@ private:
     std::optional<d3d11::ShaderCache> shader_cache_;
     std::map<d3d11::ShaderCache::Key, ComPtr<ID3D11PixelShader>> cached_shaders_;  // from earlier runs
     std::vector<ComPtr<ID3D11ShaderResourceView>> textures_;
+    std::vector<bool> texture_used_;  // the producer's
     const bool anisotropic_;
     std::map<TextureSampler, ComPtr<ID3D11SamplerState>> samplers_;
 };
@@ -727,6 +758,7 @@ void D3d11Backend::draw(const DrawState& state, std::span<const ClipVertex> tria
     }
 
     const auto bytes = static_cast<UINT>(triangles.size_bytes());
+    if (!small_fetches_.empty()) poll_small_copies();
     // Only append whole triangle lists. Submit before DISCARD or any pipeline change.
     const bool append = pending_vertices_ && bytes <= vertex_capacity_ - vertex_cursor_ && state == pending_state_;
     if (!append) submit();
@@ -810,6 +842,10 @@ void D3d11Backend::draw(const DrawState& state, std::span<const ClipVertex> tria
 }
 
 void D3d11Backend::clear(Rect rect, std::uint32_t rgba, std::uint32_t z, bool color, bool alpha, bool depth) {
+    post([=, this] { clear_now(rect, rgba, z, color, alpha, depth); });
+}
+
+void D3d11Backend::clear_now(Rect rect, std::uint32_t rgba, std::uint32_t z, bool color, bool alpha, bool depth) {
     submit();
     if (!color && !alpha && !depth) return;
     ClearConstants constants{};
@@ -849,6 +885,7 @@ void D3d11Backend::stage_pixels(bool depth, Rect area) {
 
 std::span<const std::uint32_t> D3d11Backend::read_back(Rect rect, std::span<std::uint32_t> out, bool depth,
                                                        bool allow_view) {
+    wait();
     submit();
     if (rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 || rect.width > kEfbWidth - rect.x ||
         rect.height > kEfbHeight - rect.y) {
@@ -924,6 +961,7 @@ std::span<const std::uint32_t> D3d11Backend::read_back(Rect rect, std::span<std:
 
 bool D3d11Backend::read_xfb(Rect rect, std::span<std::uint8_t> dst, std::uint32_t stride,
                             float scale, float gamma, std::uint32_t filter_sum) {
+    wait();
     submit();
     if (rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 || (rect.width & 1) ||
         rect.width > kEfbWidth - rect.x || rect.height > kEfbHeight - rect.y || !(scale > 0 && scale <= 256))
@@ -968,7 +1006,7 @@ std::uint32_t D3d11Backend::copy_slot(UINT width, UINT height) {
         return !s.used && s.width == width && s.height == height;
     });
     if (it == copies_.end()) {
-        CopySlot slot;
+        auto& slot = copies_.emplace_back();
         slot.width = width;
         slot.height = height;
         D3D11_TEXTURE2D_DESC desc{};
@@ -988,7 +1026,6 @@ std::uint32_t D3d11Backend::copy_slot(UINT width, UINT height) {
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         check(device_->CreateTexture2D(&desc, nullptr, &slot.staging), "CreateTexture2D (deferred copy staging)");
-        copies_.push_back(std::move(slot));
         it = std::prev(copies_.end());
     }
     return static_cast<std::uint32_t>(it - copies_.begin() + 1);
@@ -1013,7 +1050,6 @@ void D3d11Backend::dispatch(ID3D11ComputeShader* shader, UINT groups_x, UINT gro
 }
 
 std::uint32_t D3d11Backend::begin_xfb_copy(Rect rect, float gamma, std::uint32_t filter_sum) {
-    submit();
     if (rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 || (rect.width & 1) ||
         rect.width > kEfbWidth - rect.x || rect.height > kEfbHeight - rect.y)
         return 0;
@@ -1021,20 +1057,25 @@ std::uint32_t D3d11Backend::begin_xfb_copy(Rect rect, float gamma, std::uint32_t
                             static_cast<UINT>(rect.height), xfb_levels(gamma, filter_sum)};
     const auto ticket = copy_slot(params.pairs, params.height);
     auto& slot = copies_[ticket - 1];
-    context_->UpdateSubresource(copy_params_.Get(), 0, nullptr, &params, 0, 0);
-    context_->OMSetRenderTargets(0, nullptr, nullptr);
-    context_->CSSetConstantBuffers(1, 1, copy_params_.GetAddressOf());
-    dispatch(cs_xfb_.Get(), (params.pairs + 15) / 16, (params.height + 7) / 8, {color_view_.Get(), nullptr},
-             slot.image_target.Get());
-    context_->CopyResource(slot.staging.Get(), slot.image.Get());
-    // The frame is complete. Start it now so it is ready when the VI asks for it.
-    context_->Flush();
     slot.used = true;
+    slot.fetching = false;
+    post([this, params, &slot = std::as_const(slot)] {
+        submit();
+        context_->UpdateSubresource(copy_params_.Get(), 0, nullptr, &params, 0, 0);
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+        context_->CSSetConstantBuffers(1, 1, copy_params_.GetAddressOf());
+        dispatch(cs_xfb_.Get(), (params.pairs + 15) / 16, (params.height + 7) / 8, {color_view_.Get(), nullptr},
+                 slot.image_target.Get());
+        context_->CopyResource(slot.staging.Get(), slot.image.Get());
+        // The frame is complete. Start it now so it is ready when the VI asks for it.
+        context_->Flush();
+    });
+    slot.picture_queued = false;
+    if (share_ && share_picture(slot, static_cast<int>(slot.height))) queue_picture(slot);
     return ticket;
 }
 
 std::uint32_t D3d11Backend::begin_texture_copy(const TextureCopy& copy, Rect src) {
-    submit();
     const auto size = texture_copy_size(copy, src);
     if (src.x < 0 || src.y < 0 || src.width <= 0 || src.height <= 0 || src.width > kEfbWidth - src.x ||
         src.height > kEfbHeight - src.y || size.padded_width <= 0 || size.padded_height <= 0 || copy.efb_format > 3)
@@ -1053,33 +1094,83 @@ std::uint32_t D3d11Backend::begin_texture_copy(const TextureCopy& copy, Rect src
     params.gamma = xfb_levels(copy.gamma, 64);  // filter sum 64: the gamma table alone
     const auto ticket = copy_slot(params.width, params.height);
     auto& slot = copies_[ticket - 1];
-    context_->UpdateSubresource(texture_copy_params_.Get(), 0, nullptr, &params, 0, 0);
-    context_->OMSetRenderTargets(0, nullptr, nullptr);
-    context_->CSSetConstantBuffers(2, 1, texture_copy_params_.GetAddressOf());
-    dispatch(cs_texture_.Get(), (params.width + 7) / 8, (params.height + 7) / 8, {color_view_.Get(), depth_view_.Get()},
-             slot.image_target.Get());
-    context_->CopyResource(slot.staging.Get(), slot.image.Get());
     slot.used = true;
+    slot.fetching = false;
+    slot.serial = std::size_t{slot.width} * slot.height <= kSmallCopy ? ++copy_serial_ : 0;
+    post([this, params, &slot, serial = slot.serial] {
+        submit();
+        context_->UpdateSubresource(texture_copy_params_.Get(), 0, nullptr, &params, 0, 0);
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+        context_->CSSetConstantBuffers(2, 1, texture_copy_params_.GetAddressOf());
+        dispatch(cs_texture_.Get(), (params.width + 7) / 8, (params.height + 7) / 8,
+                 {color_view_.Get(), depth_view_.Get()}, slot.image_target.Get());
+        context_->CopyResource(slot.staging.Get(), slot.image.Get());
+        if (!serial) return;
+        std::erase_if(small_fetches_, [&](const SmallFetch& f) { return f.slot == &slot; });
+        small_fetches_.push_back({&slot, serial});
+        flush_small_ = true;
+    });
     return ticket;
 }
 
-void D3d11Backend::read_copy(std::uint32_t ticket, std::span<std::uint32_t> out) {
+// Never waits: what the GPU has not finished is left for the next draw, or for read_copy().
+void D3d11Backend::poll_small_copies() {
+    if (flush_small_) {
+        flush_small_ = false;
+        context_->Flush();
+        return;
+    }
+    while (!small_fetches_.empty()) {
+        const auto [slot, serial] = small_fetches_.front();
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (context_->Map(slot->staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped) != S_OK) return;
+        const auto* src = static_cast<const std::uint8_t*>(mapped.pData);
+        for (std::size_t y = 0; y < slot->height; ++y)
+            std::memcpy(slot->few.data() + y * slot->width, src + y * mapped.RowPitch, std::size_t{slot->width} * 4);
+        context_->Unmap(slot->staging.Get(), 0);
+        slot->small_ready.store(serial, std::memory_order_release);
+        small_fetches_.pop_front();
+    }
+}
+
+void D3d11Backend::read_slot(ID3D11Texture2D* staging, UINT width, UINT height, std::span<std::uint32_t> out) {
     submit();
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    check(context_->Map(staging, 0, D3D11_MAP_READ, 0, &mapped), "Map (deferred copy)");
+    const auto* src = static_cast<const std::uint8_t*>(mapped.pData);
+    for (std::size_t y = 0; y < height; ++y)
+        std::memcpy(out.data() + y * width, src + y * mapped.RowPitch, std::size_t{width} * 4);
+    context_->Unmap(staging, 0);
+}
+
+void D3d11Backend::prefetch_copy(std::uint32_t ticket) {
+    auto& slot = used_slot(ticket);
+    if (slot.fetching) return;
+    slot.pixels.resize(std::size_t{slot.width} * slot.height);
+    slot.fetching = true;
+    slot.fetched = post([this, staging = slot.staging.Get(), w = slot.width, h = slot.height, out = std::span(slot.pixels)] {
+        read_slot(staging, w, h, out);
+    });
+}
+
+void D3d11Backend::read_copy(std::uint32_t ticket, std::span<std::uint32_t> out) {
     const auto& slot = used_slot(ticket);
     if (out.size() != std::size_t{slot.width} * slot.height) throw BackendError("read_copy: wrong output size");
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    {
-        ScopedTimer timer(profile, &Profile::copy_map);
-        check(context_->Map(slot.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map (deferred copy)");
+    ScopedTimer timer(profile, &Profile::copy_map);
+    if (slot.fetching) {
+        if (slot.fetched) wait(slot.fetched);
+        std::ranges::copy(slot.pixels, out.begin());
+        return;
     }
-    const auto* src = static_cast<const std::uint8_t*>(mapped.pData);
-    for (std::size_t y = 0; y < slot.height; ++y)
-        std::memcpy(out.data() + y * slot.width, src + y * mapped.RowPitch, std::size_t{slot.width} * 4);
-    context_->Unmap(slot.staging.Get(), 0);
+    if (slot.serial && slot.small_ready.load(std::memory_order_acquire) == slot.serial) {
+        std::copy_n(slot.few.begin(), out.size(), out.begin());
+        return;
+    }
+    wait();
+    read_slot(slot.staging.Get(), slot.width, slot.height, out);
 }
 
 TextureHandle D3d11Backend::copy_texture(std::uint32_t ticket, EfbCopyFormat copy, TextureFormat format, int w, int h) {
-    submit();
     auto& slot = used_slot(ticket);
     if (w <= 0 || h <= 0 || static_cast<UINT>(w) > slot.width || static_cast<UINT>(h) > slot.height) return {};
     if (slot.texture_width != w || slot.texture_height != h) {
@@ -1104,28 +1195,28 @@ TextureHandle D3d11Backend::copy_texture(std::uint32_t ticket, EfbCopyFormat cop
         view.Texture2D.MipLevels = 1;
         ComPtr<ID3D11ShaderResourceView> srv;
         check(device_->CreateShaderResourceView(texture.Get(), &view, &srv), "CreateShaderResourceView (copy texture)");
-        if (slot.texture.id) textures_[slot.texture.id - 1] = std::move(srv);
+        if (slot.texture.id) post([this, id = slot.texture.id, view = std::move(srv)] { textures_[id - 1] = view; });
         else slot.texture = add_view(std::move(srv));
         slot.texture_target = std::move(uav);
         slot.texture_width = w;
         slot.texture_height = h;
     }
-    // A slot's last draw may have left its texture bound; a bound source cannot be a target.
-    std::array<ID3D11ShaderResourceView*, 8> none{};
-    context_->PSSetShaderResources(0, 8, none.data());
     const DecodeParams params{static_cast<UINT>(w), static_cast<UINT>(h), static_cast<UINT>(copy), static_cast<UINT>(format)};
-    context_->UpdateSubresource(decode_params_.Get(), 0, nullptr, &params, 0, 0);
-    context_->CSSetConstantBuffers(3, 1, decode_params_.GetAddressOf());
-    dispatch(cs_decode_.Get(), (params.width + 7) / 8, (params.height + 7) / 8, {slot.image_view.Get(), nullptr},
-             slot.texture_target.Get());
+    post([this, params, source = slot.image_view, target = slot.texture_target] {
+        submit();
+        // A slot's last draw may have left its texture bound; a bound source cannot be a target.
+        std::array<ID3D11ShaderResourceView*, 8> none{};
+        context_->PSSetShaderResources(0, 8, none.data());
+        context_->UpdateSubresource(decode_params_.Get(), 0, nullptr, &params, 0, 0);
+        context_->CSSetConstantBuffers(3, 1, decode_params_.GetAddressOf());
+        dispatch(cs_decode_.Get(), (params.width + 7) / 8, (params.height + 7) / 8, {source.Get(), nullptr}, target.Get());
+    });
     return slot.texture;
 }
 
-bool D3d11Backend::share_picture(int width, int height) {
-    if (shown_.width == width && shown_.height == height) return shown_.handle != nullptr;
-    shown_ = {nullptr, width, height, 0};
-    shown_lock_.Reset();
-    shown_target_.Reset();
+bool D3d11Backend::share_picture(CopySlot& slot, int height) {
+    const int width = static_cast<int>(slot.width) * 2;
+    if (slot.picture.width == width && slot.picture.height == height) return slot.picture.handle != nullptr;
     // A device or format that cannot share gives no picture, which is not an error.
     if (!cs_show_) {
         const auto cs = compile("cs_show", "cs_5_0");
@@ -1151,31 +1242,41 @@ bool D3d11Backend::share_picture(int width, int height) {
     ComPtr<IDXGIKeyedMutex> lock;
     ComPtr<IDXGIResource> resource;
     HANDLE handle = nullptr;
-    if (FAILED(device_->CreateTexture2D(&desc, nullptr, &texture)) ||
-        FAILED(device_->CreateUnorderedAccessView(texture.Get(), nullptr, &target)) || FAILED(texture.As(&lock)) ||
-        FAILED(texture.As(&resource)) || FAILED(resource->GetSharedHandle(&handle)))
-        return false;
-    shown_target_ = std::move(target);
-    shown_lock_ = std::move(lock);
-    shown_.handle = handle;
-    return handle != nullptr;
+    const bool shared = SUCCEEDED(device_->CreateTexture2D(&desc, nullptr, &texture)) &&
+                        SUCCEEDED(device_->CreateUnorderedAccessView(texture.Get(), nullptr, &target)) &&
+                        SUCCEEDED(texture.As(&lock)) && SUCCEEDED(texture.As(&resource)) &&
+                        SUCCEEDED(resource->GetSharedHandle(&handle));
+    slot.picture = {shared ? handle : nullptr, width, height, 0};
+    slot.picture_target = std::move(target);
+    slot.picture_lock = std::move(lock);
+    slot.picture_queued = false;
+    return slot.picture.handle != nullptr;
+}
+
+void D3d11Backend::queue_picture(CopySlot& slot) {
+    const std::array<UINT, 4> params{slot.width, static_cast<UINT>(slot.picture.height), 0, 0};
+    slot.picture_queued = true;
+    slot.shown = post([this, params, source = slot.image_view, target = slot.picture_target, lock = slot.picture_lock] {
+        submit();
+        // The other device only holds it while it presents. S_OK, not a success code: a timeout is one.
+        if (lock->AcquireSync(0, 1000) != S_OK) throw BackendError("the window does not release the picture");
+        context_->UpdateSubresource(show_params_.Get(), 0, nullptr, params.data(), 0, 0);
+        context_->CSSetConstantBuffers(4, 1, show_params_.GetAddressOf());
+        dispatch(cs_show_.Get(), (params[0] + 7) / 8, (params[1] + 7) / 8, {source.Get(), nullptr}, target.Get());
+        check(lock->ReleaseSync(0), "ReleaseSync (picture)");
+        context_->Flush();
+    });
 }
 
 SharedPicture D3d11Backend::show_copy(std::uint32_t ticket, int height) {
-    submit();
-    const auto& slot = used_slot(ticket);
+    auto& slot = used_slot(ticket);
     if (height <= 0 || static_cast<UINT>(height) > slot.height) return {};
-    if (!share_picture(static_cast<int>(slot.width) * 2, height)) return {};
-    // The other device only holds it while it presents. S_OK, not a success code: a timeout is one.
-    if (shown_lock_->AcquireSync(0, 100) != S_OK) return {};
-    const std::array<UINT, 4> params{slot.width, static_cast<UINT>(height), 0, 0};
-    context_->UpdateSubresource(show_params_.Get(), 0, nullptr, params.data(), 0, 0);
-    context_->CSSetConstantBuffers(4, 1, show_params_.GetAddressOf());
-    dispatch(cs_show_.Get(), (slot.width + 7) / 8, (params[1] + 7) / 8, {slot.image_view.Get(), nullptr},
-             shown_target_.Get());
-    check(shown_lock_->ReleaseSync(0), "ReleaseSync (picture)");
-    context_->Flush();
-    return shown_;
+    share_ = true;
+    const bool same = slot.picture_queued && slot.picture.height == height;
+    if (!share_picture(slot, height)) return {};
+    if (!same) queue_picture(slot);
+    if (slot.shown) wait(slot.shown);
+    return slot.picture;
 }
 
 void D3d11Backend::release_copy(std::uint32_t ticket) noexcept {
@@ -1224,18 +1325,28 @@ TextureHandle D3d11Backend::texture(const TextureKey& key, int w, int h, std::sp
 }
 
 TextureHandle D3d11Backend::add_view(ComPtr<ID3D11ShaderResourceView> view) {
-    const auto slot = std::ranges::find_if(textures_, [](const auto& item) { return !item; });
-    if (slot != textures_.end()) {
-        *slot = std::move(view);
-        return TextureHandle{static_cast<std::uint32_t>(slot - textures_.begin() + 1)};
-    }
-    textures_.push_back(std::move(view));
-    return TextureHandle{static_cast<std::uint32_t>(textures_.size())};
+    const auto index = static_cast<std::size_t>(std::ranges::find(texture_used_, false) - texture_used_.begin());
+    if (index == texture_used_.size()) texture_used_.push_back(true);
+    else texture_used_[index] = true;
+    post([this, index, view = std::move(view)] {
+        if (index >= textures_.size()) textures_.resize(index + 1);
+        textures_[index] = view;
+    });
+    return TextureHandle{static_cast<std::uint32_t>(index + 1)};
 }
 
 void D3d11Backend::release_texture(TextureHandle handle) noexcept {
-    submit();
-    if (handle.id > 0 && handle.id <= textures_.size()) textures_[handle.id - 1].Reset();
+    if (handle.id == 0 || handle.id > texture_used_.size() || !texture_used_[handle.id - 1]) return;
+    // The number can be given out again at once: the draws that used it are queued before this.
+    texture_used_[handle.id - 1] = false;
+    try {
+        post([this, id = handle.id] {
+            submit();
+            textures_[id - 1].Reset();
+        });
+    } catch (...) {
+        // The drawing thread has failed, and the next call that can says so.
+    }
 }
 
 }  // namespace

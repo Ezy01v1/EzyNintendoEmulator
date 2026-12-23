@@ -26,8 +26,8 @@ namespace ezy::gc::gx {
 // - A copy with no page of its own is protected with whatever is beside it. An access that
 //   cannot reach the copied bytes runs alone, as a single step with the page open, and leaves
 //   the copy pending. A page that needs it too often is resolved instead.
-// - All MEM1 accesses and all calls happen on one thread (the CP's producer). `fence` waits for
-//   the drawing thread, which never touches MEM1, before the backend is used.
+// - All MEM1 accesses and all calls happen on one thread (the CP's producer). The backend has to
+//   queue its own work behind the draws (Backend::queues_calls) if another thread makes those.
 // - Host page protection does not cover system calls: do not pass MEM1 to ReadFile or WriteFile.
 // - Pending ranges never overlap. A page can hold several, and ordinary data beside them.
 // - A backend failure inside the fault handler cannot be thrown through the faulting code. It
@@ -51,10 +51,8 @@ public:
     DeferredCopies& operator=(const DeferredCopies&) = delete;
 
     [[nodiscard]] static bool available();
-    void set_fence(std::function<void()> fence) { fence_ = std::move(fence); }
 
-    // Call as an EFB copy starts, after the drawing thread is idle: frees the copies that
-    // earlier draws may still have been sampling.
+    // Call as an EFB copy starts: frees the copies that draws up to here could still sample.
     void begin_copy();
     // False or 0: nothing was done, and the caller must copy synchronously, after prepare_write()
     // on the destination. The caller has checked that an XFB destination lies inside MEM1.
@@ -136,7 +134,6 @@ private:
     std::vector<std::uint32_t> retired_;
     std::vector<std::uint32_t> image_;
     std::vector<std::uint8_t> bytes_;
-    std::function<void()> fence_;
     std::exception_ptr failure_;
     Counters counters_;
 };

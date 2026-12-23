@@ -53,7 +53,8 @@ std::uint32_t instruction_word(std::uint32_t bytes) {
     }
 }
 
-constexpr std::uint32_t kNeedsFp = 1, kNeedsRam = 2, kNeedsLsqe = 4, kSupervisor = 8, kCacheLoop = 16;
+constexpr std::uint32_t kNeedsFp = 1, kNeedsRam = 2, kNeedsLsqe = 4, kSupervisor = 8, kCacheLoop = 16,
+                        kNeedsNearest = 32;
 constexpr std::uint32_t fpr_offset(int index, int lane = 0) {
     return static_cast<std::uint32_t>(offsetof(GekkoState, fpr) + sizeof(PairedSingle) * index +
                                       sizeof(double) * lane);
@@ -129,15 +130,14 @@ bool matches_code(const std::uint32_t* code, unsigned words, const std::uint8_t*
     return std::memcmp(saved, live, size) == 0;
 }
 
-// Blocks are found by physical address and these bits, which differ from every address in MEM1.
-constexpr std::uint32_t kFullRam = 1;     // DBATs map the last 8 MiB too
-constexpr std::uint32_t kValid = 2;       // never 0, which is a slot nothing may enter
-constexpr std::uint32_t kAlias = 1u << 31;  // entered at another address than 0x80000000 + physical
+// What a block is compiled for, besides its physical address.
+constexpr std::uint32_t kFullRam = 1;   // DBATs map the last 8 MiB too
+constexpr std::uint32_t kUnlinked = 2;  // it may run at any effective address
 
 class GekkoBlock {
 public:
-    GekkoBlock(std::uint32_t ram_size, std::uint32_t physical, bool alias)
-        : ram_size_(ram_size), code_page_(physical & ~(kPageBytes - 1)), start_(0x80000000u + physical), alias_(alias) {}
+    GekkoBlock(std::uint32_t ram_size, std::uint32_t physical, bool anywhere)
+        : ram_size_(ram_size), code_page_(physical & ~(kPageBytes - 1)), start_(0x80000000u + physical), anywhere_(anywhere) {}
 
     bool emit(std::uint32_t word, std::uint32_t offset) {
         const auto opcode = word >> 26;
@@ -301,6 +301,10 @@ private:
             return true;
         }
         if (!rc(word) && inline_float(f, a)) {
+            if (!anywhere_) {
+                requirements_ |= kNeedsNearest;  // checked once, as the block is entered
+                f.check_mode = false;
+            }
             ir_.float_math(f);
             return true;
         }
@@ -417,7 +421,7 @@ private:
                                     bytes == 4 ? jit::SingleStore::First : jit::SingleStore::Pair;
                 value = ir_.pack_singles(fpr_offset(rd(word)), format);
             } else value = gpr(rd(word));
-            ir_.store_checked(addr, value, bytes, {alignment, ram_size_, code_page_, kPipeWindow}, fallback);
+            ir_.store_checked(addr, value, bytes, {alignment, ram_size_, kPipeWindow}, fallback);
             if (update) store_gpr(ra(word), ir_.add_offset(addr, 0x80000000u));
             return true;
         }
@@ -575,7 +579,7 @@ private:
         else if (!relative) next_pc_ = imm(displacement);
         branch_tag_ = relative ? pc_delta(offset + displacement) : kStoredPc;
         if (link)
-            store(offsetof(GekkoState, lr), alias_ ? ir_.add_offset(load(offsetof(GekkoState, pc)), offset + 4)
+            store(offsetof(GekkoState, lr), anywhere_ ? ir_.add_offset(load(offsetof(GekkoState, pc)), offset + 4)
                                                    : imm(start_ + offset + 4));
         if (tests_condition) {
             const int options = rd(word);
@@ -618,8 +622,8 @@ private:
     std::uint32_t ram_size_;
     std::uint32_t requirements_ = 0;
     std::uint32_t code_page_;
-    std::uint32_t start_;  // the block's effective address, unless it is an alias
-    bool alias_;
+    std::uint32_t start_;  // the block's effective address, unless it runs anywhere
+    bool anywhere_;
     std::vector<jit::BlockExit> exits_;
     std::vector<std::uint32_t> next_pcs_;
     jit::IrBuilder ir_;
@@ -634,28 +638,27 @@ private:
 }  // namespace
 
 namespace {
-constexpr std::size_t kSlots = 1u << 20;
+constexpr std::size_t kNumbers = 1u << 20;
 constexpr std::size_t kPageSize = 4096;
 constexpr std::size_t rounded(std::size_t bytes) { return (bytes + kPageSize - 1) & ~(kPageSize - 1); }
 }  // namespace
 
 GekkoJit::GekkoJit(std::span<std::uint8_t> ram, std::uint32_t min_words, bool track_writes)
     : ram_(ram), min_words_(std::max(1u, min_words)), cache_(static_cast<std::uint32_t>(ram.size()), kCodeBudget) {
-    const auto pages = (ram.size() + kPageBytes - 1) >> Mem1Writes::shift;
     const auto generations = rounded(sizeof(Chain));
-    const auto index = generations + rounded(pages * sizeof(std::uint64_t));
-    const auto slots = index + rounded(ram.size());
-    storage_.reset(std::calloc(1, slots + kSlots * sizeof(Slot) + kPageSize));
+    const auto lines = generations + rounded(((ram.size() + kPageBytes - 1) >> Mem1Writes::shift) * sizeof(std::uint64_t));
+    const auto numbers = lines + rounded((ram.size() >> Mem1Writes::line_shift) + 1);
+    const auto targets = numbers + rounded(ram.size());
+    storage_.reset(std::calloc(1, targets + kNumbers * sizeof(std::uint64_t) + kPageSize));
     if (!storage_) throw std::bad_alloc();
     auto* base = reinterpret_cast<std::uint8_t*>(rounded(reinterpret_cast<std::uintptr_t>(storage_.get())));
     chain_ = new (base) Chain{};
-    page_generations_ = reinterpret_cast<std::uint64_t*>(base + generations);
-    slot_of_ = reinterpret_cast<std::uint32_t*>(base + index);
-    slots_ = reinterpret_cast<Slot*>(base + slots);
-    if (track_writes) {
-        dispatcher_ = make_dispatcher(static_cast<std::int32_t>(slots));
-        generations_ = page_generations_;
-    }
+    generations_ = reinterpret_cast<std::uint64_t*>(base + generations);
+    code_lines_ = base + lines;
+    numbers_ = reinterpret_cast<std::uint32_t*>(base + numbers);
+    targets_ = reinterpret_cast<std::uint64_t*>(base + targets);
+    if (track_writes) dispatcher_ = make_dispatcher(static_cast<std::int32_t>(targets));
+    targets_[0] = dispatcher_.miss;
     // Enter newly encountered code earlier, but keep the longer cooldown
     // after an unsupported instruction or a failed memory guard.
     std::ranges::fill(visits_, static_cast<std::uint8_t>(kThreshold - 48));
@@ -666,74 +669,91 @@ GekkoJit::GekkoJit(std::span<std::uint8_t> ram, std::uint32_t min_words, bool tr
 bool GekkoJit::available() { return jit::available(); }
 
 void GekkoJit::flush() {
-    for (std::size_t i = 1; i < slot_address_.size(); ++i) {
-        slot_of_[slot_address_[i] >> 2] = 0;
-        slots_[i] = {};
-    }
-    slot_address_.resize(1);
+    for (std::size_t n = 1; n < linked_.size(); ++n) numbers_[linked_[n].physical >> 2] = 0;
+    linked_.resize(1);
+    unlinked_.clear();
+    std::fill_n(code_lines_, ram_.size() >> Mem1Writes::line_shift, std::uint8_t{0});
     cache_.flush();
 }
 
-void GekkoJit::recheck_code() {
-    if (!generations_) return;
-    for (std::size_t page = 0; page < (ram_.size() + kPageBytes - 1) >> Mem1Writes::shift; ++page) ++generations_[page];
+void GekkoJit::drop(std::uint32_t number) {
+    linked_[number].valid = false;
+    targets_[number] = dispatcher_.miss;
 }
 
-std::uint32_t GekkoJit::slot_index(std::uint32_t physical) {
-    auto& index = slot_of_[physical >> 2];
-    if (!index) {
-        index = static_cast<std::uint32_t>(slot_address_.size());
-        slot_address_.push_back(physical);
+void GekkoJit::drop_all() {
+    for (std::uint32_t n = 1; n < linked_.size(); ++n) drop(n);
+}
+
+// A block starts at most kBlockWords - 1 instructions before one it contains, on the same page.
+void GekkoJit::code_written(std::size_t at, std::size_t bytes) noexcept {
+    const auto line = at >> Mem1Writes::line_shift, last = (at + bytes - 1) >> Mem1Writes::line_shift;
+    const auto begin = line << Mem1Writes::line_shift, end = std::min((last + 1) << Mem1Writes::line_shift, ram_.size());
+    const auto reach = std::size_t{kBlockWords - 1} * 4;
+    for (auto first = std::max(begin & ~std::size_t{kPageBytes - 1}, begin < reach ? 0 : begin - reach); first < end; first += 4) {
+        const auto number = numbers_[first >> 2];
+        if (number && linked_[number].valid && first + std::size_t{linked_[number].words} * 4 > begin) drop(number);
     }
-    return index;
+    std::fill_n(code_lines_ + line, last - line + 1, std::uint8_t{0});
 }
 
-bool GekkoJit::valid(Slot& slot, std::uint32_t physical) const {
-    const auto* live = ram_.data() + physical;
-    if (!generations_) return matches_code(slot.code, slot.words(), live);
-    const auto generation = generations_[physical >> Mem1Writes::shift];
-#ifdef NDEBUG
-    if (slot.generation == generation) return true;
-#endif
-    if (!matches_code(slot.code, slot.words(), live)) return false;
-    slot.generation = generation;
-    return true;
+void GekkoJit::recheck_code() {
+    for (std::size_t page = 0; page < (ram_.size() + kPageBytes - 1) >> Mem1Writes::shift; ++page) ++generations_[page];
+    for (std::uint32_t n = 1; n < linked_.size(); ++n)
+        if (linked_[n].valid && !same_code(linked_[n])) drop(n);
 }
 
-std::uint32_t GekkoJit::resolve(std::uint32_t physical, std::uint32_t key) {
+std::uint32_t GekkoJit::number_of(std::uint32_t physical) {
+    auto& number = numbers_[physical >> 2];
+    if (!number) {
+        number = static_cast<std::uint32_t>(linked_.size());
+        linked_.push_back({.physical = physical});
+        targets_[number] = dispatcher_.miss;
+    }
+    return number;
+}
+
+bool GekkoJit::same_code(const Translation& t) const { return matches_code(t.code, t.words, ram_.data() + t.physical); }
+
+// The translation of what is in RAM now.
+GekkoJit::Translation& GekkoJit::translate(std::uint32_t physical, std::uint32_t key) {
+    if (cache_.arena_bytes() >= kArenaBudget || linked_.size() + 2 * kBlockWords >= kNumbers) flush();
+    const bool linked = !(key & kUnlinked);
     const auto* block = cache_.find(physical, key);
     if (!block || !matches_code(block->code.data(), block->words, ram_.data() + physical))
-        block = &compile(physical, key);
-    const auto needs = block->fn ? block->exits.back().kind : 0u;
-    static_assert(kBlockWords <= 255);
+        block = &compile(physical, key, linked ? number_of(physical) : 0);
+    auto needs = block->fn ? block->exits.back().kind : 0u;
     // dcbi/dcbf/dcbst + addi rN,rN,32 + bdnz -8. These cache hints
     // have no memory side effects in our model. Keep the dcbi privilege guard.
-    auto flags = needs;
     if (block->fn && block->words == 3 && instruction_word(block->code[2]) == 0x4200FFF8u) {
         const auto hint = instruction_word(block->code[0]);
         const auto step = instruction_word(block->code[1]);
         const auto reg = static_cast<unsigned>(rd(step));
         if ((hint >> 26) == 31 && (xo10(hint) == 470 || xo10(hint) == 86 || xo10(hint) == 54) &&
             reg && step == (0x38000020u | (reg << 21) | (reg << 16)))
-            flags |= kCacheLoop;
+            needs |= kCacheLoop;
     }
-    const auto index = slot_index(physical);  // compile() may have dropped them all
-    slots_[index] = {block->code.data(), block->fn, block->fn ? physical | key : 0u, flags | (block->words << 24),
-                     generations_ ? generations_[physical >> Mem1Writes::shift] : 0};
-    return index;
+    const auto line = physical >> Mem1Writes::line_shift, last = (physical + 4 * block->words - 1) >> Mem1Writes::line_shift;
+    std::fill_n(code_lines_ + line, last - line + 1, std::uint8_t{1});
+    const auto number = linked ? number_of(physical) : 0;  // compile() may have dropped them all
+    auto& t = linked ? linked_[number] : unlinked_[std::uint64_t{key} << 32 | physical];
+    t = {block->code.data(), block->fn, block->words, needs, physical, true};
+    // run_chain() steps through cache loops without running them.
+    if (linked) targets_[number] = t.fn && !(needs & kCacheLoop) ? reinterpret_cast<std::uintptr_t>(t.fn) : dispatcher_.miss;
+    return t;
 }
 
-const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key) {
+const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key, std::uint32_t number) {
     const auto started = std::chrono::steady_clock::now();
-    if (cache_.arena_bytes() >= kArenaBudget || slot_address_.size() + 2 * kBlockWords >= kSlots) flush();
     const auto bytes = std::min(ram_.size() - physical,
                                 static_cast<std::size_t>(kPageBytes - (physical & (kPageBytes - 1))));
     std::array<std::uint32_t, kBlockWords> words{};
     const auto count = std::min(words.size(), bytes / sizeof(words[0]));
     std::memcpy(words.data(), ram_.data() + physical, count * sizeof(words[0]));
 
+    const bool linked = !(key & kUnlinked);
     GekkoBlock builder(std::min((key & kFullRam) ? kFullRamSize : kFastRamSize, static_cast<std::uint32_t>(ram_.size())),
-                       physical, (key & kAlias) != 0);
+                       physical, !linked);
     std::uint32_t compiled = 0;
     while (compiled < count && builder.emit(instruction_word(words[compiled]), compiled * 4u)) {
         ++compiled;
@@ -744,47 +764,49 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key) {
     jit::Block block{.fn = nullptr, .key = key, .paddr = physical, .words = 1, .min_cycles = 0, .exits = {}, .code = {}};
     if (compiled >= min_words_) {
         const auto ir = builder.finish(compiled * 4u);
-        // All current helpers leave LR alone, including quantized transfers.
-        jit::LinkedAbi abi{.leave = dispatcher_.leave, .cached_word = offsetof(GekkoState, lr), .write_generations = generations_};
+        jit::BlockAbi abi{.marks = {offset(generations_), offset(code_lines_)}};
         std::array<jit::ExitLink, 2 * kBlockWords + 1> links{};
-        const auto find_links = [&] {
-            if (!abi.leave || (key & kAlias) || physical >= kFastRamSize) return;
+        const auto link = [&] {
+            // All current helpers leave LR alone, including quantized transfers.
+            abi.leave = dispatcher_.leave;
+            abi.cached_word = offsetof(GekkoState, lr);
+            abi.table = {.targets = offset(targets_), .index = offset(numbers_), .left = offsetof(Chain, left),
+                         .blocked = offsetof(Chain, blocked), .last = offsetof(Chain, last), .current = offsetof(Chain, current),
+                         .guest_pc = offsetof(GekkoState, pc), .base = 0x80000000u,
+                         .limit = std::min(kFastRamSize, static_cast<std::uint32_t>(ram_.size())), .miss = dispatcher_.miss};
+            abi.number = number;
+            abi.pc = 0x80000000u + physical;
+            abi.words = compiled;
+            abi.needs = builder.exits().back().kind & ~kNeedsRam;  // run_chain() checks that one
             const auto next = builder.next_pcs();
             for (std::size_t i = 0; i < next.size(); ++i) {
                 if (next[i] == GekkoBlock::kNoLink) continue;
-                auto& link = links[i];
-                link = {.count = builder.exits()[i].instructions};
-                link.last = 0x80000000u + physical + 4 * link.count - 4;
+                auto& to = links[i];
+                to = {.count = builder.exits()[i].instructions};
+                to.last = 0x80000000u + physical + 4 * to.count - 4;
                 if (next[i] == kStoredPc) {
-                    link.kind = jit::ExitLink::Kind::Dynamic;
+                    to.kind = jit::ExitLink::Kind::Dynamic;
                     continue;
                 }
                 const auto dest = physical + next[i];
                 // run_chain() has to see polling loops come round.
-                const bool polls = 0x80000000u + dest == link.last - 8 &&
-                                   instruction_word(words[link.count - 1]) == kPollingBranch;
+                const bool polls = 0x80000000u + dest == to.last - 8 &&
+                                   instruction_word(words[to.count - 1]) == kPollingBranch;
                 if (dest >= kFastRamSize || dest >= ram_.size() || polls) continue;
-                link.kind = jit::ExitLink::Kind::Static;
-                link.slot = slot_index(dest) * static_cast<std::uint32_t>(sizeof(Slot));
-                link.tag = dest | key;
-                link.generation = (dest >> Mem1Writes::shift) * static_cast<std::uint32_t>(sizeof(std::uint64_t));
+                to.kind = jit::ExitLink::Kind::Static;
+                to.target = number_of(dest);
+                to.pc = 0x80000000u + dest;
             }
-            const auto at = [&](const void* p) {
-                return static_cast<std::int32_t>(static_cast<const std::uint8_t*>(p) - reinterpret_cast<const std::uint8_t*>(chain_));
-            };
-            abi.table = {.slots = at(slots_), .fn = offsetof(Slot, fn), .tag = offsetof(Slot, tag),
-                         .requirements = offsetof(Slot, requirements), .generation = offsetof(Slot, generation),
-                         .generations = at(generations_), .left = offsetof(Chain, left), .blocked = offsetof(Chain, blocked),
-                         .last = offsetof(Chain, last), .current = offsetof(Chain, current), .index = at(slot_of_),
-                         .guest_pc = offsetof(GekkoState, pc), .base = 0x80000000u,
-                         .limit = std::min(kFastRamSize, static_cast<std::uint32_t>(ram_.size())), .tag_bits = key};
             abi.links = std::span(links).first(next.size());
         };
-        find_links();
+        if (linked) link();
         auto result = jit::compile(ir, cache_.code(), abi);
         if (result.error == jit::CompileError::OutOfSpace) {
             flush();
-            find_links();
+            if (linked) {
+                number = number_of(physical);
+                link();
+            }
             result = jit::compile(ir, cache_.code(), abi);
         }
         if (result.fn != nullptr) {
@@ -819,7 +841,7 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
     if ((state.msr & Gekko::kMsrEe) != 0 && (state.external_interrupt || state.decrementer_pending)) return 0;
 
     // Native blocks cannot change translation, GQRs, interrupt masks or device state.
-    // Keep these guards for the entire chain, but validate live code at each branch.
+    // Keep these guards for the entire chain.
     const bool cached_code = (state.msr & Gekko::kMsrIr) && maps_fast_ram(state.ibat);
     const auto full_ram = maps_upper_ram(state.dbat) ? kFullRam : 0u;
     std::uint32_t unavailable = 0;
@@ -827,18 +849,25 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
     if (!(state.msr & Gekko::kMsrFp)) unavailable |= kNeedsFp;
     if (!(state.hid2 & Gekko::kHid2Lsqe)) unavailable |= kNeedsLsqe;
     if (state.msr & Gekko::kMsrPr) unavailable |= kSupervisor;
+    if (state.fpscr & Gekko::kFpscrRn) unavailable |= kNeedsNearest;
     // GQR0 is the only inlined format. Other GQRs use checked transfers.
     if (state.gqr[0] & 0x70000u) unavailable |= 1u << 8;
     if (state.gqr[0] & 7u) unavailable |= 1u << 16;
     auto& chain = *chain_;
     chain.context.guest = reinterpret_cast<std::uint8_t*>(&state);
     chain.context.user = &cpu;
-    chain.blocked = unavailable | kCacheLoop;
+    chain.blocked = unavailable;
     // DBAT1 as the SDK sets it, not shadowed by the two mappings of cached RAM DBAT0 can have.
     const bool pipe = (state.msr & Gekko::kMsrDr) && maps_fast_ram(state.dbat) && state.dbat[2] == 0xC0001FFFu &&
                       state.dbat[3] == 0x2Au;
     chain.context.gather = pipe ? cpu.bus().gather_buffer() : nullptr;
     chain.context.gather_full = 0;
+    // Links stay in cached low RAM, where the address of each block is known.
+    const bool can_link = dispatcher_.enter && !trace && cached_code && !(unavailable & kNeedsRam);
+    if (can_link && linked_key_ != full_ram) {
+        drop_all();
+        linked_key_ = full_ram;
+    }
     const auto limit = static_cast<std::uint32_t>(std::min<std::uint64_t>(cycle_limit, 1u << 30));
     std::uint32_t total = 0;
     while (limit - total >= min_words_) {
@@ -851,30 +880,35 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
             physical = *translated;
         }
         if ((physical & 3u) || std::uint64_t{physical} + 4 > ram_.size()) break;
-        const auto key = kValid | full_ram | (start == 0x80000000u + physical ? 0u : kAlias);
-        auto index = slot_of_[physical >> 2];
-        const bool known = index && slots_[index].tag == (physical | key);
-        // The caller checked the entry PC. A live slot already met the threshold.
+        const bool linked = can_link && fast;
+        const auto key = full_ram | (linked ? 0u : kUnlinked);
+        Translation* t = nullptr;
+        if (linked) {
+            if (const auto number = numbers_[physical >> 2]) t = &linked_[number];
+        } else if (const auto it = unlinked_.find(std::uint64_t{key} << 32 | physical); it != unlinked_.end()) {
+            t = &it->second;
+        }
+        const bool known = t && t->valid && t->fn;
+        // The caller checked the entry PC. A translation in use already met the threshold.
         // Only cold transitions need the separate visit table.
         if (!trace && total && !known && !ready(start)) break;
-        const bool current = known && valid(slots_[index], physical);
-        if (!current) index = resolve(physical, key);
-        const auto& slot = slots_[index];
-        const auto needs = slot.requirements & 0x00FFFFFFu;
+        const bool current = known && (linked || same_code(*t));
+        if (!current) t = &translate(physical, key);
         // Links must not come back here before the next cooldown ends.
-        const auto cool_down = [&](std::uint32_t pc, std::uint32_t at) {
+        const auto cool_down = [&](std::uint32_t pc, Translation& failed) {
             if (trace) return;
             cool(pc);
-            slots_[at].tag = 0;
+            failed.valid = false;
+            if (linked) targets_[numbers_[failed.physical >> 2]] = dispatcher_.miss;
         };
-        if (slot.fn && slot.words() > limit - total) break;
-        if (!slot.fn || (needs & unavailable)) {
-            cool_down(start, index);
+        if (t->fn && t->words > limit - total) break;
+        if (!t->fn || (t->requirements & unavailable)) {
+            cool_down(start, *t);
             break;
         }
-        if (!trace && (needs & kCacheLoop)) {
+        if (!trace && (t->requirements & kCacheLoop)) {
             const auto trips = std::min(state.ctr ? state.ctr : ~0u, (limit - total) / 3);
-            state.gpr[rd(instruction_word(slot.code[1]))] += trips * 32;
+            state.gpr[rd(instruction_word(t->code[1]))] += trips * 32;
             state.ctr -= trips;
             if (!state.ctr) state.pc += 12;
             state.npc = state.pc;
@@ -883,21 +917,29 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
             continue;
         }
         ++entries_;
-        if (total && current && fast) ++linked_blocks_;
-        // Links stay in cached low RAM, where the address of each block is known.
-        const auto left = !trace && fast ? static_cast<std::int32_t>(limit - total) : 0;
-        chain.left = left;
-        chain.current = index * static_cast<std::uint32_t>(sizeof(Slot));
-        const auto result = dispatcher_.enter ? dispatcher_.enter(chain_) : slot.fn(&chain.context);
-        settle_fprf(state);
-        auto entry = start;
-        if (chain.left != left) {
-            total = limit - static_cast<std::uint32_t>(chain.left);
-            last = chain.last;
-            index = chain.current / static_cast<std::uint32_t>(sizeof(Slot));
-            entry = 0x80000000u + slot_address_[index];
+        std::uint32_t result, entry = start;
+        if (linked) {
+            const auto left = static_cast<std::int32_t>(limit - total);
+            chain.left = left;
+            chain.current = numbers_[physical >> 2];
+            result = dispatcher_.enter(chain_);
+            if (chain.left != left) {
+                total = limit - static_cast<std::uint32_t>(chain.left);
+                last = chain.last;
+            }
+        } else {
+            if (total && current && fast) ++linked_blocks_;
+            result = t->fn(&chain.context);
         }
-        const auto& ended = slots_[index];
+        settle_fprf(state);
+        if (result == kMissed) {
+            state.npc = state.pc;
+            continue;
+        }
+        if (linked) {
+            t = &linked_[chain.current];
+            entry = 0x80000000u + t->physical;
+        }
         const auto count = result & 127u;
         if (count) last = entry + (count - 1) * 4;
         total += count;
@@ -911,10 +953,10 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
             break;
         }
         if (!count) {
-            cool_down(entry, index);
+            cool_down(entry, *t);
             break;
         }
-        if (state.pc == last - 8 && instruction_word(ended.code[count - 1]) == kPollingBranch) break;
+        if (state.pc == last - 8 && instruction_word(t->code[count - 1]) == kPollingBranch) break;
     }
     return total;
 }

@@ -121,7 +121,7 @@ TextureHandle TextureCache::lookup(const State& state, unsigned unit, std::uint6
         offset += texture_size(format, w, h);
     }
     const auto cost = bytes.size_bytes() + palette.size_bytes() + decoded.size() * sizeof(std::uint32_t);
-    // Finish queued draws before creating a resource or recycling a texture handle.
+    // A backend without a queue of its own must not be drawing now.
     if (fence_) fence_();
     entries_.push_front({key, {bytes.begin(), bytes.end()}, {palette.begin(), palette.end()}, {}, cost, epoch, written});
     try {

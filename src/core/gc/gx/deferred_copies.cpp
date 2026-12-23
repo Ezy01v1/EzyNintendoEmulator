@@ -301,12 +301,14 @@ void DeferredCopies::prepare_access(std::uint32_t at, std::size_t bytes) {
 
 void DeferredCopies::end_field() {
     check();
-    bool fenced = false;
     for (auto& p : pending_) {
-        if ((p.head.empty() && p.tail.empty()) || ++p.fields != 2) continue;
-        if (!std::exchange(fenced, true) && fence_) fence_();
-        write_edges(p);
-        ++counters_.edges;
+        if ((p.head.empty() && p.tail.empty()) || ++p.fields > 2) continue;
+        if (p.fields == 1) {
+            backend_.prefetch_copy(p.ticket);
+        } else {
+            write_edges(p);
+            ++counters_.edges;
+        }
     }
 }
 
@@ -324,7 +326,6 @@ TextureHandle DeferredCopies::texture(std::uint32_t address, TextureFormat forma
     if (p.texture.id || !bits || bits != texel_bits(efb_copy_texture_format(p.format)) ||
         p.stride != p.row_bytes || (width + tile - 1) / tile * tile != p.width || height > p.height)
         return {};
-    if (fence_) fence_();
     p.texture = backend_.copy_texture(p.ticket, p.format, format, width, height);
     p.texture_format = format;
     p.texture_width = width;
@@ -343,7 +344,6 @@ SharedPicture DeferredCopies::show(std::uint32_t address, std::uint32_t stride, 
     const auto all = mem1_.subspan(it->dest, it->bytes());
     if (!it->head.empty() && !std::ranges::equal(it->head, all.first(it->head.size()))) return {};
     if (!it->tail.empty() && !std::ranges::equal(it->tail, all.last(it->tail.size()))) return {};
-    if (fence_) fence_();
     auto picture = backend_.show_copy(it->ticket, height);
     if (picture.handle) ++counters_.shown;
     picture.id = it->serial;
@@ -409,7 +409,6 @@ void DeferredCopies::resolve(Which which) {
     }
     std::exception_ptr failure;
     try {
-        if (fence_) fence_();
         for (const auto& p : work) {
             write(p);
             ++counters_.resolved;

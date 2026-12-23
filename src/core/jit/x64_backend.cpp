@@ -65,8 +65,7 @@ constexpr std::int32_t field(std::size_t offset) { return static_cast<std::int32
 constexpr std::int32_t kShadowSpace = 32;
 constexpr std::int32_t kPage = 4096;
 
-// CVTPS2PD quiets signalling NaNs. A host configured to flush denormals
-// may also lose small inputs. If either lane changes, rebuild both from bits.
+// CVTPS2PD quiets signalling NaNs: with any NaN, both lanes are rebuilt from bits.
 void widen_exact(std::uint8_t* dst, std::uint64_t packed) noexcept {
     for (unsigned i = 0; i < 2; ++i) {
         const auto bits = static_cast<std::uint32_t>(packed >> (i * 32));
@@ -80,7 +79,7 @@ void widen_exact(std::uint8_t* dst, std::uint64_t packed) noexcept {
 // then one copy of an exit's ops per jump site.
 class Emitter {
 public:
-    Emitter(CodeHolder& code, x86::Assembler& a, const IrBlock& block, const LinkedAbi& abi)
+    Emitter(CodeHolder& code, x86::Assembler& a, const IrBlock& block, const BlockAbi& abi)
         : code_(code), a_(a), block_(block), uses_(block),
           cached_word_(abi.leave ? abi.cached_word : ~0u), abi_(abi),
           alloc_(has_cache() ? kAllocatable - 1 : kAllocatable,
@@ -98,13 +97,16 @@ public:
         Section* body = nullptr;
         Section* tail = nullptr;
         Section* sites = nullptr;
+        Section* links = nullptr;
         constexpr auto flags = SectionFlags::kExecutable | SectionFlags::kReadOnly;
         if (code_.new_section(Out(body), ".body", SIZE_MAX, flags, 1, 1) != Error::kOk ||
+            code_.new_section(Out(links), ".links", SIZE_MAX, flags, 1, 1) != Error::kOk ||
             code_.new_section(Out(tail), ".tail", SIZE_MAX, flags, 1, 2) != Error::kOk ||
             code_.new_section(Out(sites), ".sites", SIZE_MAX, flags, 1, 3) != Error::kOk) {
             return false;
         }
         cold_ = sites;
+        first_cold_ = abi_.leave ? tail : sites;  // linked blocks seldom leave at the epilogue
         epilogue_ = a_.new_label();
 
         a_.section(body);
@@ -141,10 +143,12 @@ public:
             if (!op(ops[p], p)) return false;
             if (ops[p].op != Op::Exit) alloc_.release_dead(p + 1);
         }
-        // Op::Exit emitted its exit inline: it falls through into the epilogue.
+        // Op::Exit emitted its exit inline: it falls through into the epilogue, which is
+        // elsewhere in a linked block.
+        if (abi_.leave && !linked(static_cast<ExitId>(ops.back().imm))) a_.jmp(epilogue_);
 
-        a_.section(sites);
         for (const auto& site : sites_) {
+            a_.section(linked(site.exit) ? links : sites);
             a_.bind(site.label);
             if (block_.exit_ops(site.exit).empty()) {
                 leave_with_tag(site.exit);
@@ -152,7 +156,7 @@ public:
                 alloc_.restore(site.state);
                 if (!emit_exit(site.exit)) return false;
             }
-            a_.jmp(epilogue_);
+            if (!linked(site.exit)) a_.jmp(epilogue_);
         }
 
         // Linked blocks share their caller's saved registers and shadow
@@ -163,9 +167,20 @@ public:
             a_.bind(epilogue_);
             if (extra) a_.add(x86::rsp, extra);
             a_.jmp(Imm(abi_.leave));
+            const auto unable = a_.new_label();
+            a_.section(sites);
+            a_.bind(unable);
+            a_.mov(x86::eax, Imm(abi_.pc));
+            a_.jmp(Imm(abi_.table.miss));
             a_.section(code_.text_section());
+            a_.cmp(x86::dword_ptr(kCtx, abi_.table.left), Imm(abi_.words));
+            a_.jl(unable);
+            if (abi_.needs) {
+                a_.test(x86::dword_ptr(kCtx, abi_.table.blocked), Imm(abi_.needs));
+                a_.jnz(unable);
+            }
             for (std::int32_t probe = kPage; probe < extra; probe += kPage)
-                a_.mov(x86::eax, x86::dword_ptr(x86::rsp, -probe));
+                a_.mov(x86::ecx, x86::dword_ptr(x86::rsp, -probe));
             if (extra) a_.sub(x86::rsp, extra);
             return true;
         }
@@ -206,6 +221,8 @@ public:
         return true;
     }
 
+    [[nodiscard]] const Section& first_cold() const { return *first_cold_; }
+
 private:
     // Leaf blocks without a context operation never use the barrier or call
     // scratch registers. Keep both base pointers volatile and allocate r10/11
@@ -232,7 +249,8 @@ private:
             switch (inst.op) {
                 case Op::WidenSingles: guest_ = calls_ = true; break;
                 case Op::PackSingles: case Op::LoadGuest: case Op::StoreGuest: guest_ = true; break;
-                case Op::LoadRam: case Op::StoreRam: ram_ = true; break;
+                case Op::LoadRam: ram_ = true; break;
+                case Op::StoreRam: ram_ = true; ctx_ |= abi_.marks.generations != 0; break;
                 case Op::StoreChecked: ram_ = ctx_ = true; break;
                 case Op::LoadContext: case Op::StoreContext: case Op::Barrier: ctx_ = true; break;
                 case Op::FloatMath: case Op::FloatOrder: guest_ = ctx_ = calls_ = true; break;
@@ -361,65 +379,41 @@ private:
     // Linked blocks: the stack the spills use, rounded for helper calls.
     std::int32_t spill_bytes() const { return (8 * static_cast<std::int32_t>(alloc_.slot_count()) + 15) & ~15; }
 
-    // The exit's tag in eax, unless a link can run the next block. The body is complete and
-    // linked exits have no ops, so the spill slots are final.
-    void leave_with_tag(ExitId exit) {
-        using Kind = ExitLink::Kind;
-        const auto kind = abi_.leave && exit < abi_.links.size() && block_.exit_ops(exit).empty() ? abi_.links[exit].kind
-                                                                                                  : Kind::None;
-        if (kind != Kind::None) {
-            const auto slow = a_.new_label();
-            link(abi_.links[exit], slow);
-            a_.bind(slow);
-        }
-        a_.mov(x86::eax, Imm(block_.exit_tag(exit)));
+    bool linked(ExitId exit) const {
+        return abi_.leave && exit < abi_.links.size() && block_.exit_ops(exit).empty() &&
+               abi_.links[exit].kind != ExitLink::Kind::None;
     }
 
-    void link(const ExitLink& to, const Label& slow) {
+    // Leaves through a link, or puts the exit's tag in eax for the epilogue. The body is
+    // complete and linked exits have no ops, so the spill slots are final.
+    void leave_with_tag(ExitId exit) {
+        using Kind = ExitLink::Kind;
         const auto& t = abi_.table;
-        const bool fixed = to.kind == ExitLink::Kind::Static;
         const auto word = [](std::int32_t at) { return x86::dword_ptr(kCtx, at); };
-        // r8 = the slot's byte offset, for a dynamic target.
-        const auto slot = [&](std::int32_t field, std::uint32_t size) {
-            auto m = fixed ? x86::ptr(kCtx, t.slots + static_cast<std::int32_t>(to.slot) + field)
-                           : x86::ptr(kCtx, x86::r8, 0, t.slots + field);
-            m.set_size(size);
-            return m;
-        };
-        if (fixed) {
-            a_.cmp(slot(t.tag, 4), Imm(to.tag));
-            a_.jne(slow);
-            a_.mov(x86::rax, x86::qword_ptr(kCtx, t.generations + static_cast<std::int32_t>(to.generation)));
-        } else {
-            a_.mov(x86::ecx, x86::dword_ptr(guest_base(), static_cast<std::int32_t>(t.guest_pc)));
-            a_.sub(x86::ecx, Imm(t.base));
-            a_.cmp(x86::ecx, Imm(t.limit));
-            a_.jae(slow);
-            a_.mov(x86::r8d, x86::dword_ptr(kCtx, x86::rcx, 0, t.index));  // one u32 per aligned word
-            a_.shl(x86::r8d, 5);
-            a_.mov(x86::eax, x86::ecx);
-            a_.shr(x86::eax, 12);
-            if (t.tag_bits) a_.or_(x86::ecx, Imm(t.tag_bits));
-            a_.cmp(slot(t.tag, 4), x86::ecx);
-            a_.jne(slow);
-            a_.mov(x86::rax, x86::qword_ptr(kCtx, x86::rax, 3, t.generations));
+        if (!linked(exit)) {
+            if (abi_.leave) a_.mov(word(t.current), Imm(abi_.number));
+            a_.mov(x86::eax, Imm(block_.exit_tag(exit)));
+            return;
         }
-        a_.cmp(x86::rax, slot(t.generation, 8));
-        a_.jne(slow);
-        a_.mov(x86::eax, word(t.blocked));
-        a_.test(slot(t.requirements, 4), x86::eax);
-        a_.jnz(slow);
-        a_.mov(x86::ecx, word(t.left));
-        a_.movzx(x86::eax, slot(t.requirements + 3, 1));
-        a_.sub(x86::ecx, Imm(to.count));
-        a_.cmp(x86::ecx, x86::eax);
-        a_.jl(slow);
+        const auto* to = &abi_.links[exit];
         if (const auto extra = spill_bytes()) a_.add(x86::rsp, extra);
-        a_.mov(word(t.left), x86::ecx);
-        a_.mov(word(t.last), Imm(to.last));
-        if (fixed) a_.mov(word(t.current), Imm(to.slot));
-        else a_.mov(word(t.current), x86::r8d);
-        a_.jmp(slot(t.fn, 8));
+        a_.sub(word(t.left), Imm(to->count));
+        a_.mov(word(t.last), Imm(to->last));
+        if (to->kind == Kind::Static) {
+            a_.mov(x86::eax, Imm(to->pc));
+            a_.jmp(x86::qword_ptr(kCtx, t.targets + 8 * static_cast<std::int32_t>(to->target)));
+            return;
+        }
+        const auto outside = a_.new_label();
+        a_.mov(x86::eax, x86::dword_ptr(guest_base(), static_cast<std::int32_t>(t.guest_pc)));
+        a_.mov(x86::ecx, x86::eax);
+        a_.sub(x86::ecx, Imm(t.base));
+        a_.cmp(x86::ecx, Imm(t.limit));
+        a_.jae(outside);
+        a_.mov(x86::ecx, x86::dword_ptr(kCtx, x86::rcx, 0, t.index));  // one u32 per aligned word
+        a_.jmp(x86::qword_ptr(kCtx, x86::rcx, 3, t.targets));
+        a_.bind(outside);
+        a_.jmp(Imm(t.miss));
     }
 
     x86::Mem guest(const Inst& inst, unsigned bytes) const {
@@ -681,11 +675,16 @@ private:
         const auto v = use(inst.b, p);
         const auto miss = a_.new_label(), full = a_.new_label(), leave = a_.new_label(), done = a_.new_label();
         guard(at.r32(), check.alignment, (check.limit - tail) & ~(check.alignment - 1), miss);
-        // Reject starts in [own_page - tail, own_page + page). A single unsigned distance
-        // covers pairs that span two pages.
-        a_.lea(edx, ptr(at.r64(), static_cast<std::int32_t>(tail - check.own_page)));
-        a_.cmp(edx, Imm(kPage + tail));
-        a_.jb(leave);
+        if (const auto lines = abi_.marks.code_lines) {
+            // Only a pair can reach a second line.
+            for (std::uint32_t last = 0; last <= tail; last += check.alignment) {
+                if (last) a_.lea(edx, ptr(at.r64(), static_cast<std::int32_t>(last)));
+                else a_.mov(edx, at.r32());
+                a_.shr(edx, 5);
+                a_.cmp(byte_ptr(kCtx, rdx, 0, lines), 0);
+                a_.jne(leave);
+            }
+        }
         store_ram(inst, p);
         a_.bind(done);
 
@@ -773,12 +772,11 @@ private:
     void store_ram(const Inst& inst, std::uint32_t p) {
         const auto at = use(inst.a, p);
         const auto v = use(inst.b, p);
-        if (abi_.write_generations) {
+        if (const auto generations = abi_.marks.generations) {
             // All stores fit in a page except 8-byte pairs aligned to four.
-            a_.mov(x86::rdx, Imm(reinterpret_cast<std::uintptr_t>(abi_.write_generations)));
             a_.mov(x86::ecx, at.r32());
             a_.shr(x86::ecx, 12);
-            a_.inc(x86::qword_ptr(x86::rdx, x86::rcx, 3));
+            a_.inc(x86::qword_ptr(kCtx, x86::rcx, 3, generations));
             if (inst.aux == 8) {
                 // As in Mem1Writes::note, increment each touched page once.
                 const auto same = a_.new_label();
@@ -786,7 +784,7 @@ private:
                 a_.and_(x86::eax, 4095);
                 a_.cmp(x86::eax, 4088);
                 a_.jbe(same);
-                a_.inc(x86::qword_ptr(x86::rdx, x86::rcx, 3, 8));
+                a_.inc(x86::qword_ptr(kCtx, x86::rcx, 3, generations + 8));
                 a_.bind(same);
             }
         }
@@ -931,12 +929,15 @@ private:
                 break;
         }
         a_.cvtps2pd(x86::xmm1, x86::xmm0);
-        a_.cvtpd2ps(x86::xmm2, x86::xmm1);
-        a_.pcmpeqd(x86::xmm2, x86::xmm0);
-        a_.movmskps(x86::eax, x86::xmm2);
-        a_.and_(x86::eax, 3);
-        a_.cmp(x86::eax, 3);
-        a_.jne(slow);
+        if (static_cast<SingleLayout>(inst.aux) == SingleLayout::HighLow) {
+            a_.ucomisd(x86::xmm1, x86::xmm1);
+            a_.jp(slow);
+            a_.movhlps(x86::xmm2, x86::xmm1);
+            a_.ucomisd(x86::xmm2, x86::xmm2);
+        } else {
+            a_.ucomiss(x86::xmm0, x86::xmm0);  // the other lane is the same, or 1
+        }
+        a_.jp(slow);
         a_.movupd(x86::ptr(guest_base(), offset), x86::xmm1);
         a_.bind(done);
 
@@ -999,8 +1000,10 @@ private:
         };
         const bool fused = f.kind >= Kind::MulAdd;
         const auto slow = a_.new_label(), odd = a_.new_label(), good = a_.new_label(), done = a_.new_label();
-        a_.test(byte_ptr(guest_base(), reg(f.mode)), Imm(3));
-        a_.jnz(slow);
+        if (f.check_mode) {
+            a_.test(byte_ptr(guest_base(), reg(f.mode)), Imm(3));
+            a_.jnz(slow);
+        }
         load(xmm0, f.a);
         if (f.kind >= Kind::Mul) {
             const auto lane = reg(f.c) + (f.factor == Factor::Second ? 8 : 0);
@@ -1145,12 +1148,13 @@ private:
     const IrBlock& block_;
     UsePositions uses_;
     const std::uint32_t cached_word_;
-    const LinkedAbi& abi_;
+    const BlockAbi& abi_;
     RegAlloc alloc_;
     std::vector<Move> moves_;
     std::vector<const Inst*> immediates_;
     std::vector<Site> sites_;
     Section* cold_ = nullptr;
+    Section* first_cold_ = nullptr;
     Label epilogue_;
     const bool movbe_ = CpuInfo::host().features().x86().has_movbe();
     bool ctx_ = false, guest_ = false, ram_ = false, calls_ = false;
@@ -1168,31 +1172,28 @@ bool host_has_fma() {
 #endif
 }
 
-Compiled compile(const IrBlock& block, CodeBuffer& buffer, const LinkedAbi& abi) {
+Compiled compile(const IrBlock& block, CodeBuffer& buffer, const BlockAbi& abi) {
 #if EZY_JIT_AVAILABLE
     if (!buffer.available()) return {nullptr, CompileError::Unsupported};
     auto& impl = *buffer.impl_;
     asmjit::CodeHolder code;
     Errors errors;
-    if (code.init(impl.runtime.environment(), impl.runtime.cpu_features()) != asmjit::Error::kOk) {
+    if (code.init(asmjit::Environment::host(), asmjit::CpuInfo::host().features()) != asmjit::Error::kOk) {
         return {nullptr, CompileError::Unsupported};
     }
     code.set_error_handler(&errors);
     asmjit::x86::Assembler assembler(&code);
     try {
-        if (!Emitter(code, assembler, block, abi).emit() || errors.failed)
-            return {nullptr, CompileError::Unsupported};
+        Emitter emitter(code, assembler, block, abi);
+        if (!emitter.emit() || errors.failed) return {nullptr, CompileError::Unsupported};
+        void* entry = nullptr;
+        bool fits = false;
+        if (impl.add(code, emitter.first_cold(), entry, fits) != asmjit::Error::kOk) return {nullptr, CompileError::Unsupported};
+        if (!fits) return {nullptr, CompileError::OutOfSpace};
+        return {reinterpret_cast<BlockFn>(entry), CompileError::None};
     } catch (const std::logic_error&) {  // the allocator rejected the block: the caller falls back
         return {nullptr, CompileError::Unsupported};
     }
-    const auto size = code.code_size();
-    if (size > impl.budget - impl.used) return {nullptr, CompileError::OutOfSpace};
-    BlockFn fn = nullptr;
-    const auto added = impl.runtime.add(&fn, &code);
-    if (added == asmjit::Error::kOutOfMemory) return {nullptr, CompileError::OutOfSpace};
-    if (added != asmjit::Error::kOk || fn == nullptr) return {nullptr, CompileError::Unsupported};
-    impl.used += size;
-    return {fn, CompileError::None};
 #else
     (void)block;
     (void)buffer;

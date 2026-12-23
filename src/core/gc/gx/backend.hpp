@@ -145,6 +145,18 @@ public:
     std::vector<std::uint32_t> readback_pixels, filtered_texels;
     virtual ~Backend();
 
+    // With a drawing thread, only it calls draw(), and everything else comes from the producer.
+    // `post` runs work on the drawing thread after all that was queued before, and gives its
+    // number; `wait` returns when that number, or 0 for everything so far, is done. A backend
+    // that does not use them for every call says so: the caller then waits before each.
+    using Work = std::function<void()>;
+    struct Queue {
+        std::function<std::uint64_t(Work)> post;
+        std::function<void(std::uint64_t)> wait;
+    };
+    void set_queue(Queue queue) { queue_ = std::move(queue); }
+    [[nodiscard]] virtual bool queues_calls() const { return false; }
+
     // Draws a list of triangles (3 vertices each) into the EFB.
     virtual void draw(const DrawState& state, std::span<const ClipVertex> triangles) = 0;
     // Clears the pixels of `rect` only: the colour's RGB if `color`, its alpha if `alpha`, the
@@ -173,6 +185,8 @@ public:
     // (src.width / 2 x src.height); for a texture, the texels of sample_texture_copy.
     virtual std::uint32_t begin_xfb_copy(Rect, float /*gamma*/, std::uint32_t /*filter_sum*/) { return 0; }
     virtual std::uint32_t begin_texture_copy(const TextureCopy&, Rect) { return 0; }
+    // The image will be read, though not yet: fetch it without making anybody wait here.
+    virtual void prefetch_copy(std::uint32_t /*ticket*/) {}
     // Waits for the image, rows top first and tightly packed.
     virtual void read_copy(std::uint32_t /*ticket*/, std::span<std::uint32_t>) {
         throw BackendError("this backend has no deferred copies");
@@ -192,6 +206,19 @@ public:
     // Each level is in row order with 0xAABBGGRR texels.
     virtual TextureHandle texture(const TextureKey& key, int w, int h, std::span<const std::uint32_t> rgba8) = 0;
     virtual void release_texture(TextureHandle) noexcept {}
+
+protected:
+    std::uint64_t post(Work work) {
+        if (queue_.post) return queue_.post(std::move(work));
+        work();
+        return 0;
+    }
+    void wait(std::uint64_t number = 0) const {
+        if (queue_.wait) queue_.wait(number);
+    }
+
+private:
+    Queue queue_;
 };
 
 // A backend that draws nothing: it counts the draws and triangles, every read gives opaque

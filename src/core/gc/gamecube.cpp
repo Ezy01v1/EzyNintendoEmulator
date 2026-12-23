@@ -93,17 +93,31 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
     hle_boot_gx(gx_.state());
 }
 
-GameCube::~GameCube() = default;
+GameCube::~GameCube() {
+    // What is left uses the backend without its queue.
+    try {
+        set_threaded_gx(false);
+    } catch (...) {
+        backend_->set_queue({});  // the drawing thread had failed
+        draws_.reset();
+    }
+}
 
 void GameCube::set_threaded_gx(bool enabled) {
     if (enabled && !draws_) {
         draws_ = std::make_unique<gx::DrawQueue>(*backend_);
-        gx_.set_draw_fence([this] { draws_->drain(); });
-        texture_cache_.set_draw_fence([this] { draws_->drain(); });
+        if (backend_->queues_calls()) {
+            backend_->set_queue({[this](gx::Backend::Work work) { return draws_->push(std::move(work)); },
+                                 [this](std::uint64_t number) { draws_->wait(number); }});
+        } else {
+            gx_.set_draw_fence([this] { draws_->drain(); });
+            texture_cache_.set_draw_fence([this] { draws_->drain(); });
+        }
     } else if (!enabled && draws_) {
         draws_->drain();
         gx_.set_draw_fence({});
         texture_cache_.set_draw_fence({});
+        backend_->set_queue({});
         draws_.reset();
     }
 }
@@ -112,7 +126,6 @@ bool GameCube::set_deferred_copies(bool enabled) {
     if (enabled && !gx::DeferredCopies::available()) return false;
     if (enabled && !deferred_) {
         deferred_ = std::make_unique<gx::DeferredCopies>(*backend_, memory_.mem1());
-        deferred_->set_fence([this] { if (draws_) draws_->drain(); });
         gx_.set_deferred_copies(deferred_.get());
         texture_cache_.set_resident([this](std::uint32_t address, gx::TextureFormat format, int width, int height) {
             return deferred_->texture(address, format, width, height);
@@ -130,13 +143,18 @@ bool GameCube::set_deferred_copies(bool enabled) {
 
 void GameCube::run_field() {
     execute_field<false>(nullptr);
-    if (draws_) draws_->drain();
-    if (deferred_) deferred_->end_field();
+    end_field();
 }
 
 void GameCube::run_profiled_field(InstructionProfile& profile) {
     execute_field<true>(&profile);
-    if (draws_) draws_->drain();
+    end_field();
+}
+
+void GameCube::end_field() {
+    // Draws can go on into the next field if the backend keeps the order. The profile has to
+    // hold whole fields, though.
+    if (draws_ && (!backend_->queues_calls() || backend_->profile.enabled)) draws_->drain();
     if (deferred_) deferred_->end_field();
 }
 

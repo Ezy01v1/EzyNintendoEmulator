@@ -17,7 +17,7 @@ public:
     virtual ~CpuBus() = default;
 
     void set_mem1_writes(Mem1Writes writes) { writes_ = writes; }
-    Mem1Writes mem1_writes() const { return writes_; }
+    const Mem1Writes& mem1_writes() const { return writes_; }
     // Where the write-gather pipe collects its bytes, for code that never completes a burst
     // there itself. nullptr if there is no pipe.
     virtual jit::GatherBuffer* gather_buffer() noexcept { return nullptr; }

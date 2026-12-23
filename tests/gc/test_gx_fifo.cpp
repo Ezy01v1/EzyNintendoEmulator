@@ -982,20 +982,27 @@ TEST_CASE("the render queue preserves strip boundaries, drains across wraps and 
     const auto strip = static_cast<std::uint8_t>(gx::Primitive::TriangleStrip);
     const std::array ranges{gx::PrimitiveRange{strip, 3}, gx::PrimitiveRange{strip, 3}};
     std::vector<gx::LoadedVertex> vertices;
-    for (unsigned i = 0; i < 65; ++i) {
+    constexpr unsigned kDraws = 2 * gx::DrawQueue::kJobs + 1;
+    std::uint64_t number = 0;
+    for (unsigned i = 0; i < kDraws; ++i) {
         vertices.resize(6);
         queue.push(xf, {}, gx::CullMode::None, ranges, vertices);
         CHECK(vertices.empty());
-        if (i >= 16) CHECK(vertices.capacity() >= 6);
+        if (i >= gx::DrawQueue::kJobs) CHECK(vertices.capacity() >= 6);
+        // Other work runs in its place between the draws.
+        if (i == kDraws / 2) number = queue.push([&backend, i] { CHECK(backend.draws() == i + 1); });
     }
-    queue.drain();
-    CHECK(backend.profile.enqueue.calls == 65);
-    CHECK(backend.profile.transform.calls == 65);
-    CHECK(backend.profile.assemble.calls == 65);
-    CHECK(backend.profile.draw.calls == 65);
+    CHECK(number == kDraws / 2 + 2);
+    queue.wait(number);
     CHECK(backend.profile.drain.calls == 1);
-    CHECK(backend.draws() == 65);
-    CHECK(backend.triangles() == 130);
+    queue.drain();
+    CHECK(backend.profile.enqueue.calls == kDraws);
+    CHECK(backend.profile.transform.calls == kDraws);
+    CHECK(backend.profile.assemble.calls == kDraws);
+    CHECK(backend.profile.draw.calls == kDraws);
+    CHECK(backend.profile.drain.calls == 2);
+    CHECK(backend.draws() == kDraws);
+    CHECK(backend.triangles() == 2 * kDraws);
     const std::array invalid{gx::PrimitiveRange{static_cast<std::uint8_t>(gx::Primitive::Lines), 6}};
     vertices.resize(6);
     queue.push(xf, {}, gx::CullMode::None, invalid, vertices);

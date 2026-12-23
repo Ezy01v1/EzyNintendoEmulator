@@ -30,7 +30,7 @@ using Helper = std::uint64_t (*)(Context*, std::uint64_t, std::uint64_t, std::ui
 
 // PowerPC arithmetic on guest registers, two doubles each, at these guest offsets: d = a + b,
 // a - b, a * c, a * c + b or a * c - b. Handled inline only while the rounding mode, the low
-// two bits of the byte at guest offset `mode`, is 0 (to nearest) and every
+// two bits of the byte at guest offset `mode`, is 0 (to nearest; known without check_mode) and every
 // lane is an exact case: the result a zero or in the normal range of its format, `c` of a
 // single operation already a 24-bit value, a fused result not halfway between two singles.
 // Anything else calls `slow` (nullptr: never inline) with the two arguments, before d changes.
@@ -42,6 +42,7 @@ struct FloatOp {
     bool pair = false;     // both lanes; otherwise the first, copied to the second if `single`
     bool single = false;   // round the result to a single
     bool negate = false;   // after rounding
+    bool check_mode = true;
     std::uint32_t d = 0, a = 0, b = 0, c = 0, mode = 0;
     // 16 bytes that receive the first lane of an inline result, then eight zero bytes.
     std::uint32_t note = 0;
@@ -50,12 +51,11 @@ struct FloatOp {
 };
 [[nodiscard]] bool host_has_fma();
 
-// What a checked store may reach: aligned addresses in [0, limit) but not the 4 KiB page
-// `own_page`, and Context::gather through the 4 KiB window at `gather`.
+// What a checked store may reach: aligned addresses in [0, limit) without compiled code
+// (WriteMarks::code_lines), and Context::gather through the 4 KiB window at `gather`.
 struct StoreCheck {
     unsigned alignment = 1;
     std::uint32_t limit = 0;     // the whole access must fit below it
-    std::uint32_t own_page = 0;
     std::uint32_t gather = 0;
 };
 

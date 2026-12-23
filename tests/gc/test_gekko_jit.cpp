@@ -438,7 +438,7 @@ TEST_CASE("relative Gekko links preserve the full branch range and the address o
     }
 }
 
-TEST_CASE("Gekko tracked direct links revalidate after a pair crosses into the destination page") {
+TEST_CASE("Gekko links never run code that a store, a notified write or recheck_code() has replaced") {
     if (!GekkoJit::available()) return;
     Memory ram;
     GekkoJit jit(ram.mem1(), 1, true);
@@ -464,7 +464,11 @@ TEST_CASE("Gekko tracked direct links revalidate after a pair crosses into the d
     CHECK(cpu.gpr(3) == 1);
     cpu.set_gpr(4, dest - 4);
     cpu.set_ps(1, 1.0, static_cast<double>(std::bit_cast<float>(li(3, 42))));
-    REQUIRE(jit.run_chain(cpu, 4, last) == 4);
+    // A store to compiled code is the interpreter's.
+    REQUIRE(jit.run_chain(cpu, 4, last) == 0);
+    cpu.step();
+    while (!jit.ready(cpu.pc())) {}
+    REQUIRE(jit.run_chain(cpu, 3, last) == 3);
     CHECK(ram.read32(0x5000) == li(3, 42));
     CHECK(cpu.gpr(3) == 42);
     CHECK(last == dest + 4);
@@ -730,8 +734,12 @@ TEST_CASE("a linked Gekko store can rewrite the first block before the return ju
     while (!jit.ready(a)) {}
     cpu.set_gpr(5, li(3, 42));
     std::uint32_t last = 0;
-    REQUIRE(jit.run_chain(cpu, 6, last) == 6);
-    CHECK(jit.linked_blocks() == 1);
+    // The interpreter runs the store itself.
+    REQUIRE(jit.run_chain(cpu, 6, last) == 2);
+    CHECK(cpu.pc() == writer);
+    cpu.step();
+    cpu.step();  // and the branch after it, too short a block for this JIT
+    REQUIRE(jit.run_chain(cpu, 2, last) == 2);
     CHECK(cpu.gpr(3) == 42);
     CHECK(cpu.pc() == writer);
     CHECK(last == a + 4);
