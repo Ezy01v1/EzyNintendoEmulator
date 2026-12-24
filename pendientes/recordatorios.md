@@ -2033,3 +2033,19 @@ Comprobado: Release 255/255, Debug 13/13 y las
 - Comprobado: Release 255/255; Debug 13/13 antes de las portadas y las pruebas de
   la interfaz después. Portadas vistas en la ventana real con sus juegos.
 - [ ] Que el usuario use la interfaz con su mando y abra juegos desde ella.
+
+#### Para retomar desde otra app u otra PC (2026-12-24)
+
+- La rama de trabajo es **`gc/indirect`**, no `main` (va muy por detrás).
+  `git switch gc/indirect && git pull`. `claude/ui-library-40010b` ya está unida.
+- **No están en Git** y hay que copiarlos aparte: los juegos (`E:\Rom nintendo`) con
+  sus partidas al lado (`.sav`, `.eep`, `.sra`, `.fla`, `.mpk`, `.ssN`, `.card.raw`), las ROM
+  de prueba (`roms/`, `testdata/`) y los ajustes (`%APPDATA%/ezyemu`). La carpeta `build/`
+  no se copia: se compila de nuevo en cada PC.
+- `ezyemu.exe` necesita Windows x64 y Visual C++ Redistributable 2015-2022 (x64);
+  para GameCube, una gráfica con Direct3D 11.
+- Las velocidades anotadas son de un i7-4790 con una RX 570 y 16 GB.
+- **Release:** antes de fiarse de pruebas o medidas, borrar los `.iobj` y `.ipdb` y compilar
+  con `_LINK_=/LTCG` (en Git Bash, `-LTCG`): el enlace incremental ha dado binarios malos.
+- Probar la interfaz escribe en los ajustes reales del usuario
+  (`%APPDATA%/ezyemu/interface.txt`): dejarlos como estaban.
