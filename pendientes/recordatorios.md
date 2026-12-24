@@ -2018,3 +2018,18 @@ Comprobado: Release 255/255, Debug 13/13 y las
 - [ ] Spider-Man (N64) se ve oscuro en textos y escenas; ya era así antes de hoy.
 - [ ] GameCube: lectura del EFB por la CPU (brillo del sol en Twilight Princess).
 - [ ] Que el usuario pruebe con su mando los 12 juegos, sobre todo sonido.
+
+### 2026-12-24 — Interfaz unida, portadas reales e icono
+
+- **Interfaz** (inicio, biblioteca, buscar, ajustes, pausa, partidas) unida a
+  `gc/indirect`. `ezyemu` sin argumentos la abre.
+- **Portadas reales** (`cover_art`): se bajan solas de `libretro-thumbnails` por el
+  nombre del archivo y quedan en `%APPDATA%/ezyemu/covers`. Se apaga en Ajustes >
+  General. De los 19 juegos del usuario llegaron 18; Ultra Violet (hack) no está.
+  Cada caja conserva su forma. Diseño: `docs/superpowers/specs/2026-12-24-covers-and-icon-design.md`.
+- **Icono** del programa, la ventana y la barra: `tools/make_icon.py` lo dibuja.
+- **N64:** una lista nueva del RDP espera a que acabe la que se está leyendo
+  (Donkey Kong 64). Con prueba; falta volver a jugarlo.
+- Comprobado: Release 255/255; Debug 13/13 antes de las portadas y las pruebas de
+  la interfaz después. Portadas vistas en la ventana real con sus juegos.
+- [ ] Que el usuario use la interfaz con su mando y abra juegos desde ella.
