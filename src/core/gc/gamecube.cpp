@@ -31,7 +31,7 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
       vi_(scheduler_, pi_),
       di_(scheduler_, pi_, memory_.mem1(), *disc_),
       si_(scheduler_, pi_),
-      exi_(pi_, memory_.mem1()),
+      exi_(scheduler_, pi_, memory_.mem1()),
       ai_(scheduler_, pi_),
       dsp_(scheduler_, pi_, memory_.mem1(), ai_),
       gx_(pi_, memory_.mem1()) {
@@ -437,6 +437,8 @@ void GameCube::dispatch_events() {
             case EventType::AiDmaBlock: dsp_.on_ai_dma_block(due->when); break;
             case EventType::AiSample: ai_.on_event(); break;
             case EventType::DspMail: dsp_.on_mail_due(); break;
+            case EventType::CardDone: exi_.on_card_done(); break;
+            case EventType::CardDma: exi_.on_card_dma_done(); break;
             case EventType::Count: break;
         }
     }

@@ -5,14 +5,17 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <utility>
 
+#include "gc/memory_card.hpp"
 #include "gc/mmio.hpp"
 
 namespace ezy::gc {
 
 class Pi;
+class Scheduler;
 
 // The external interface at 0x0C006800 (design, "Periféricos": EXI). Offsets and bit layouts
 // from Dolphin's Core/HW/EXI/EXI_Channel.h/.cpp and EXI_DeviceIPL.h/.cpp (master, read on
@@ -36,10 +39,12 @@ class Pi;
 //
 // Devices: channel 0 device 1 is the IPL chip's RTC and SRAM. Channel 0 device 2, serial
 // port 1, has Dolphin's default None device (IEXIDevice): reads give 0, writes vanish (the
-// SDK's EXIInit reads its ID looking for a Barnacle debugger). Nothing else is plugged in
-// (the memory card slots, channel 0 device 0 and channel 1 device 0, are empty: EXT reads 0).
-// A transfer with no device selected, to another empty slot, in read-write mode, or a DMA that
-// is not 32-byte aligned or runs past MEM1 throws BusError (at the CR write, so with the PC).
+// SDK's EXIInit reads its ID looking for a Barnacle debugger). Channel 0 device 0 is memory card
+// slot A, with the card insert_card() puts there: EXT reads 1, its commands raise EXIINT when
+// done, and a DMA with it takes the time Dolphin gives it, with TSTART set until the end. Nothing
+// else is plugged in (slot B, channel 1 device 0, is empty: EXT reads 0). A transfer with no
+// device selected, to an empty slot, in read-write mode but for the card, or a DMA that is not
+// 32-byte aligned or runs past MEM1 throws BusError (at the CR write, so with the PC).
 //
 // The IPL chip (Dolphin's CEXIIPL): the first 4 bytes after selecting it are a command word,
 // bit 31 = write, address = (command >> 6) & 0x1FFFFFF. Addresses 0x800000-0x800043 are the
@@ -57,7 +62,14 @@ public:
     static constexpr std::size_t kSramSize = 64;
 
     // `mem1` is MEM1 in guest order; raises Pi::kExi on `pi`. The RTC follows host_rtc().
-    Exi(Pi& pi, std::span<std::uint8_t> mem1);
+    Exi(Scheduler& scheduler, Pi& pi, std::span<std::uint8_t> mem1);
+
+    // Puts a card in slot A, before the game runs, and its ID in the SRAM. `image` must have a
+    // size MemoryCard::valid_size() accepts.
+    void insert_card(std::vector<std::uint8_t> image);
+    [[nodiscard]] const MemoryCard* card() const { return card_ ? &*card_ : nullptr; }
+    void on_card_done();
+    void on_card_dma_done();
 
     void set_rtc_source(RtcSource source) { rtc_source_ = std::move(source); }
     // The host's local time as seconds since 2000-01-01 00:00 (Dolphin's GetEmulatedTime:
@@ -79,13 +91,16 @@ private:
     };
 
     void transfer(unsigned channel);
+    void finish_transfer(Channel& channel);
     // One byte to or from the IPL chip (Dolphin's CEXIIPL::TransferByte); `channel` names
     // the channel in an error.
     void ipl_byte(std::uint8_t& byte, std::uint32_t channel);
     void update_irq();
 
+    Scheduler& sched_;
     Pi& pi_;
     std::span<std::uint8_t> mem1_;
+    std::optional<MemoryCard> card_;
     Mem1Writes writes_;
     std::array<Channel, 3> channels_{};
     RtcSource rtc_source_;

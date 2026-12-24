@@ -34,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include "gc/card_file.hpp"
 #include "gc/dsp.hpp"
 #include "gc/gamecube.hpp"
 #include "gc/gekko/gekko_jit.hpp"
@@ -199,7 +200,7 @@ int usage() {
               << "       [--screenshot out.bmp [--screenshot-every N [--screenshot-from N]]]\n"
               << "       [--profile out.csv [--profile-from N]] [--gx-profile-from N]\n"
               << "       [--trace N] [--dump-end] [--gx-warp] [--cpu-jit] [--gc-idle-skip] [--gc-dual-core] [--gc-async-copies] [--gc-anisotropic] [--gc-scale 1-4]\n"
-              << "       [--wav out.wav] [--tolerant] [--press field:button[+button...][:fields]]...\n"
+              << "       [--wav out.wav] [--card card.raw] [--tolerant] [--press field:button[+button...][:fields]]...\n"
               << "       buttons: a b x y z l r start up down left right, su sd sl sr (the stick), cu cd cl cr\n";
     return 2;
 }
@@ -210,7 +211,7 @@ int main(int argc, char* argv[]) {
     if (argc < 2) return usage();
     int fields = 600, trace = 64, stats_every = 60, screenshot_every = 0, screenshot_from = 0;
     int profile_from = 0, gx_profile_from = 0;
-    std::string screenshot, profile_path, wav;
+    std::string screenshot, profile_path, wav, card;
     std::vector<Press> presses;
     bool tolerant = false;
     int scale = 1;
@@ -256,6 +257,8 @@ int main(int argc, char* argv[]) {
             const auto press = parse_press(argv[++i]);
             if (!press) return usage();
             presses.push_back(*press);
+        } else if (arg == "--card" && i + 1 < argc) {
+            card = argv[++i];
         } else if (arg == "--wav" && i + 1 < argc) {
             wav = argv[++i];
         } else if (arg == "--screenshot" && i + 1 < argc) {
@@ -298,6 +301,12 @@ int main(int argc, char* argv[]) {
     }
     gc->set_pc_trace(static_cast<std::size_t>(trace));
     gc->dsp().collect_samples(!wav.empty());
+    ezy::gc::CardFile card_file(card);
+    if (!card.empty()) {
+        auto image = card_file.load(gc->disc());
+        if (!image) return 1;
+        gc->exi().insert_card(std::move(*image));
+    }
 
     // Writes the XFB the VI shows as a BMP.
     auto save_xfb = [&](const std::string& path) {
@@ -378,6 +387,10 @@ int main(int argc, char* argv[]) {
         std::cout << "EFB copies deferred " << c.deferred << ", never read " << c.dropped << ", written to MEM1 "
                   << c.resolved << ", page faults " << c.faults << " (" << c.stepped << " beside a copy), edges written "
                   << c.edges << ", textures from the GPU " << c.gpu_textures << '\n';
+    }
+    if (const auto* inserted = gc->exi().card()) {
+        card_file.update(*inserted, true);
+        std::cout << "Memory card: " << inserted->writes() << " blocks erased or pages written\n";
     }
     if (cpu_jit) std::cerr << "Gekko JIT instructions: " << gc->jit_instructions() << '\n';
     if (idle_skip) std::cerr << "Gekko skipped polling instructions: " << gc->idle_instructions() << '\n';

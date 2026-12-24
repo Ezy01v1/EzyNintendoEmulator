@@ -148,7 +148,8 @@ std::uint16_t be16(const std::vector<std::uint8_t>& ram, std::uint32_t at) {
 TEST_CASE("EXI RTC and SRAM reads return the clock and a valid SRAM") {
     Pi pi;
     std::vector<std::uint8_t> ram(Memory::kMem1Size, 0);
-    Exi exi(pi, ram);
+    Scheduler exi_scheduler;
+    Exi exi(exi_scheduler, pi, ram);
     exi.set_rtc_source([] { return 0x30123456u; });
     pi.write32(0x04, 1u << Pi::kExi);
 
@@ -233,7 +234,8 @@ TEST_CASE("EXI RTC and SRAM reads return the clock and a valid SRAM") {
 TEST_CASE("the IPL chip has a western font that the SDK can unpack") {
     Pi pi;
     std::vector<std::uint8_t> ram(Memory::kMem1Size, 0xAB);
-    Exi exi(pi, ram);
+    Scheduler exi_scheduler;
+    Exi exi(exi_scheduler, pi, ram);
     // As the SDK's ROM read: the command with the address, then DMA. Here in one go.
     exi.write32(kCsr, kSelectIpl);
     exi_imm_write(exi, 0x1FCF00u << 6, 4);
@@ -281,7 +283,8 @@ TEST_CASE("EXI channel 0 device 2 (serial port 1) is empty: writes vanish, reads
     // default serial port 1 device is None (IEXIDevice: TransferByte does nothing).
     Pi pi;
     std::vector<std::uint8_t> ram(Memory::kMem1Size, 0xAB);
-    Exi exi(pi, ram);
+    Scheduler exi_scheduler;
+    Exi exi(exi_scheduler, pi, ram);
     pi.write32(0x04, 1u << Pi::kExi);
     constexpr std::uint32_t kSelectSp1 = (4u << 7) | kExiTcintMask;  // channel 0, device 2
     exi.write32(kCsr, kSelectSp1);

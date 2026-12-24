@@ -97,7 +97,8 @@ std::unique_ptr<gc::gx::Backend> make_gx_backend(bool anisotropic, const std::fi
 
 std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::path& disc, bool cpu_jit,
                                                        bool idle_skip, bool threaded_gx, bool anisotropic,
-                                                       bool async_copies, const std::filesystem::path& shader_cache, int scale) {
+                                                       bool async_copies, const std::filesystem::path& shader_cache, int scale,
+                                                       const std::filesystem::path& card) {
     // On by default: where one is missing, the game still runs, slower.
     if (cpu_jit && !gc::GekkoJit::available()) {
         std::cerr << "Warning: the GameCube CPU JIT is unavailable in this build; interpreting.\n";
@@ -125,7 +126,7 @@ std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::pa
     machine->set_threaded_gx(threaded_gx);
     machine->set_deferred_copies(async_copies);
     return std::unique_ptr<GameCubeSystem>(new GameCubeSystem(disc, std::move(machine), cpu_jit, idle_skip, threaded_gx, anisotropic,
-                                                                    async_copies, shader_cache, scale));
+                                                                    async_copies, shader_cache, scale, card));
 }
 
 template <typename F>
@@ -141,7 +142,17 @@ void GameCubeSystem::guarded(F&& body) {
 
 void GameCubeSystem::run_frame() {
     guarded([this] { gc_->run_field(); });
+    if (card_ && gc_->exi().card()) card_->update(*gc_->exi().card());
     collect_audio();
+}
+
+GameCubeSystem::~GameCubeSystem() {
+    if (card_ && gc_->exi().card()) card_->update(*gc_->exi().card(), true);
+}
+
+void GameCubeSystem::insert_card() {
+    if (!card_) return;
+    if (auto image = card_->load(gc_->disc())) gc_->exi().insert_card(std::move(*image));
 }
 
 void GameCubeSystem::collect_audio() {
@@ -165,6 +176,7 @@ void GameCubeSystem::step_instruction() {
 }
 
 void GameCubeSystem::reset() {
+    if (card_ && gc_->exi().card()) card_->update(*gc_->exi().card(), true);
     try {
         if (auto machine = gc::GameCube::create(disc_, make_gx_backend(anisotropic_, shader_cache_, scale_))) {
             machine->set_tolerant(true);
@@ -173,6 +185,10 @@ void GameCubeSystem::reset() {
             machine->set_threaded_gx(threaded_gx_);
             machine->set_deferred_copies(async_copies_);
             gc_ = std::move(machine);
+            if (card_) {
+                card_.emplace(card_->path());  // the new card counts its writes from 0
+                insert_card();
+            }
             gc_->dsp().collect_samples(true);
             stop_reason_.clear();
         }

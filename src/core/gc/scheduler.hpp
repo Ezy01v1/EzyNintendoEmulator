@@ -21,6 +21,8 @@ enum class EventType : std::uint8_t {
     AiDmaBlock,  // the AI DMA consumed one 32-byte block
     AiSample,    // the AI sample counter reaches AIIT (AIINT)
     DspMail,     // the DSP answers a command list
+    CardDone,    // the memory card erased or programmed
+    CardDma,     // a DMA with the memory card finishes
     Count,
 };
 

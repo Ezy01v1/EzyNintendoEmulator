@@ -4,10 +4,12 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
+#include "gc/card_file.hpp"
 #include "gc/gamecube.hpp"
 #include "system.hpp"
 
@@ -28,7 +30,9 @@ public:
                                                                bool threaded_gx = false, bool anisotropic = false,
                                                                bool async_copies = false,
                                                                const std::filesystem::path& shader_cache = {},
-                                                               int scale = 1);
+                                                               int scale = 1,
+                                                               const std::filesystem::path& card = {});
+    ~GameCubeSystem() override;
 
     [[nodiscard]] std::string_view name() const override { return "GameCube"; }
     [[nodiscard]] int screen_width() const override { return kScreenWidth; }
@@ -58,16 +62,20 @@ public:
 
 private:
     GameCubeSystem(std::filesystem::path disc, std::unique_ptr<gc::GameCube> gc, bool cpu_jit, bool idle_skip, bool threaded_gx, bool anisotropic,
-                   bool async_copies, std::filesystem::path shader_cache, int scale)
+                   bool async_copies, std::filesystem::path shader_cache, int scale, const std::filesystem::path& card)
         : disc_(std::move(disc)), gc_(std::move(gc)), cpu_jit_(cpu_jit), idle_skip_(idle_skip), threaded_gx_(threaded_gx), async_copies_(async_copies),
           anisotropic_(anisotropic), shader_cache_(std::move(shader_cache)), scale_(scale) {
         gc_->dsp().collect_samples(true);
+        if (!card.empty()) card_.emplace(card);
+        insert_card();
     }
 
     // Runs `body`, catching the machine's errors into stop_reason_.
     template <typename F>
     void guarded(F&& body);
     void update_pad();
+    // Puts the card in its file into the machine, before it runs.
+    void insert_card();
     // Moves the samples played to audio_, resampled from the AI's rate to kAudioRate.
     void collect_audio();
 
@@ -80,6 +88,7 @@ private:
     bool anisotropic_ = false;
     std::filesystem::path shader_cache_;  // empty: none
     int scale_ = 1;
+    std::optional<gc::CardFile> card_;  // of slot A
     std::string stop_reason_;  // empty while running
     std::vector<float> audio_;
     double audio_phase_ = 0;              // between last_sample_ and the next one

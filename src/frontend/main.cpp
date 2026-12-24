@@ -72,6 +72,7 @@ struct Options {
     unsigned warmup = 0, benchmark = 0;
     std::string gc_field_log;
     std::string gc_shader_cache;  // empty: the user's folder; "off": none
+    std::string gc_card;          // empty: beside the disc; "off": none
     bool n64_vi_raw = false;
     bool full_screen = false;
 };
@@ -90,6 +91,8 @@ std::optional<Options> parse_options(int argc, char* argv[]) {
             options.cpu_jit = arg == "--cpu-jit";
         } else if (arg == "--gc-shader-cache" && i + 1 < argc) {
             options.gc_shader_cache = argv[++i];
+        } else if (arg == "--gc-card" && i + 1 < argc) {
+            options.gc_card = argv[++i];
         } else if (arg == "--gc-field-log" && i + 1 < argc) {
             options.gc_field_log = argv[++i];
         } else if (arg == "--gc-benchmark" && i + 2 < argc) {
@@ -214,6 +217,8 @@ int main(int argc, char* argv[]) {
                      "  --gc-benchmark N M       GameCube: time M field presentations after N warmup fields, then exit\n"
                      "  --gc-shader-cache <file|off>  GameCube: where compiled shaders are kept between runs\n"
                      "                          (default: gc-shaders.bin in the user's ezyemu folder)\n"
+                     "  --gc-card <file|off>    GameCube: the memory card in slot A (default: <disc>.card.raw beside\n"
+                     "                          the disc; none with --gc-benchmark)\n"
                      "  --gc-field-log <file>    GameCube: with --gc-benchmark, write where each field's time went as CSV\n"
                      "  --[no-]gc-idle-skip     GameCube: skip validated polling loops (default on)\n"
                      "  --full-screen           start with only the picture, as large as it fits (F11)\n"
@@ -235,9 +240,12 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     if (gamecube) {
+        std::filesystem::path card;
+        if (options->gc_card.empty() && !options->benchmark) card = ezy::gc::CardFile::beside(argv[1]);
+        else if (options->gc_card != "off") card = options->gc_card;
         if (options->threaded_gx) ezy::frontend::raise_process_priority();
         system = ezy::frontend::GameCubeSystem::create(argv[1], options->cpu_jit.value_or(true), options->gc_idle_skip, options->threaded_gx,
-                                                        options->gc_anisotropic, options->async_copies, shader_cache_path(options->gc_shader_cache), *options->gc_scale);
+                                                        options->gc_anisotropic, options->async_copies, shader_cache_path(options->gc_shader_cache), *options->gc_scale, card);
     } else if (const auto rom = read_file(argv[1])) {
         system = create_system(argv[1], *rom, std::move(*options));
     }

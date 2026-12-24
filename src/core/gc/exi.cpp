@@ -3,11 +3,13 @@
 #include <cstdio>
 #include <ctime>
 #include <string>
+#include <utility>
 
 #include "gc/gekko/gekko.hpp"
 #include "gc/ipl_font.hpp"
 #include "gc/memory.hpp"
 #include "gc/pi.hpp"
+#include "gc/scheduler.hpp"
 
 namespace ezy::gc {
 
@@ -18,8 +20,10 @@ constexpr std::uint32_t kChannelStride = 0x14;
 // CSR bits (Dolphin's UEXI_STATUS).
 constexpr std::uint32_t kExiIntMask = 1u << 0, kExiInt = 1u << 1, kTcintMask = 1u << 2, kTcint = 1u << 3,
                         kClk = 7u << 4, kCs = 7u << 7, kExtIntMask = 1u << 10, kExtInt = 1u << 11,
-                        kRomDis = 1u << 13;
-constexpr std::uint32_t kIplSelect = 2u << 7;  // CS: device 1
+                        kExt = 1u << 12, kRomDis = 1u << 13;
+constexpr std::uint32_t kCardSelect = 1u << 7, kIplSelect = 2u << 7;  // CS: devices 0 and 1
+// Cycles a byte takes with a memory card: 512 KiB/s from it, 96.125 KiB/s to it.
+constexpr std::uint64_t kCardReadCycles = 486'000'000 / (512 * 1024), kCardWriteCycles = 486'000'000 / 98'432;
 // CR bits (UEXI_CONTROL).
 constexpr std::uint32_t kTstart = 1u << 0, kDma = 1u << 1;
 
@@ -55,7 +59,7 @@ std::int64_t days_from_civil(std::int64_t y, unsigned m, unsigned d) {
 
 // Dolphin's sram_dump (Core/HW/Sram.cpp) for the checksummed settings: rtc_bias 0, VI
 // offset 0, NTD 0, language 0 (English), flags 0x2C (0x20 | OOBE done 0x08 | stereo 0x04).
-// The extended part is zeros (no memory card flash IDs: their checksums 0x3A/0x3B are the
+// The extended part is zeros (no memory card flash IDs, until insert_card: their checksums 0x3A/0x3B are the
 // complement of the IDs' byte sums, 0xFF), not Dolphin's "DOLPHINSLOTA/B". The checksum pair
 // at 0x00/0x02 is FixSRAMChecksums': the 16-bit sum of the big-endian words 0x0C-0x13 and the
 // sum of their complements.
@@ -91,10 +95,33 @@ std::uint32_t Exi::host_rtc() {
     return static_cast<std::uint32_t>(days * 86400 + local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec);
 }
 
-Exi::Exi(Pi& pi, std::span<std::uint8_t> mem1)
-    : pi_(pi), mem1_(mem1), rtc_source_(&Exi::host_rtc), sram_(default_sram()) {
+Exi::Exi(Scheduler& scheduler, Pi& pi, std::span<std::uint8_t> mem1)
+    : sched_(scheduler), pi_(pi), mem1_(mem1), rtc_source_(&Exi::host_rtc), sram_(default_sram()) {
     channels_[0].csr = kExtInt;  // Dolphin's CEXIChannel constructor: channels 0 and 1
     channels_[1].csr = kExtInt;
+}
+
+void Exi::insert_card(std::vector<std::uint8_t> image) {
+    card_.emplace(std::move(image));
+    constexpr std::size_t kFlashId = 0x14, kFlashIdChecksum = 0x3A;
+    std::uint8_t sum = 0;
+    const auto id = card_->flash_id();
+    for (std::size_t i = 0; i < id.size(); ++i) {
+        sram_[kFlashId + i] = id[i];
+        sum = static_cast<std::uint8_t>(sum + id[i]);
+    }
+    sram_[kFlashIdChecksum] = static_cast<std::uint8_t>(~sum);
+}
+
+void Exi::on_card_done() {
+    if (!card_ || !card_->finish()) return;
+    channels_[0].csr |= kExiInt;
+    update_irq();
+}
+
+void Exi::on_card_dma_done() {
+    finish_transfer(channels_[0]);
+    update_irq();
 }
 
 void Exi::update_irq() {
@@ -150,13 +177,15 @@ void Exi::transfer(unsigned channel) {
     // Serial port 1 (channel 0, device 2) holds Dolphin's default None device, which drives
     // nothing: reads give 0 and writes vanish.
     const bool serial_port_1 = channel == 0 && device == 2;
-    if (channel != 0 || (device != 1 && !serial_port_1)) {
+    const bool card = channel == 0 && device == 0 && card_;
+    if (channel != 0 || (device != 1 && !serial_port_1 && !card)) {
         transfer_error(channel, "device " + std::to_string(device) + " has nothing plugged in (empty slot)");
     }
     const std::uint32_t rw = (ch.cr >> 2) & 3;
-    if (rw > 1) transfer_error(channel, "read-write transfers are not modeled");
+    if (rw > 1 && !(card && rw == 2 && !(ch.cr & kDma))) transfer_error(channel, "read-write transfers are not modeled");
     const auto move_byte = [&](std::uint8_t& byte) {
         if (serial_port_1) byte = 0;
+        else if (card) byte = card_->exchange(byte);
         else ipl_byte(byte, channel);
     };
     if (!(ch.cr & kDma)) {
@@ -170,10 +199,13 @@ void Exi::transfer(unsigned channel) {
             }
             ch.data = result;
         } else {
+            std::uint32_t result = 0;
             for (unsigned i = 0; i < bytes; ++i) {
                 auto byte = static_cast<std::uint8_t>(ch.data >> (24 - 8 * i));
                 move_byte(byte);
+                result |= std::uint32_t{byte} << (24 - 8 * i);
             }
+            if (rw == 2) ch.data = result;
         }
     } else {
         if ((ch.mar & 31) || (ch.length & 31)) {
@@ -188,16 +220,24 @@ void Exi::transfer(unsigned channel) {
             move_byte(byte);
             if (rw == 0) mem1_[ch.mar + i] = byte;  // a DMA write never changes MEM1
         }
+        if (card) {
+            sched_.schedule_in(EventType::CardDma, ch.length * (rw == 0 ? kCardReadCycles : kCardWriteCycles));
+            return;
+        }
     }
-    ch.cr &= ~kTstart;
-    ch.csr |= kTcint;
+    finish_transfer(ch);
+}
+
+void Exi::finish_transfer(Channel& channel) {
+    channel.cr &= ~kTstart;
+    channel.csr |= kTcint;
 }
 
 std::uint32_t Exi::read32(std::uint32_t offset) {
     if (offset >= 3 * kChannelStride || (offset & 3)) unmodeled("read", offset);
     const Channel& ch = channels_[offset / kChannelStride];
     switch (offset % kChannelStride) {
-        case 0x00: return ch.csr;  // EXT (bit 12) stays 0: no card in either slot
+        case 0x00: return ch.csr | (card_ && offset < kChannelStride ? kExt : 0u);
         case 0x04: return ch.mar;
         case 0x08: return ch.length;
         case 0x0C: return ch.cr;
@@ -218,7 +258,12 @@ void Exi::write32(std::uint32_t offset, std::uint32_t value) {
             }
             if (channel == 0) stored |= kRomDis;
             const bool ipl_selected = channel == 0 && !(ch.csr & kIplSelect) && (value & kIplSelect);
+            const bool card_was_selected = (ch.csr & kCardSelect) != 0;
             ch.csr = ((ch.csr & ~stored) | (value & stored)) & ~(value & clears);
+            if (channel == 0 && card_ && card_was_selected != ((ch.csr & kCardSelect) != 0)) {
+                if (!card_was_selected) card_->select();
+                else if (card_->deselect()) sched_.schedule_in(EventType::CardDone, MemoryCard::kCommandCycles);
+            }
             if (ipl_selected) {  // Dolphin's CEXIIPL::SetCS: a new command begins
                 ipl_command_bytes_ = 0;
                 ipl_cursor_ = 0;
