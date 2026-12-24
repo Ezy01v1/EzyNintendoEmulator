@@ -2036,8 +2036,8 @@ Comprobado: Release 255/255, Debug 13/13 y las
 
 #### Para retomar desde otra app u otra PC (2026-12-24)
 
-- La rama de trabajo es **`gc/indirect`**, no `main` (va muy por detrás).
-  `git switch gc/indirect && git pull`. `claude/ui-library-40010b` ya está unida.
+- **`main` está al día** (PR #23, 2026-12-24): incluye `gc/indirect` y la interfaz. Para
+  seguir: `git switch main && git pull` y una rama nueva desde ahí.
 - **No están en Git** y hay que copiarlos aparte: los juegos (`E:\Rom nintendo`) con
   sus partidas al lado (`.sav`, `.eep`, `.sra`, `.fla`, `.mpk`, `.ssN`, `.card.raw`), las ROM
   de prueba (`roms/`, `testdata/`) y los ajustes (`%APPDATA%/ezyemu`). La carpeta `build/`
