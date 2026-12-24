@@ -15,8 +15,10 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "app.hpp"
 #include "audio_out.hpp"
 #include "beeper.hpp"
 #include "chip8_system.hpp"
@@ -201,8 +203,12 @@ bool handle_shortcut(SDL_Scancode scancode, RunState& run) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    if (argc < 2) {
-        std::cerr << "Usage: ezyemu <rom.ch8 | rom.gb | rom.gbc | rom.gba | rom.z64/.v64/.n64 | disc.iso/.gcm> [options]\n"
+    if (argc < 2) return ezy::frontend::run_app({});
+    if (argc == 3 && std::string_view(argv[1]) == "--ui-capture") return ezy::frontend::run_app({.capture = argv[2]});
+    if (std::string_view(argv[1]) == "--help") {
+        std::cerr << "Usage: ezyemu                 open the library\n"
+                     "       ezyemu --ui-capture <folder>  draw every screen of the interface into it\n"
+                     "       ezyemu <rom.ch8 | rom.gb | rom.gbc | rom.gba | rom.z64/.v64/.n64 | disc.iso/.gcm> [options]\n"
                      "  --model auto|dmg|cgb    Game Boy hardware to emulate (auto = Game Boy Color)\n"
                      "  --boot-rom <file>       run a real CGB boot ROM dump (2304 bytes)\n"
                      "  --no-color-correction   show raw CGB colours\n"

@@ -305,12 +305,12 @@ float Ui::pad_button(float x, float cy, std::string_view name, float size) {
 void Ui::hints(std::initializer_list<std::pair<std::string_view, std::string_view>> hints) {
     float total = 0;
     for (const auto& [name, label] : hints)
-        total += (name.size() == 1 ? 40 : text_width(name, Type::Body) + 22) + 12 + text_width(label, Type::Body) + 40;
+        total += (name.size() == 1 ? 40 : text_width(name, Type::Body) + 22) + 12 + (label.empty() ? 0 : text_width(label, Type::Body) + 40);
     float x = width_ - kMargin - total + 40;
     const float y = height_ - 62;
     for (const auto& [name, label] : hints) {
         x += pad_button(x, y, name) + 12;
-        x += text(x, y - 17, label, Type::Body, colors::kDim) + 40;
+        if (!label.empty()) x += text(x, y - 17, label, Type::Body, colors::kDim) + 40;
     }
 }
 

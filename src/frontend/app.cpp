@@ -613,15 +613,7 @@ void App::draw() {
         return view != View::Options && view != View::Pause && view != View::Dialog;
     };
     while (first > 0 && !covers_all(views_[first])) --first;
-    std::size_t dialog = 0;
-    for (std::size_t i = 0; i < views_.size(); ++i) {
-        if (i < first) {
-            if (views_[i] == View::Dialog) ++dialog;
-            continue;
-        }
-        draw_view(views_[i]);
-    }
-    static_cast<void>(dialog);
+    for (std::size_t i = first; i < views_.size(); ++i) draw_view(views_[i]);
     ui_.set_offset(0, 0);
     ui_.set_alpha(1);
     if (!toast_.empty() && now() < toast_until_) {
