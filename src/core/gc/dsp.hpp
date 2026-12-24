@@ -82,6 +82,7 @@ public:
     void set_mem1_writes(Mem1Writes writes) {
         writes_ = writes;
         ax_.set_mem1_writes(writes);
+        zelda_.set_mem1_writes(writes);
     }
     static constexpr std::uint32_t kAramSize = 0x01000000;
     static constexpr std::uint64_t kAramCyclesPer32Bytes = 246;

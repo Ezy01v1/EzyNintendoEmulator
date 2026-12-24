@@ -550,7 +550,7 @@ TEST_CASE("MKDD's microcode renders frames as the CPU syncs the voices, then end
     // A command sent while rendering waits for the rendering to finish.
     rig.command({0x00000000});
     CHECK(rig.take() == 0);
-    rig.sync(3, 0x0000);  // skip flags do not matter here: no voice is mixed
+    rig.sync(3, 0x0000);  // the skip flags do not hold the frame
     CHECK(rig.take() == kDspSync);
     CHECK(rig.take() == 0xF355FF01u);  // frame 1 done
     CHECK(rig.take() == kDspFrameEnd);  // DONE_RENDERING, with the DSP interrupt

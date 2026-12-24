@@ -60,7 +60,7 @@ Dsp::Dsp(Scheduler& scheduler, Pi& pi, std::span<std::uint8_t> mem1, const Ai& a
       ai_(ai),
       aram_(kAramSize, 0),
       control_(kHalt | kInit),
-      zelda_([this](std::uint32_t mail, bool interrupt) { push_mail(mail, interrupt); }, [this] { raise_dsp_interrupt(); }),
+      zelda_(mem1, aram_, [this](std::uint32_t mail, bool interrupt) { push_mail(mail, interrupt); }, [this] { raise_dsp_interrupt(); }),
       ax_(mem1, aram_,
           [this](std::uint32_t mail, std::uint64_t cycles) {
               if (!cycles) return push_mail(mail, true);
