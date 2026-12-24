@@ -4,7 +4,7 @@ Este archivo es la memoria compartida del proyecto entre PCs y cuentas de Claude
 **Claude: léelo al empezar cada sesión y actualízalo al terminar** (qué se hizo, qué quedó pendiente).
 Responder siempre en español; código, commits y PRs en inglés.
 
-_Última actualización: 2026-12-06_
+_Última actualización: 2026-12-24_
 
 > **Perfil actualizado y SHADE (2026-11-15): nuevo atajo descartado.**
 > Con rectángulos constantes ya activos: 8258 muestras, 0 errores de captura;
@@ -375,11 +375,14 @@ Diseño: `docs/superpowers/specs/2026-11-21-gamecube-base-design.md`. Subproyect
   suma con la etapa anterior y bump alpha, como `WriteStage` de Dolphin, con pruebas WARP exactas. La
   demo de carrera de MKDD (Waluigi Stadium) corre y se dibuja hasta el campo 5400 sin paradas. Ver
   `docs/progress/2026-12-02-gamecube-mkdd-indirect.md`. Falta integrar la rama en `main`.
-- [ ] Siguiente en GX: lo que pida MKDD más allá de la demo (pulsar Start: menús, selección y
-  carreras de otras pistas). Probarlo en `ezyemu` con el mando o con una entrada grabada en el runner.
-- [ ] GX, rendimiento (junto con el JIT): la caché de texturas calcula el hash de toda la textura en
-  cada draw (invalidar por escrituras en MEM1), compilación síncrona de shaders, un draw por
-  primitiva, y las copias del EFB leen el área completa desde la GPU (codificar en la GPU).
+- [x] MKDD en ezyemu con GPU real: Start abre el menú y permite elegir pista y conducir.
+  Verificado con el teclado del frontend en contrarreloj de Peach Beach.
+- [ ] Verificar Start, botones y ejes con un mando físico en ezyemu.
+- [x] GX, caché de texturas: el hash se calcula al crear una textura. Las entradas existentes
+  se validan comparando los bytes de todos los niveles y la paleta.
+- [ ] GX, rendimiento (junto con el JIT): evaluar invalidación por escrituras en MEM1 para reducir
+  las comparaciones de la caché, compilación síncrona de shaders, un draw por primitiva y
+  codificación de las copias del EFB en la GPU.
 - [ ] GX, menores de la revisión final (en el registro del plan): CMPR de 3 colores con `(a + b) / 2`,
   filtro de 3 filas también en la copia al XFB, cuantizar RGB565 en la copia al XFB, prioridad de
   subtract en la mezcla, detalles de la Z-texture, comentarios viejos.
@@ -1029,3 +1032,1020 @@ Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
 - 2026-12-06 — `ezyemu` Release en `gc/indirect` mostró la intro y «PRESS START» en la GPU real,
   con unos 3–4 campos/s en la ventana. Las pulsaciones breves de Enter dejaron el título en pantalla.
   Queda comprobar la transición con Start mantenido en el mando o Enter mantenido en el teclado.
+- 2026-12-09 — Gekko lee las instrucciones de MEM1 directamente tras traducir la dirección.
+  En Waluigi Stadium (campos 4560–4800), dos parejas de corridas sin perfilador dieron
+  +5,1 % y +9,9 % en campos/s con la caché de texturas optimizada localmente. Las 40 capturas
+  y los 80 registros de contadores por corrida coincidieron. Las dos suites de GameCube
+  pasan. Siguiente candidato de rendimiento: el despacho de eventos.
+- 2026-12-09 (2) — Experimento de despacho de eventos en GameCube. Comprobar el límite
+  del scheduler antes de llamar a dispatch_events redujo el tramo 4560–4800 de Waluigi
+  Stadium de 85,68 s a 79,65 s (2,80 → 3,01 campos/s, +7,6 % en una pareja perfilada).
+  El bucle y el despacho pasaron del 14,74 % al 8,76 % de las muestras del hilo principal.
+  Cada corrida reprodujo las 40 capturas y los 80 registros de contadores de referencia.
+  Pasaron las dos suites de GameCube. El parche y los resultados están guardados localmente
+  en build/gc/dispatch-events-20261209/dispatch-events.patch y profile-comparison.csv.
+
+- 2026-12-09 (3) — Integrado en gc/indirect el despacho condicional de eventos.
+  Cuatro corridas alternadas sin perfilador reprodujeron las 40 capturas periódicas,
+  la captura final y los 80 registros de contadores por corrida. En la pareja con la
+  base más estable, Waluigi Stadium (4560–4800) pasó de 83,76 s a 77,90 s (+7,5 %
+  en campos/s). La otra base tardó 106,16 s, frente a 78,35 s de la variante.
+
+- 2026-12-09 (4) — Guardada en su propio commit la optimización de la caché de texturas.
+  La revisión comprobó la comparación exacta de MEM1, los mipmaps y la TLUT cargada.
+
+- 2026-12-09 (5) — Prueba en ezyemu Release con Direct3D 11 y el controlador AMD.
+  Un Enter sostenido durante 90 campos abrió el aviso de tarjeta tras el título. Se
+  continuó sin guardar, se eligió un jugador y contrarreloj, y se seleccionó Peach Beach
+  con Mario, Luigi y el kart inicial. Se comprobó aceleración de 0 a 51 mph, dirección
+  a ambos lados, deceleración y pausa/reanudación con Start. La prueba llegó al campo
+  5982, todavía en la primera vuelta. Pasaron las dos suites de GameCube y la del frontend.
+  Una copia de prueba aplicó los comandos al mapeo de teclado del frontend durante un
+  número definido de campos. Comandos, capturas y registro en
+  build/gc/mkdd-interactive-20261209/run/.
+
+- 2026-12-12 — Revisión de `gc/indirect`: pasan las dos suites de GameCube y la del
+  frontend en Debug. Windows detecta un mando por XInput. Queda probar la entrada
+  por SDL en `ezyemu` y completar la vuelta. Una comparación puntual de `baseline`
+  y `event-guard` de `build/gc/dispatch-events-20261209/` confirmó 80 registros de
+  contadores, 40 BMP periódicos y el BMP final idénticos. Con cambios simulados en
+  memoria, se detectó la diferencia de contadores en el campo 4560 y la de captura
+  en el 4680.
+
+- 2026-12-12 (2) — Implementado el comparador de corridas de GameCube en Rust.
+  El runner ofrece `--stats-every` y `--screenshot-from`. El comparador reproduce
+  la coincidencia de las corridas archivadas y detectó un BMP faltante en el campo 5
+  al comparar dos corridas nuevas de MKDD con WARP en el intervalo 4–6.
+  Pasaron las ocho pruebas de la CLI y las 13 suites Debug de CTest.
+  Uso en `tools/gc_run_diff/README.md`.
+
+- 2026-12-12 (3) — Contrarreloj en Peach Beach con Mario y Luigi en la copia
+  de prueba Release de `ezyemu`. SDL detectó el mando Xbox One. La conducción
+  usó la entrada programada del teclado. Tras caer al agua, el rescate detuvo
+  la emulación al intentar el campo 6254 en el PC `0x800C210C`. XF `0x100E`
+  habilita una luz para un vértice sin normal y falta reutilizar la última
+  normal cargada. Comandos, capturas y registro en
+  `build/gc/peach-lap-20261212-165833/`.
+
+- 2026-12-12 (4) — El reintento de contrarreloj pasó el puerto y recorrió la
+  playa. Al caer al agua cerca de la salida de la playa seguía en la primera
+  vuelta, con 1:13.546 de carrera. El rescate reprodujo el error de XF `0x100E`
+  en el mismo PC al intentar el campo 10244. Comandos, capturas y registro en
+  `build/gc/peach-lap-retry-20261212/`. La copia de prueba permite iniciar
+  la secuencia en otro campo con `start-field.txt`; la compilación normal
+  de `ezyemu` no incluye ese control.
+
+- 2026-12-12 (5) — Corregido el rescate de Lakitu. El FIFO conserva la última
+  normal decodificada y XF aplica la matriz del vértice actual cuando la
+  iluminación la necesita. La prueba del FIFO demuestra que se conserva entre
+  dibujos y que se usa la matriz actual. Pasaron las suites Debug de GameCube
+  y D3D11. La corrida Release de contrarreloj reprodujo la primera caída al
+  agua, mostró el rescate y completó la vuelta de Peach Beach en **1:03.583**.
+  `checkpoint-74-4536.bmp` muestra el rescate y `checkpoint-136-7603.bmp`
+  muestra `LAP 2/3`. Los comandos, el registro y ambas capturas están en
+  `build/gc/peach-lakitu-normal-20261212/`. La conducción usó entradas
+  programadas de teclado. Se recompiló la versión Release normal de `ezyemu`.
+
+- 2026-12-12 (6) — Prueba de controles en Contrarreloj de Peach Beach. SDL
+  abrió el Xbox One físico y un mando virtual en la copia de prueba de
+  `ezyemu`. Con el virtual, Start pausó y reanudó, A llevó el kart de 0 a
+  29 mph, B lo frenó de 37 a 7 mph y el eje X izquierdo giró en ambos sentidos.
+  La ventana quedó abierta y el juego pausado en la salida a 0 mph tras entregar
+  el control físico. Evidencia en `build/gc/peach-physical-20261212/`.
+  Los dos eventos de eje en el campo de entrega (4033) aparecieron al retirar
+  el mando virtual y no cuentan como pulsaciones físicas verificadas.
+
+- 2026-12-12 (7) — Punto de reanudación. La copia de prueba de `ezyemu`
+  quedó abierta en Contrarreloj de Peach Beach, con el menú de pausa en
+  «CONTINUE», el kart en la salida a 0 mph y el Xbox One detectado por SDL.
+  `build/gc/peach-xbox-check-20261212-232248/smoke.log` separa el Xbox
+  físico del dispositivo virtual por su identificador SDL. Al cierre no había
+  eventos físicos tras la entrega del control en el campo 3090. Enfocar
+  «EzyEmulator - GameCube», pulsar Start (☰), probar A y B y mover el stick
+  izquierdo en ambos sentidos. Comprobar los eventos `Pad physical` de ese
+  registro. La captura de la pausa es `checkpoint-43-3090.bmp` en la misma
+  carpeta. La versión normal elige la consola por la extensión de la ROM o
+  del disco. Aún no hay menú inicial de selección de consola.
+
+- 2026-12-14 — Se volvió a abrir Contrarreloj de Peach Beach y se entregó
+  el control en el menú de pausa, en la salida a 0 mph. SDL detectó el Xbox
+  One. Durante la observación no se registraron pulsaciones físicas. El
+  registro está en `build/gc/peach-xbox-check-20261214-000539/smoke.log`.
+
+- 2026-12-14 — Medición de MKDD en `ezyemu` Release con la Radeon RX 570.
+  El proceso cargó el controlador Direct3D de AMD y GX no recurrió a WARP.
+  La ventana marcó 4 FPS al final de la intro y normalmente 5 FPS en el
+  título, con algunas lecturas de 6. El contador avanzó del campo 3382 al
+  3694 en unos 59 s (aprox. 5,3 campos/s) mientras se mostraba el título.
+  Se midió el arranque y el título. El registro de las lecturas de la
+  ventana y los módulos de gráficos están en
+  `build/gc/frontend-hardware-check/20261214-140636/`.
+
+- 2026-12-14 — Primeras optimizaciones de CPU para GameCube. `--gc-idle-skip`
+  detecta la espera de MKDD en MEM1 mediante `lwz r0`, `cmplwi r0,0` y
+  `beq`. Salta vueltas completas conservando el reloj, los contadores y
+  el historial de PC. Se detiene antes de un evento o del decrementador.
+  `--cpu-jit` prueba bloques enteros y saltos directos con el backend
+  nativo compartido. Las dos opciones son experimentales.
+  En el arranque a 60 campos, las tres variantes coinciden con el
+  intérprete en contadores y cinco capturas. El JIT aislado fue más lento
+  en esa prueba. Las cuatro suites Debug relevantes y los cinco casos
+  enfocados pasaron. Registros en
+  `build/gc/frontend-hardware-check/runner-20261214-145912/`.
+
+- 2026-12-14 — Waluigi Stadium en `ezyemu` Release con la RX 570 por
+  Direct3D 11. La referencia recorrió los campos 4572 a 4798 en 104,3 s
+  (2,17 campos/s). Con solo `--gc-idle-skip`, los campos 4576 a 4820
+  tomaron 65,0 s (3,75 campos/s). Las ventanas son cercanas y la mejora
+  observada de alrededor del 73 % es aproximada. La barra pasó de 2–3 a
+  4–5 FPS durante la demo. Registros en
+  `build/gc/frontend-hardware-check/20261214-144620/` y
+  `build/gc/frontend-hardware-check/20261214-151038/`. El perfil posterior
+  de carrera apunta a Gekko, el muestreo de las copias de textura y las
+  esperas de Direct3D como siguientes costes que medir.
+
+- 2026-12-14 — Optimizadas las copias del EFB. El filtro reutiliza filas
+  ya muestreadas y las copias de color de Direct3D 11 transfieren solo el
+  rectángulo solicitado. Coincidieron 2.400 casos de muestreo, las
+  lecturas de color y Z en cinco tamaños sobre la RX 570 y los contadores
+  y 11 BMP del arranque de MKDD hasta el campo 600. Pasaron las cuatro
+  suites Debug relevantes. En pruebas aisladas, el muestreo RGB8 de tres
+  filas a 608×448 bajó de 22,35 a 2,42 ms y la lectura de color de 320×240
+  bajó de 0,334 a 0,192 ms. Registros en `build/gc/efb-copy-evaluation/`.
+  En la demo de Waluigi Stadium con `--gc-idle-skip` y la RX 570 física,
+  la nueva versión avanzó 256 campos (4595–4851) en 59,39 s, 4,31
+  campos/s frente a 3,75 en el intervalo cercano de la referencia.
+  Es una mejora aproximada del 15 %, con una corrida por variante.
+  El perfil nuevo conserva tiempo en el intérprete de Gekko y en las
+  esperas de Direct3D. Evidencia en
+  `build/gc/frontend-hardware-check/20261214-153333/`.
+
+- 2026-12-14 — MKDD, Waluigi Stadium en la RX 570, ezy_gc_runner Release con
+  `--fields 4850 --trace 0 --gc-idle-skip --stats-every 100 --screenshot race.bmp --screenshot-every 50 --screenshot-from 4300`.
+  Medición por las fechas de escritura de los BMP 4600 y 4850, una pasada por variante.
+  Antes 57,40 s (4,36 campos/s), ahora 45,74 s (5,47) con intérprete y
+  48,23 s (5,18) con `--cpu-jit`. Coinciden los contadores y los 13 BMP.
+  Resultados en `build/gc/gekko-speed/` con prefijos race, gpu y native.
+  La aplicación usa salto de esperas por defecto y admite `--no-gc-idle-skip`.
+  El JIT sigue opcional. Reconoce el mapa de 16 MiB del SDK, accesos enteros
+  a MEM1, LR y CTR. Direct3D reutiliza espacio de vértices y constantes.
+  La caché de texturas se indexa por dirección y limita el tamaño de los datos.
+  Las 13 suites Debug pasaron. Las lecturas de EFB aún son síncronas.
+
+- 2026-12-14 — JIT de Gekko con bloques encadenados, operaciones de punto
+  flotante, Paired Singles con SIMD en x64 y múltiples escrituras protegidas
+  por página. La aritmética compleja llama a las funciones de Gekko. Las
+  cargas y escrituras psq directas requieren GQR flotante. Direct3D 11
+  convierte el XFB a YUYV en la GPU y transfiere dos bytes por píxel.
+  Map sigue sincronizando al escribir MEM1. En la misma prueba de Waluigi
+  Stadium (4600–4850, una corrida cada una), el intérprete con la nueva
+  conversión tardó 44,33 s y el JIT final 44,32 s, ambos 5,64 campos/s.
+  El JIT inicial de esta tanda tardó 50,12 s. Con el mínimo de tres
+  instrucciones y un límite de código de 64 MiB llegó a 31.421.581 bytes
+  sin vaciar la caché. La opción `--dump-end` muestra las estadísticas.
+  Los 13 BMP y los contadores coinciden con la referencia. Pasaron las
+  13 suites Debug. Evidencia en `build/gc/gekko-speed/`, prefijos xfb,
+  fpnative y longjit. El JIT continúa opcional porque el empate no
+  demuestra una ventaja estable.
+
+- **Fastmem, JIT x64 y perfil de carrera (14 dic 2026).** `--cpu-jit`
+  activa también el acceso directo de datos del intérprete a los primeros
+  16 MiB de MEM1 cuando la traducción y los permisos lo permiten. El JIT
+  reutiliza registros dentro del bloque, compila más accesos indexados y
+  con actualización, y comprueba límites y alineación antes de tocar RAM.
+  Sin la opción se mantiene el bus para datos. Se conserva el salto de
+  esperas verificado de GameCube.
+  - Mario Kart Double Dash USA, Waluigi Stadium, D3D11 AMD, campos
+    4601–4850. Tiempo entre las capturas 4600 y 4850, una pasada por modo
+    sin perfilador. JIT anterior 44,32 s (5,64 campos/s), Fastmem + JIT
+    43,20 s (5,79), Fastmem solo 48,74 s (5,13). El video es entrelazado.
+    No se ha medido la presentación en ventana ni alcanzado 10 campos/s.
+    El selector que vincula Fastmem al JIT se añadió después de esas
+    pasadas. Se verificaron los dos modos finales hasta el campo 600.
+  - Usar `ezy_gc_runner <disco> --cpu-jit --gc-idle-skip --trace 0 --fields 4850 --profile perfil.csv --profile-from 4601`.
+    El perfilador altera el tiempo total. Mide bloques nativos en conjunto
+    e instrucciones interpretadas por PC y palabra, incluidos eventos.
+    `burst_calls` y `burst_ns` son el subconjunto que completó un envío
+    de 32 bytes a la FIFO. El JIT pasó de 457,84 a 508,52 millones de
+    instrucciones en el tramo (de 57,2 a 63,5 % de 800,68 millones).
+  - De 15,86 s de stw interpretadas, 15,21 s coinciden con envíos a GX.
+    Para stb son 4,46 de 5,13 s y para psq_st 2,03 de 3,01 s. Destacan
+    las stw en 0x800C1F8C y 0x800C1F88. Separar el coste de run_cp,
+    transformación, texturas, llamadas de dibujo y esperas D3D11 antes
+    de cambiar la sincronización. Estos tiempos incluyen trabajo síncrono
+    en CPU y no miden exclusivamente la GPU.
+  - En `build/gc/gekko-speed/`, prefijos cost (perfil anterior), fastjit,
+    fastint y burstjit (perfil nuevo). Consultar burstjit-ops.csv y
+    burstjit-pcs.csv. Coinciden las 13 capturas y los 51 registros de
+    referencia en cada pasada larga. Las 13 suites Debug pasaron.
+
+- 2026-12-15 — GameCube, Waluigi Stadium, D3D11 por hardware. Se agrupan
+  listas de triángulos contiguas con el mismo DrawState. Se envía el lote
+  antes de cambiar de estado, reciclar el búfer, liberar texturas, leer o
+  limpiar el EFB. Las 13 suites Debug pasaron. En las tres pasadas coinciden
+  las 13 capturas y los 51 registros por pasada con burstjit.
+  - En build/gc/gekko-speed/ quedaron gxstage (antes) y gxbatch (después).
+    Mismo comando de ayer, sustituyendo el perfil de CPU por
+    `--gx-profile-from 4601`. Tiempos inclusivos en ns. En 250 campos,
+    2.036.736 dibujos pasaron a 57.113 envíos de triángulos. La referencia
+    dedicó 17,32 s de 39,15 s a run_cp, incluidos 3,25 s de transformación,
+    2,66 s de texturas, 2,90 s de dibujo y 3,94 s de copias. Los Map de
+    lectura sumaron 2,21 s dentro de las copias. La segunda pasada tardó
+    72,12 s, con el tiempo fuera de GX también duplicado. No extrapolar
+    rendimiento entre pasadas separadas.
+  - Control sin perfilador en gxpaired.log y gxpaired.exe (experimento
+    local, retirado del runner normal). Cada grupo de ocho campos usó dos
+    sin agrupar, cuatro agrupados y dos sin agrupar. Campos 4601–4848,
+    31 grupos completos, sin contar el guardado de imágenes. Se excluyen
+    los dos campos finales sin pareja. En 124 campos por modo, 18,996730 s
+    frente a 18,170121 s, 6,53 frente a 6,82 campos/s (+4,55 %), 29/31
+    grupos favorables. Campos vecinos, no una repetición del mismo campo.
+    No se midió la presentación en ventana.
+
+- 2026-12-16 — Transformación de posiciones SSE2 con matriz reutilizada por
+  primitiva, canales y generadores preparados una vez y luces seleccionadas
+  por máscara. La caché evita comparar de nuevo los bytes de texturas ya
+  validadas durante la misma ejecución síncrona de run_cp. Cada entrada a
+  run_cp y cada copia del EFB invalidan esa garantía. Se compara la paleta
+  siempre. No extender esta garantía a lecturas asíncronas de MEM1.
+  - Waluigi Stadium, build/gc/gekko-speed/gxxf.log, campos 4601–4850 con
+    --cpu-jit --gc-idle-skip --gx-profile-from 4601. Una pasada en 33,95 s,
+    7,36 campos/s. GX 12,47 s, transformación 1,98 s, texturas 0,84 s,
+    copias 4,41 s. Falta comparación alternada para aislar la ganancia.
+    13 BMP idénticos a burstjit y mismos 51 registros (los dos de Gekko
+    aparecen antes en el log). 13 suites aprobadas y Release reconstruido.
+
+- 2026-12-16 — GameCube en Waluigi Stadium, Mario Kart Double Dash USA,
+  i7-4790 y RX 570. Se amplió el acceso rápido a los 24 MiB de MEM1 cuando
+  los BAT lo permiten. El JIT comprueba el código vivo, encadena bloques y
+  usa instrucciones de coma flotante del procesador con retorno al intérprete
+  en casos especiales. El generador x64 simplifica constantes y saltos.
+  - GX agrupa primitivas con el mismo formato en listas de visualización.
+    `--gc-dual-core` activa un hilo para transformar vértices y dibujar.
+    El hilo principal conserva las lecturas de MEM1 y sincroniza texturas,
+    copias del EFB y fin de campo. El perfilado de GX usa la ruta síncrona.
+    También se optimizaron el filtrado del EFB y la conversión YUV del VI.
+  - Para repetir la medición, ejecutar desde Release
+    `ezyemu.exe "<disco>" --cpu-jit --gc-dual-core --gc-idle-skip --gc-benchmark 4600 250`.
+    En uso normal omitir `--gc-benchmark 4600 250`. Cada presentación medida
+    corresponde a un campo NTSC entrelazado nuevo. El periodo de prueba
+    abarca los campos 4601–4850 de la demostración automática, sin mando.
+  - Mediciones intermedias en ventana en `build/gc/gekko-speed/` con
+    versiones sucesivas del código. `window15.log` dio 10,76 fps en un hilo,
+    `dualwindow15.log` dio 13,24 y `nativewindow15.log` dio 14,10 con dos.
+    Los cambios entre versiones impiden atribuir toda la diferencia al hilo.
+    `verify15.log` dio 13,86 campos/s sin ventana, con 13 capturas idénticas
+    y 50 registros de control iguales a los de `burstjit`.
+  - **Meta de unos 15 fps alcanzada en ventana**. La compilación Release
+    normal con las conversiones de carga y guardado especializadas presentó
+    250 campos en 16,5652 s, **15,0919 fps** según `finalwindow15.log`.
+    Una pasada en esta escena. No garantiza 15 fps sostenidos en toda la
+    carrera ni equivale a 15 fotogramas progresivos completos por segundo.
+    El ejecutable medido tiene el mismo SHA-256 que el Release del lanzador
+    local `build/gc/Mario Kart - JIT.cmd`. No se usó el perfil de MSVC,
+    que quedó incompleto antes de llegar a la carrera.
+  - Verificación final en `finalrun15.log` hasta el campo 4850 sin ventana.
+    Los 13 BMP coinciden por SHA-256 con `burstjit`, al igual que las
+    estadísticas de 49 campos y el total de instrucciones de espera omitidas.
+    El reparto JIT/intérprete cambió. La tasa de 15,61 campos/s de esta
+    prueba coincidió con el perfilado de otro proceso, así que usar la
+    medición en ventana como referencia. 13/13 suites Debug aprobadas en
+    `fullfinal15.log`.
+
+## GameCube el 2026-12-16 · Texturas y objetivo de 30 fps
+
+- En el lanzador local `build/gc/Mario Kart - JIT.cmd` se activó
+  `--gc-anisotropic` junto a `--cpu-jit --gc-idle-skip --gc-dual-core`.
+  El filtro anisotrópico 8× de D3D11 se aplica a texturas con filtrado lineal
+  de ampliación y reducción y un intervalo de niveles de detalle. Se respetan
+  las muestras puntuales y los niveles fijos. El frontend escala la imagen
+  del XFB directamente al área 4:3 con interpolación lineal. Sin el parámetro
+  se mantiene la presentación anterior.
+- En `build/gc/gekko-speed/` se pueden comparar `finalrun15_4700.bmp`
+  y `verify30_4700.bmp`. Fijarse en los anuncios del lateral izquierdo.
+  Las capturas son del XFB de 608 × 448, antes de ampliarlo en la ventana.
+- Se reutilizan búferes de vértices, transformación y copias del EFB.
+  La cola recibe los vértices por intercambio. Se vectorizaron conversiones
+  de texturas y se ampliaron las operaciones del JIT de Gekko. El código
+  nativo devuelve la cantidad de instrucciones retiradas en cada salida.
+  Los otros usuarios del JIT siguen recibiendo el índice de salida por defecto.
+- Para medir la CPU y el dibujo en paralelo, el runner ya acepta
+  `--gc-dual-core --gx-profile-from 4601`. Los tiempos son inclusivos.
+  No sumar los tiempos del hilo de dibujo a los del productor. Los valores
+  de enqueue y drain incluyen la espera de espacio y de finalización.
+- Referencia intermedia en ventana con el filtro activo, `window30.log`.
+  La demo de Waluigi Stadium presentó 650 campos a 15,83 campos/s de media.
+  El percentil 95 fue 72,53 ms. El presupuesto para 30 es 33,33 ms por campo.
+  `verify30` y `fast30` coincidieron en las 21 capturas y 54 registros de
+  control, incluidos los contadores del juego y las esperas omitidas.
+
+- `profile30.log`, campos 4601–4850 con GX en dos hilos, antes de las
+  etiquetas de salida del JIT. De 15,51 s, run_cp ocupó 5,98 s, incluidas
+  4.000 copias del EFB en 3,49 s. Dentro de las copias, 3.750 lecturas de
+  textura ocuparon 2,76 s y 250 lecturas XFB, 0,16 s. Quedaron alrededor
+  de 38 ms por campo fuera de run_cp. Ese resto incluye CPU, planificación,
+  otros dispositivos y el propio runner. Fue una pasada instrumentada con
+  trabajo concurrente, no una medición aislada del tiempo de Gekko.
+- `tags30.log` y `verify30.log` coinciden en los 21 BMP por SHA-256 y 54
+  registros de control hasta el campo 5250. Las 13 suites Debug pasaron en
+  `teststags30.log`. En ventana, `finalwindow30.log` dio 15,79 campos/s con
+  otra prueba en segundo plano. No atribuir variaciones pequeñas al JIT.
+- `maptrial30.log`, experimento local retirado del código. Se alternaron
+  64 consultas, 4096 consultas y Map directo en orden ABCCBA, 15 lecturas
+  por turno, 41 grupos completos y 1230 lecturas por variante. Medias de
+  789, 741 y 763 µs por lectura. Percentil 95 de las medias por grupo de
+  889, 873 y 848 µs. Se dejó Map directo por su menor p95 en este ensayo
+  y porque evita la espera activa. Los 12 BMP periódicos coinciden con
+  `tags30`. Se repitieron y pasaron las dos suites GameCube y D3D11 tras
+  el cambio en `directtest30.log`.
+
+- **Resultado en ventana, sin otras pruebas en paralelo**, `directwindow30.log`.
+  El Release del lanzador y el binario probado tienen el mismo SHA-256.
+  Se presentaron 650 campos en 39,9565 s, **16,2677 campos/s** con filtrado
+  8×. Tramos 4601–4850, 4851–5100 y 5101–5250 a 15,93, 16,75 y 16,06.
+  Mediana 60,75 ms, p95 69,50 ms, p99 87,87 ms y máximo 125,84 ms.
+  **0 de 650** intervalos entraron en 33,33 ms. Los 30 fps estables siguen
+  pendientes. Es una sola pasada de la demo y se cuentan campos presentados,
+  no fotogramas progresivos. No se cambió la frecuencia de la consola.
+
+### Segunda ronda de rendimiento del 2026-12-16
+
+- El muestreo de `build/gc/gekko-speed/probe31.log` muestra once copias
+  consecutivas del mismo rectángulo de 2 × 2 a destinos distintos sin dibujo
+  intermedio. D3D11 reutiliza los píxeles, invalida al dibujar o borrar y
+  conserva las conversiones y escrituras de MEM1 por separado. En los campos
+  4601–4850 se pasó de 3750 a 1250 llamadas a Map de texturas, manteniendo
+  las 4000 copias solicitadas. `efbcache31.log` conserva las 12 capturas.
+- El JIT de Gekko ya no enfría un bloque por una interrupción inminente.
+  Compila hasta 64 instrucciones, agrupa los bucles de mantenimiento de caché
+  sin efectos sobre RAM y respeta el contador CTR, los privilegios y el plazo
+  del siguiente evento. En `chain31` coinciden 21 BMP y 54 registros de control
+  con `tags30`. Se añadieron rotaciones y comparación de orden al generador
+  x64 y se actualizó el intérprete de referencia de las pruebas aleatorias.
+- El despacho conserva el código corto en la misma línea de caché. Se
+  aceleraron las conversiones a doble precisión con verificación de los bits
+  originales. La ruta excepcional y el intérprete comparten la conversión
+  exacta de `common/float_bits.hpp`. En `widewindow32.log` se midieron
+  20,20 campos/s en 650 campos. Pasaron las 13 suites en `widefinal32fulltest.log`.
+- Las rutas I8 e IA8 procesan los bloques completos en paralelo. Los bordes
+  recortados siguen la ruta escalar. El índice de contenido se calcula por
+  palabras, manteniendo las comprobaciones de los bytes y la paleta. Las 21
+  imágenes y 54 registros de `tex32` coinciden con `tags30`.
+- D3D11 recuerda qué regiones de color y profundidad se pidieron entre dos
+  dibujos y puede preparar ambas antes de la primera lectura. De los campos
+  4851 a 5250, las llamadas a Map para texturas bajaron de 2000 a 1600.
+  El tiempo inclusivo de copia fue similar, 2,68 s y 2,71 s. Los 21 BMP y
+  54 registros de `gpu33` coinciden con `tags30`. En `gpuwindow33.log` la
+  ventana dio 21,36 campos/s y p95 de 54,03 ms. Son pasadas independientes.
+  Algunos ensayos de desarrollo compartieron equipo con otras pruebas.
+
+- `simd33` valida hasta ocho instrucciones con una máscara SIMD cuando
+  hay 32 bytes de RAM legibles. La comprobación escalar o variable cubre
+  los límites. `compact34` devuelve el prefijo ejecutado y una marca para
+  reconstruir PC y NPC en salidas secuenciales. `branch34` reutiliza el
+  registro de condición hasta que una operación puede cambiarlo y calcula
+  los saltos relativos desde el inicio del bloque. Al campo 4850, el JIT
+  ocupó respectivamente 46.628.053, 36.084.191 y 35.588.209 bytes de código.
+  Las tres versiones coinciden con las 21 capturas BMP de `tags30` y sus
+  54 registros de control. Pasaron 13/13 suites en `branch34fulltest.log`.
+- `branch34.log` sin ventana, campos 4601–4850, 22,41 campos/s. El tramo
+  instrumentado 4851–5250 tardó 17,51 s, 43,78 ms por campo. De ellos,
+  14,15 ms dentro de run_cp, incluidas lecturas EFB y XFB de 3,92 ms, y
+  29,62 ms fuera del procesamiento de comandos. No sumar a esos tiempos el
+  trabajo concurrente de transformación y dibujo.
+- **Medición aislada en ventana** con filtro 8×, mismos parámetros y demo,
+  `branchwindow34.log`, 650 campos presentados en 30,3861 s, **21,3913
+  campos/s**. Por tramos 20,99, 22,08 y 20,97. Mediana 46,12 ms, p95
+  54,31 ms, p99 70,37 ms, máximo 94,95 ms. Entraron 0/650 en 33,33 ms.
+  El SHA-256 del ejecutable coincide con el Release del lanzador local.
+  La reducción de código desde `gpuwindow33` apenas cambió la cadencia.
+  Falta recortar 13,41 ms de media y 20,98 ms en p95 para 30 estables.
+
+## Pendiente transversal solicitado el 2026-12-16
+
+- [ ] Revisar el código repetido en todo el emulador, incluidas las zonas
+  ajenas a los últimos cambios de GameCube. Empezar por el intérprete y el
+  JIT, las conversiones de píxeles, las rutas de dibujo y las utilidades
+  compartidas entre consolas. Identificar qué se ejecuta con frecuencia
+  y qué duplicaciones son intencionadas por diferencias de hardware.
+- [ ] Probar cada simplificación por separado. Comparar tiempos antes y
+  después con la misma escena, configuración y equipo. Verificar imágenes,
+  estado emulado y pruebas de las consolas afectadas. Documentar por separado
+  los beneficios de mantenimiento y las mejoras de rendimiento medidas.
+
+### GameCube, velocidad real y JIT de Gekko (2026-12-17)
+
+- La ventana y el informe de GameCube muestran campos/s y porcentaje de
+  velocidad. Cada paso avanza un campo NTSC de 1,001/60 s. Por tanto, 21
+  campos/s equivalen al 35 % del ritmo real y 30 al 50 %. El 100 % exige
+  unos 59,94 campos/s. Se mantienen el reloj, las interrupciones y el
+  filtro anisotrópico 8× del lanzador local.
+- En `build/gc/gekko-speed/`, `short35` permite encadenar bloques de una
+  y dos instrucciones. `quant36` usa las conversiones del intérprete para
+  psq con GQR1–7 si la transferencia completa cabe en RAM directa y la
+  escritura no toca la página de código. GQR0 conserva la ruta de flotantes.
+  Ambas versiones reproducen 21 BMP y 54 registros de `branch34` hasta el
+  campo 5250. Los registros comparados son 53 líneas de estadísticas de
+  campo y el contador de instrucciones de espera omitidas.
+- `ops37` añade rlwnm, subfc y neg sin OE, cntlzw y mfmsr con comprobación
+  de privilegio. Intérprete y JIT comparten la máscara de rotación.
+  En los campos 669–672 del vídeo, los perfiles `movie35/36/37.csv`
+  registraron 7.538.387, 1.610.901 y 1.030.900 instrucciones interpretadas.
+  La instrumentación y la actividad simultánea impiden usar esos tiempos
+  como medida de la carrera. Las cuatro pruebas nuevas pasaron con 84
+  aserciones. Las 13 suites Debug pasaron en `full37test.log`.
+- `ops37` reprodujo los 21 BMP por SHA-256, los 54 registros, los 20
+  contadores de espera por captura y las 5 líneas de estado final de CPU,
+  VI y DSP de `branch34`. Entre los campos 4601 y 5250 las instrucciones
+  interpretadas bajaron de 95.925.923 a 32.170.401, pero las llamadas
+  contadas por el JIT pasaron de 236.014.180 a 268.255.742. En los campos
+  4851–5250 el tiempo apenas cambió, de 43,78 a 43,68 ms por campo.
+  La segunda pasada coincidió con el calentamiento de la ventana. En el
+  hilo productor se midieron 15,17 ms dentro de run_cp, incluidos 7,02 ms
+  de copia del EFB y 4,33 ms de Map. Quedaron 28,51 ms fuera de run_cp.
+- Ventana con filtro 8× y doble núcleo, demo de Waluigi Stadium,
+  `--gc-benchmark 4600 650`. La referencia de hoy `basewindow35.log` dio
+  20,60 campos/s con compilación durante parte de la prueba. La referencia
+  aislada de ayer dio 21,39. En la primera pasada nueva `opswindow37.log`
+  se midieron 25,41 campos/s (42,39 %), tramos a 36,57, 22,41 y 19,77,
+  mediana de 44,07 ms, p95 de 51,94 ms y máximo de 195,05 ms.
+  Cumplieron 33,33 ms solo 150/650. No extrapolar el primer tramo.
+- La repetición en el mismo Release `repeatwindow37.log` no reprodujo el
+  pico. Dio 21,63 campos/s (36,08 %), tramos a 21,52, 21,84 y 21,46,
+  mediana de 45,38 ms, p95 de 54,24 ms, p99 de 71,20 ms y máximo de
+  90,08 ms. Entraron 0/650 en 33,33 ms. En ambas ventanas las demás
+  pruebas habían terminado antes del campo 4601. No hay evidencia de una
+  mejora sostenida en carrera. Para llegar a 30 faltan 12,91 ms de media
+  y 20,91 ms en p95 en la repetición. Próximo experimento sugerido:
+  medir el coste de despacho por bloque y los saltos entre pares de bloques
+  frecuentes en carrera, conservando la validación del código vivo y los
+  plazos de los eventos.
+
+### Enlaces entre bloques del JIT de Gekko (2026-12-17)
+
+- El perfil temporal `build/gc/gekko-speed/probe38.log` observó los primeros
+  18 millones de llamadas nativas muestreadas desde el campo 4601. De
+  16.155.309 transiciones dentro de cadenas, 13.777.618 repitieron el último
+  destino observado para el origen y 10.691.541 llegaron a bloques de hasta
+  ocho instrucciones. El predictor de la sonda usó un índice por dirección,
+  sujeto a colisiones. Los contadores de ciclos incluían instrumentación.
+  Se retiró la sonda del código.
+- Se descartó `link38`, que llamaba a una función para buscar el destino desde el epílogo x64
+  y saltaba desde cada bloque. En la carrera enlazó 226.880.081 bloques.
+  El runner midió 22,66 campos/s frente a 22,69 de `ops37`, con 42.489.788
+  bytes de código frente a 39.313.300. La prueba corta de vídeo alternada
+  en `runner37-link38-speed.txt` tampoco justificó ese coste. Fue concurrente
+  con el calentamiento del runner. El backend x64 compartido quedó como estaba.
+- `hot39` mantiene la ruta rápida en el bucle de Gekko. El destino anterior
+  sirve solo para precargar datos. Se comprueban la dirección real, los
+  bytes después de ejecutar el origen, los requisitos y los ciclos disponibles.
+  El bit 1 de la etiqueta impide entrar por el enlace en un bloque frío.
+  GQR0 se comprueba una vez por cadena. El contador `native links` de
+  `--dump-end` mide entradas por la ruta rápida, no instrucciones retiradas.
+  Entre los campos 4601 y 5250 hubo 230.830.898 entradas por esa ruta en
+  268.255.742 bloques contabilizados (86,05 %), con 39.313.300 bytes de código.
+- `link38` y `hot39` coinciden con `ops37` en 21 BMP por SHA-256, 54 registros
+  de control y 27 líneas adicionales de contadores y estado final. La
+  medición de `hot39` sin ventana (15,72 campos/s) coincidió con CTest y
+  otro calentamiento. No usarla para estimar el rendimiento aislado.
+  Pasaron las 13 suites Debug en `full39test.log`. Tras eliminar una
+  advertencia de código inalcanzable en modo de traza, se volvieron a
+  ejecutar las cuatro pruebas de enlaces (41 aserciones) y la suite GameCube.
+- En ventana, filtro 8× y doble núcleo, los campos 4601–5250 dieron 22,3051
+  campos/s en `hotwindow39.log` y 22,2150 en `finalwindow39.log`. En ambas
+  mediciones el resto de las pruebas había terminado antes del campo 4601.
+  La segunda se ejecutó sola desde el arranque con el Release del lanzador.
+  Por tramos dio 21,83, 22,90 y 21,78 campos/s. Velocidad real 37,06 %.
+  Mediana 44,75 ms, p95 52,15 ms, p99 60,17 ms y máximo 81,22 ms. Entraron
+  0/650 en 33,33 ms en cada pasada. Frente a `repeatwindow37.log` (21,6255)
+  la diferencia final fue +2,73 %. Son pocas pasadas y la primera corrida
+  anterior de 25,41 no se reprodujo. Faltan 11,68 ms de media y 18,82 ms
+  en p95 para 30 campos/s.
+
+### GameCube, operaciones por pares y lectura de vértices (2026-12-17)
+
+- El muestreo de la ventana anterior en `build/gc/gekko-speed/samples40.txt`
+  dio 1381 muestras del hilo productor. Hubo 238 en GekkoJit::execute y
+  279 sin símbolo. Se ve trabajo en los helpers de flotantes y en la lectura
+  de atributos de GX. El enlace de las pruebas se solapó con el muestreo.
+  No usar `profilewindow40.log` como referencia de rendimiento.
+- El JIT procesa el redondeo y los indicadores de ambos valores juntos para
+  la aritmética paired single y las operaciones fusionadas compatibles. Con
+  NI conserva el signo y convierte a cero antes de reducir a simple precisión.
+  Se mantiene la ruta exacta para empates de FMA, resultados no finitos y
+  redondeos dirigidos. El test nuevo compara los dos valores del registro de destino,
+  FPSCR y CR con el intérprete en 108 casos, con destino solapado y Rc.
+- En `comparison40.txt` la prueba temporal del bucle de siete operaciones
+  por pares y un salto alternó dos ejecutables Release en orden ABBA.
+  Se midieron 24.576.000 instrucciones por ronda. En modo normal bajó
+  de 353 a 310 ms y con NI de 521 a 332 ms. El runner `fp40` con este
+  único cambio dio 24,15 campos/s entre capturas 4600 y 5250. El perfil
+  de GX midió 14,84 ms por campo dentro de run_cp, incluidos 2,79 ms de
+  carga de vértices. Conservar separados los tiempos del hilo de dibujo.
+- GX calcula una vez por formato el tamaño de los atributos en memoria.
+  Los vectores de floats se leen por palabras sin exigir alineación, sin
+  escalar y sin tocar un cuarto componente en XYZ. La prueba aislada
+  de 7.680.000 vértices XYZ, normal y ST con índices de 16 bits bajó de
+  282 a 191 ms en `comparison41.txt`. Se retiraron ambas pruebas temporales.
+  Los porcentajes de los bucles aislados no se extrapolan a la carrera.
+- En una compilación incremental de Release, el test de lectura truncada
+  de ST terminó en SIGSEGV. También se reprodujo tras cambiar el manejo del
+  error. Tras el enlace completo con /LTCG y la prueba ampliada, se verificó
+  la dirección y el tipo de atributo al truncar ST, y la excepción al truncar
+  XYZ. No se aisló la causa del fallo de la versión intermedia. Pasaron las
+  215 pruebas de GameCube en Release (12.725 comprobaciones) y las 13 suites
+  en Debug. Tras separar las ramas escalar y por pares de FMA para evitar
+  código inalcanzable, se repitió GameCube en Debug. Ver `release41test.log`,
+  `full41test.log`, `fix41test.log` y `clean41build.log`.
+- Las pasadas sin ventana `fp40` y `gx41` de los campos 4601–5250 usaron
+  `--cpu-jit --gc-idle-skip --gc-dual-core --gc-anisotropic --trace 0` y
+  `--gx-profile-from 4601`. Hubo otras tareas durante el calentamiento,
+  ya terminadas al medir. En ambas coinciden con `hot39` los 21 BMP por
+  SHA-256, 54 líneas de control, 26 de estado y 21 de contadores JIT.
+  Con ambos cambios, `gx41` dio 24,86 campos/s y 40,22 ms por campo entre
+  capturas. La carga de vértices bajó de 2,79 a 2,37 ms y run_cp de 14,84
+  a 14,32 ms. De estos últimos, 6,26 ms corresponden a copias EFB, incluidos
+  3,74 ms de Map de texturas y XFB. Son tiempos inclusivos en dos pasadas
+  distintas. Quedaron unos 25,90 ms fuera de run_cp.
+- En ventana aislada con el filtro 8× y doble núcleo, misma demo de
+  Waluigi Stadium y `--gc-benchmark 4600 650`, `finalwindow41.log` dio
+  22,935 campos/s (38,26 %), frente a 22,215 (37,06 %) de `finalwindow39.log`.
+  El promedio mejoró un 3,24 % en esta pasada. Por tramos dio 22,65, 23,54
+  y 22,45. Media 43,60 ms, mediana 42,69 y p95 50,77. Empeoraron el p99
+  de 60,17 a 66,66 ms y el máximo de 81,22 a 91,58 ms. Entraron 0/650 en
+  33,33 ms. Faltan 10,27 ms de media y 17,44 ms en p95 para 30 campos/s.
+  SHA-256 del Release del lanzador verificado al iniciar la medición
+  `0466650AAEC4B66D22CC15E3066E51E58599A4D9856C017823B772C3D562A35E`.
+- La segunda pasada aislada del mismo binario, `repeatwindow41.log`, dio
+  23,0281 campos/s (38,42 %). Por tramos dio 21,77, 24,96 y 22,31. Mediana
+  42,95 ms, p95 51,39 ms, p99 63,30 ms y máximo 103,31 ms. Entraron 8/650
+  en 33,33 ms. Las dos pasadas juntas dieron 22,98 campos/s y 38,34 % de
+  velocidad, frente a 22,26 campos/s de las dos anteriores. El p99 empeoró
+  en ambas pasadas nuevas. Medir los campos lentos por separado. Faltan
+  10,18 ms de media para alcanzar la meta intermedia.
+
+### GameCube, saltos relativos, lecturas EFB y velocidad (2026-12-20)
+
+- Nueva meta simultánea de 80 % de velocidad y 30 imágenes por segundo
+  estables. Un campo NTSC dura 1,001/60 s de juego. Al 80 % se necesitan
+  47,95 campos/s, unos 20,85 ms por campo de media. Para los 30 fps se
+  comprueba además si pasan más de 33,33 ms entre cambios de imagen.
+  `--gc-benchmark` compara los píxeles del juego de presentaciones sucesivas
+  antes de la interfaz de depuración y cuenta el intervalo final sin cambios.
+  Mide los envíos a SDL. No mide el refresco físico del monitor.
+- El JIT de Gekko devuelve el desplazamiento relativo y el número de
+  instrucciones retiradas en la misma etiqueta de salida. Conserva la
+  dirección de retorno, la validación de código vivo, los límites de ciclos
+  y la ruta de PC dinámico para destinos indirectos. El generador x64
+  combina rango y alineación, usa directamente la dirección física de
+  32 bits y genera TEST para ciertas ramas y selecciones de bits. Se
+  empaquetan las dos mitades de psq_st con SSE2. Al expandir flotantes,
+  la ruta de conversión exacta preserva los registros volátiles solo al
+  llamar a la función auxiliar.
+- Las copias de texturas pueden tomar prestadas filas contiguas de la
+  instantánea de Direct3D 11 hasta la siguiente operación del backend.
+  Se conserva la copia por fila para recortes más estrechos. El codificador
+  usa SSE2 en A8, RG8 y RGB565 con pruebas de destinos y pasos desalineados.
+- En `build/gc/gekko-speed/` pasaron las 13 suites Debug de `full46test.log`
+  y las tres de Release de `wide46test.log` (JIT, GameCube y Direct3D 11).
+  `baseline42.log` con el ejecutable anterior dio 22,65 campos/s y 37,79 %
+  en la demo de Waluigi Stadium con doble núcleo, espera rápida, filtro 8×
+  y `--gc-benchmark 4600 650`. Mediana 43,48 ms, p95 55,10, p99 75,20
+  y máximo 93,44. Entraron 2/650 en 33,33 ms. Las 650 imágenes cambiaron
+  en la versión intermedia `branchwindow43`. Tanto esta última prueba
+  como `gx44` coincidieron con compilaciones y no sirven de referencia de
+  velocidad. En `guard42` y `gx44` coinciden los 21 BMP por SHA-256, 54
+  registros de control, 26 de estado y 21 de contadores JIT con `gx41`,
+  salvo el tamaño del código generado.
+- `delta45` (saltos relativos) y `wide46` (también conversión de flotantes)
+  repitieron esas cuatro comparaciones sin diferencias. El primer runner
+  coincidió con otras tareas en el calentamiento y midió 24,77 campos/s
+  en la carrera. El segundo se ejecutó solo y midió 25,53 campos/s
+  (42,59 %) entre las capturas 4600 y 5250 frente a los 24,86 de `gx41`.
+  En intervalos de 50 campos varió de 23,1 a 27,9. Código nativo final
+  de 35.924.882 bytes frente a 39.313.300, sin vaciados de caché.
+  Se mantuvieron los 230.830.898 enlaces de 268.255.742 bloques en el tramo.
+- En `wide46` la media fue 39,17 ms por campo sin ventana. El tiempo de
+  run_cp pasó de 14,32 a 13,64 ms. Dentro de run_cp, las copias EFB pasaron
+  de 6,26 a 5,58 ms, de los cuales 3,79 fueron esperas de Map. Fuera de
+  run_cp quedaron 25,53 ms frente a 25,90 en `gx41`. El perfil incluye
+  instrumentación y capturas periódicas. El tiempo del hilo de dibujo
+  se solapa con el del productor y no se suma a estos totales.
+- Dos ejecuciones aisladas en ventana del mismo Release del lanzador,
+  SHA-256 `9D168DBAB903CE4E4705E1F61A5344C8CFB2948F6630A42BB9EF1D839ACC3B99`.
+  `finalwindow46.log` dio 23,46 imágenes/s y 39,14 % en 27,7088 s.
+  Tramos de 22,70, 24,47 y 23,15. Mediana 41,99 ms, p95 51,58, p99
+  61,16 y máximo 84,95. Entró 1/650 en 33,33 ms. `repeatwindow46.log`
+  dio 23,74 imágenes/s y 39,60 % en 27,3845 s. Tramos de 23,07, 24,85
+  y 23,13. Mediana 41,98 ms, p95 51,51, p99 66,06 y máximo 87,86.
+  Entraron 22/650. En las dos pasadas cambiaron las 1.300 imágenes.
+  Resultado conjunto de 23,60 imágenes/s y 39,37 % de velocidad en
+  55,0933 s, un 4,16 % más de campos/s que en `baseline42` y un 2,68 %
+  más que en las dos pasadas de la versión 41. Solo 23/1.300 en plazo.
+  La media de 42,38 ms debe bajar un 50,8 % para el 80 % de velocidad.
+  No se alcanzó ninguno de los dos objetivos.
+
+### GameCube, despachador nativo y caché de registros (2026-12-20)
+
+- En Windows x64 los bloques de Gekko pueden compartir una entrada de
+  AsmJit. Los saltos pasan por una cola común en código nativo que
+  valida el destino efectivo, sus bytes, sus requisitos y el presupuesto
+  de ciclos. Se vuelve a C++ con la etiqueta de la última salida sin
+  consumir. Se conserva la ruta anterior cuando falta el despachador.
+  La dirección del último bloque se usa solo para precargar datos.
+  N64 sigue usando el convenio de llamadas original.
+- LR permanece en R12D durante la cadena. Ninguna función auxiliar
+  actual lee o escribe LR. Si se añade una que lo haga habrá que
+  sincronizarlo antes y después de la llamada. Los registros enteros
+  modificados se escriben antes de accesos con comprobaciones, saltos
+  y fin de bloque. La comprobación de instrucciones usa AVX2 si está
+  disponible y SSE2 en los demás equipos x64. Una comparación de 256
+  bits cubre ocho palabras de Gekko en un solo hilo.
+- En `build/gc/gekko-speed/` las variantes `thread47rel`, `cache48` y
+  `avx49` coincidieron con `wide46` en 21 BMP, 54 registros de control,
+  26 de estado y 21 de contadores de JIT, salvo el tamaño del código.
+  La herramienta Rust `tools/gc_run_diff` comparó los 53 registros de
+  campo y los 21 BMP. Su ejemplo nuevo `jit_range` mide el tramo entre
+  las capturas 4600 y 5250. Pasaron las 8 pruebas de CLI y las 2 del
+  ejemplo en `rust48tests.log`.
+- En las tres variantes hubo 230.825.383 enlaces sin volver a C++ de
+  un total de 230.830.898 enlaces rápidos en 268.255.742 bloques.
+  Cubren el 86,05 % de los bloques. Sin ventana se midieron 25,43,
+  25,15 y 25,26 campos/s respectivamente frente a 25,53 en `wide46`.
+  El tiempo fuera de run_cp fue 25,40, 25,49 y 25,26 ms por campo
+  frente a 25,53. La última prueba coincidió con Debug limitado a
+  un procesador lógico. Estas diferencias no demuestran una mejora
+  sostenida. El código generado bajó de 35.924.882 a 35.319.512 bytes.
+- En `full49test.log` pasaron 12 de las 13 suites. Al compartir un solo
+  procesador lógico con otras tres, ezy_n64_threaded_tests superó los
+  120 s. En `retry49test.log` pasó sola en 24,87 s con el mismo límite.
+  En esta máquina usar pruebas en serie y prioridad baja.
+- `low49test.log` pasó JIT y GameCube en Release. En `window49.log`
+  el ejecutable del lanzador, SHA-256
+  `72A9F03B01F739D4CC227DA3FEF1D2C632792223DCA066F112F8279D23B726F4`,
+  se midió a prioridad inferior a la normal, sin compilaciones ni pruebas
+  simultáneas, en Waluigi Stadium con filtro 8×, doble núcleo, espera
+  rápida y `--gc-benchmark 4600 650`. Las 650 imágenes cambiaron en
+  27,0032 s. Media de 24,07 imágenes/s y 40,16 % de velocidad, frente
+  a 23,60 y 39,37 % en las dos pasadas de la versión 46. Tramos de
+  23,51, 24,97 y 23,59. Media de 41,54 ms, mediana 41,04, p95 49,55,
+  p99 58,64 y máximo 84,14. Entró 1/650 en 33,33 ms. Solo se midió
+  una carrera en ventana en esta versión. No atribuir la diferencia
+  a un cambio concreto ni considerarla ganancia estable.
+
+### GameCube, enlaces, páginas de código y FIFO (2026-12-21)
+
+- El JIT x64 prepara la entrada de despacho de los saltos estáticos. Valida
+  dirección, modo, requisitos, ciclos y generación de página antes de saltar.
+  Con seguimiento activo, toda ruta que escriba MEM1 debe avisar a Mem1Writes
+  o actualizar las generaciones desde el código nativo. Al inicio del campo
+  se renueva la validación por posibles cambios externos al span. El JIT
+  independiente sigue comparando bytes. La salida de un acceso fuera de
+  RAM puede agrupar stb/stw al puerto de GX hasta antes de completar 32 bytes.
+- En build/gc/gekko-speed/phase123/run.log, campos 4601–5250, se contaron
+  60.370.232 enlaces por la ruta estática y 17.129.014 escrituras parciales.
+  Pasos fuera del JIT y de las esperas omitidas de 32.170.401 a 14.801.893.
+  Código de 35.319.512 a 39.314.656 bytes, sin vaciar la caché. Con perfil
+  GX, 26,22 campos/s frente a 25,26 de avx49. Coincidieron los 53 registros,
+  los 21 BMP y las cinco líneas de estado final. Tras fallos en GameCube y
+  N64 con enlace incremental, pasaron las 13 suites principales en Release
+  con enlace completo /LTCG. Ver phase123full.log y phase123tests.log.
+- En ventana, doble núcleo, filtro 8×, espera rápida y --gc-benchmark 4600 650,
+  research49-dual.log midió 24,75 campos/s y research49-single.log 20,69
+  sin doble núcleo. Con las tres fases, phase123-repeat-dual.log midió 26,05
+  campos/s (43,45 %), media 38,39 ms, p95 43,59, p99 46,75 y máximo 63,13.
+  Tramos de 26,63, 26,41 y 24,58. Cambiaron 650/650 imágenes y 4/650
+  entraron en 33,33 ms. Se detectó un mando Xbox en esta pasada. Se excluyó
+  la ventana cerrada durante el calentamiento. Una pasada completa por
+  configuración, +5,24 % frente al doble núcleo anterior. Repetir para
+  estimar variación. SHA-256 de ezyemu.exe tras el enlace completo
+  60FCBC16C249A71F93566D20D2ED44A815FF1E1D9B4954EC6BE138A78606835A.
+
+### GameCube · Fase 4 del JIT, 2026-12-21
+
+- Se compilaron directamente las escrituras stfs y psq_st de flotantes
+  en MEM1 y se evitó marcar dos veces una página para la misma escritura.
+  En el bucle aislado bajó el tiempo por escritura entre 44,0 y 49,8 %.
+- En ventana A–B–B–A, 24,48 → 24,61 campos/s (+0,54 %). La variación
+  entre pasadas fue mayor que el cambio. En B solo 36 de 1300 imágenes
+  cumplieron 33,33 ms. El código generado creció un 7,1 % sin vaciados.
+  Pasaron las 13 suites principales y coincidieron 53 filas y 21 BMP.
+  Ver docs/performance/2026-12-21-gamecube-waluigi.md y los archivos
+  de build/gc/gekko-speed/phase4/. Falta confirmar la ganancia global.
+
+### GameCube · Fase 5, copias asíncronas (2026-12-21)
+
+- `--gc-async-copies` (desactivada por defecto) deja las copias EFB/XFB en la
+  GPU hasta que algo accede a sus páginas de MEM1. Coincide con la fase 4 en
+  21 BMP, contadores y estado final. Pasaron las 13 suites en Release.
+- En ventana A–B–B–A: 20,73 / 24,95 / 23,36 / 24,52 campos/s. A1 y A2 difieren
+  más que A y B, así que la mejora no está confirmada. Los datos del juego que
+  comparten página con las copias obligan a leer 14.443 de 19.635. Falta
+  evitar proteger esas páginas compartidas. Ver el informe de rendimiento y
+  build/gc/gekko-speed/phase5/.
+
+- 2026-12-22: segunda versión, sin proteger las páginas que las copias
+  grandes comparten con datos del juego. En ventana A–B–B–A, 26,00 → 29,17
+  campos/s (+12,2 %, 48,7 % de velocidad), p99 y máximos mejores en las dos
+  pasadas. Mismos BMP, contadores y estado final que la fase 4. Límite: los
+  bordes de esas copias pueden leerse antiguos hasta dos fines de campo.
+  Probar otros circuitos y una carrera jugada antes de activarla por defecto.
+- El LTCG incremental volvió a compilar mal ezy_gc_tests. Borrar los .iobj y
+  .ipdb de Release y enlazar con _LINK_=/LTCG antes de medir.
+
+### GameCube · Fases 6 y 7 (2026-12-22)
+
+- Fase 6: bucles especializados para los formatos de vértice habituales.
+  load_vertices 2,45 → 2,21 ms por campo, resultado idéntico a la fase 4.
+- Fase 7: los tirones de la carrera eran sobre todo shaders nuevos. Caché en
+  disco (--gc-shader-cache, activa por defecto). p99 de 49 a 44 ms y máximo
+  de 75 a 49–60 ms. La primera aparición de cada efecto aún da un tirón.
+- --gc-field-log reparte el tiempo de cada campo. Usarlo antes de optimizar.
+- En ventana, 28,74 campos/s (48 %). Siguiente: convertir el XFB en la GPU
+  (2,7 ms), las esperas de las copias de 2×2 (2,45 ms) y las cadenas JIT.
+  Compilar los shaders en paralelo suavizaría la primera pasada.
+
+### GameCube · Fase 8, meta del 80 % alcanzada en la demo (2026-12-23)
+
+- Waluigi Stadium en ventana, F–H–H–F: de 29 a 52,4 y 52,8 campos/s (87–88 %
+  de velocidad), con 649 y 650 de 650 imágenes en 33,33 ms o menos. Requiere
+  `--cpu-jit --gc-dual-core --gc-anisotropic --gc-async-copies`.
+- Imagen final en la GPU, enlaces directos entre bloques JIT, coma flotante y
+  FIFO en línea, código frío aparte y copias/borrados/texturas en la cola de
+  dibujo. Mismas 21 capturas, contadores y estado final que la fase 6.
+- Solo está medida esta demo. Las copias asíncronas siguen desactivadas por
+  defecto hasta probar otros circuitos y una carrera jugada con mando.
+- El vídeo de introducción (campos 600–3300) sigue lento, a unos 17–18
+  campos/s (56 ms de CPU por campo). No se ha perfilado.
+
+### GameCube · Fase 9, velocidad completa en las carreras (2026-12-23)
+
+- En ventana: Waluigi Stadium 99,8 y 99,7 % (1300 de 1300 imágenes a tiempo),
+  segunda carrera de la demostración 99,2 %, pantalla partida 96,5–97,9 %,
+  introducción 85 % (antes ~28 %). Mismas opciones que en la fase 8.
+- Un hilo interpreta los comandos gráficos, dos preparan los vértices y otro
+  dibuja. JIT con caché bloqueada, ráfagas del FIFO, dcbz, divisiones, mtmsr y
+  la llamada al sistema del SDK. Mismas 39 capturas y contadores que antes.
+- El usuario jugó con la fase 8 y le fue «muy bien», sin decir en qué circuito.
+- Medir sin otros programas pesados abiertos: la aplicación de Claude y el
+  navegador llegaron a usar casi 3 de los 4 núcleos y falseaban las cifras.
+  No bajar la prioridad del emulador al medir.
+
+## Pendientes al retomar GameCube
+
+1. Una carrera larga jugada con mando y otros circuitos, vigilando parpadeos
+   o texturas erróneas. Si va bien, activar por defecto `--cpu-jit`,
+   `--gc-dual-core`, `--gc-anisotropic` y `--gc-async-copies`.
+   Medir con `--gc-benchmark 4600 1300` (7200 la segunda carrera, 10000 la
+   pantalla partida) y repartir el tiempo con `--gc-field-log`.
+2. Margen para la pantalla partida y la introducción. Lo que más pesa es el
+   código JIT del juego: mantener los registros de coma flotante en XMM entre
+   operaciones y fundir comparación y salto son los siguientes candidatos.
+3. Tarjeta de memoria.
+4. Repetir la vuelta de contrarreloj con un mando físico y comprobar Start,
+   A/B y el stick izquierdo mediante SDL.
+
+- 2026-12-23 — El usuario jugó MKDD en la ventana con el mando Xbox One y las
+  cuatro opciones (`--cpu-jit --gc-dual-core --gc-anisotropic --gc-async-copies`):
+  informa de 60 campos/s estables, 100 % de velocidad y buena imagen. El
+  emulador cerró con código 0. No consta qué circuito ni cuánto duró, y no se
+  probó F5. Siguiente: decidir si las cuatro opciones pasan a estar activas
+  por defecto.
+- 2026-12-23 — Primera prueba con otro juego: Spider-Man 2 USA (`GK2E52`).
+  ezyemu lo abre y se detiene a las 10.313.881 instrucciones, sin imagen:
+  `mtspr` a SDR1 (SPR 25) en 0x802CE150. Falta, por orden:
+  1. Memoria virtual del Gekko: SDR1, tablas de páginas, `tlbie` (7 en el
+     ejecutable) y excepciones DSI/ISI de página. Hoy solo hay BAT, y el JIT
+     accede a memoria suponiendo los BAT del SDK.
+  2. Microcódigo de audio AX: el juego enlaza AX del SDK, y `Dsp` solo acepta
+     el CRC del microcódigo de MKDD (`BusError` con cualquier otro).
+  Después de eso no se sabe qué más pedirá (vídeos H4M, funciones de GX).
+
+### GameCube · Fase 10, un emulador de la consola y no de un juego (2026-12-23)
+
+El usuario pide que funcione cualquier juego de GameCube que descargue. Desde
+ahora cada pieza se programa para toda la consola. Spider-Man 2 USA pasó de
+detenerse sin imagen a jugarse: vídeos, menús, ciudad y capítulo 1.
+
+- **Memoria virtual del Gekko:** SDR1, segmentos, tabla de páginas con bits R
+  y C, protección y TLB de 64 conjuntos y 2 vías (`Gekko::page_lookup`).
+- **Sonido AX** (`dsp_ax.*`): el microcódigo del SDK, mezclado en C++ (7 CRC).
+  Lo que reproduce la DMA del AI sale ya por los altavoces en ezyemu. Usa una
+  interpolación cúbica en lugar de la tabla de la ROM del DSP y no aplica el
+  retardo entre oídos (ITD).
+- **Modo tolerante** (`Omissions`): en ezyemu siempre, en el runner con
+  `--tolerant`. Un efecto o registro sin modelar se salta y se anota en
+  stderr. Sin él se detiene, como necesitan las pruebas.
+- **Líneas y puntos** (`gx::widen`) y rangos de profundidad de más de 2^24.
+- **JIT:** cualquier redondeo de FPSCR (Spider-Man 2 trunca: `RN=1`), accesos
+  por páginas u otros BAT sin salir (`Context::far_ram`), GQR1–7, `mtcrf` y
+  `mcrf`. La carga de la ciudad bajó de 152 a 27 ms por campo.
+- Runner: `--wav`, `--press campo:botones[:campos]`, `--tolerant`. **No medir
+  con `--trace` mayor que 0: desactiva los enlaces entre bloques** (de 7 a 76 ms).
+
+Velocidad sin ventana de Spider-Man 2: título 2,5 ms por campo, vídeos 7,
+ciudad 23–29 (el 100 % son 16,7). En la ciudad, 12,4 ms son código JIT y 9,2
+una espera al hilo de gráficos en la escritura de CP_CTRL (0x80387430), que el
+juego hace una vez por campo para mover su punto de parada del FIFO.
+
+Pendientes, por orden sugerido:
+1. **Sonido de MKDD y de los juegos de Nintendo EAD:** `dsp_zelda` contesta
+   los mensajes pero no mezcla, y solo acepta el CRC de MKDD. Faltan Wind
+   Waker, Twilight Princess, Sunshine, Luigi's Mansion y Pikmin (CRC en
+   UCodes.cpp de Dolphin). **MKDD sigue sin sonido.**
+2. Quitar la espera de CP_CTRL y las copias EFB que Spider-Man 2 lee de vuelta
+   (13.601 de 16.758 escritas a MEM1).
+3. Tarjeta de memoria (Spider-Man 2 avisa de que no hay) y, con ella, el
+   microcódigo CARD.
+4. Lo que hoy se salta: z freeze, ajuste de rango de la niebla, formatos EFB
+   Z24, emboss, binormales, texturas precargadas en TMEM, acceso de la CPU al
+   EFB, bounding box. PAL, 240p, progresivo y audio en streaming (DTK).
+5. Probar más juegos: el usuario los guarda en `E:\Rom nintendo\gamecube`.
+
+### GameCube · Fase 11, tres juegos más probados por el usuario (2026-12-23)
+
+Lo que dijo el usuario tras jugar: Spider-Man 2 va a 25–28 campos/s (40 %) en
+la ciudad, menos que lo medido sin ventana; Mario Sunshine va bien de
+velocidad (28 minutos sin fallos) pero con poco detalle; Dave Mirra BMX 2 se
+detuvo en el parque y bajaba de 100 a 40 % en algunas zonas.
+
+- **Sunshine arranca:** protocolo de las otras versiones del microcódigo de
+  Nintendo (`dsp_zelda`, 8 CRC, sin mezclar aún) y una tipografía propia en
+  lugar de la de la BIOS (`ipl_font`). Las versiones «light» (Luigi's Mansion,
+  Pikmin, Animal Crossing), Wind Waker y Twilight Princess solo tienen pruebas
+  unitarias.
+- **Parada de Dave Mirra:** al desbordarse una lista escrita por la tubería, el
+  puntero del PI (0x14) tiene que leer con el bit 26 puesto; el juego
+  descarta entonces la lista. Dolphin tampoco lo hace.
+- **Cuelgue y caída intermitentes** (desde la fase 9): con la cola de dibujo
+  llena, una tanda podía prepararse dos veces. `DrawQueue::next_raw_` ya no se
+  queda atrás. Además `read_copy`, `read_back` y `read_xfb` usaban el contexto
+  de D3D11 fuera del hilo de dibujo.
+- **Bajones de Dave Mirra:** unas 7.400 listas diminutas por campo sin cambiar
+  de estado. `State::version()`, estado compartido y tandas unidas: de 25–31 a
+  10–16 ms por campo en el parque.
+- **Resolución:** `--gc-scale N` (1 a 4; incluye `--gc-async-copies`). Con 3, lo
+  que lee el juego es igual que a 1×. Mario Kart en ventana: 99,2 % a 1× y a 3×.
+  Los vídeos grabados del juego no mejoran.
+- **F11** o `--full-screen`: solo la imagen. Esc sale primero de ahí.
+- Para cazar fallos entre hilos: `phase10/diagbuild.sh` (vuelca pilas y cola al
+  caer o colgarse) y `stress.sh`, tres partidas a la vez.
+
+Siguen los pendientes de la fase 10. Sunshine pide además contadores de
+píxeles del PE (0x18–0x2E) y leer el EFB desde la CPU; hoy leen 0.
+
+### GameCube · Fase 12, el sonido de Nintendo (2026-12-23)
+
+El usuario jugó Dave Mirra BMX 2 a 3×: «se mira súper mejor». Pidió el sonido
+de Mario Kart y Sunshine.
+
+- **`dsp_zelda_mixer`**: mezcla las voces del microcódigo «Zelda» (AFC, PCM,
+  ondas, flujos de MEM1, filtros, rampas, posición y cuatro reverberaciones)
+  a medida que la CPU las sincroniza. Mario Kart suena en menús y carrera;
+  Sunshine, hasta la parte jugable. En ventana, carrera a 3×: 100 %.
+- Diferencias a propósito con Dolphin: lo que suena detrás no se pierde (allí
+  se descarta) y el eco trasero usa los coeficientes con signo de Pro Logic II.
+- Sin hacer: el filtro FIR variable y los filtros por campo de Twilight
+  Princess. Wind Waker, Twilight Princess, Pikmin y Luigi's Mansion solo
+  tienen pruebas unitarias.
+- **Un juego puede reiniciarse a sí mismo** (Dave Mirra al elegir «Exit to
+  main menu»). Lee del disco el final del apploader, lo ejecuta en 0x81300000
+  y este borra su propia memoria con `dcbz` antes de saltar al juego: en la
+  consola el bucle sigue en la caché de instrucciones. `Gekko::
+  keep_fetched_line` guarda las líneas cercanas al PC que se borran así, y una
+  instrucción de ceros se busca ahí. Con las mismas pulsaciones, antes paraba
+  en 0x81300598; ahora vuelve al menú y entra otra vez al parque
+  (`phase10/quit.sh`).
+- **Opciones rápidas por defecto en GameCube** (lo pidió el usuario): basta
+  `ezyemu juego.iso`. Equivale a `--cpu-jit --gc-dual-core --gc-idle-skip
+  --gc-anisotropic --gc-async-copies --gc-scale 3`; cada una se apaga con su
+  `--no-…`. En N64, `--cpu-jit` sigue apagado. Si el PC no admite una, avisa y
+  sigue sin ella. El runner no cambia: allí hay que nombrarlas. El vídeo de
+  introducción de Mario Kart va al 80 % en ventana (la carrera, al 100 %).
+
+### GameCube · Fase 13, la tarjeta de memoria (2026-12-23)
+
+- **Ranura A** (`memory_card`, `exi`): tarjeta de 251 bloques con sus órdenes,
+  tiempos e interrupciones; el identificador va en la SRAM, así los juegos no
+  piden desbloquearla ni formatearla. La ranura B sigue vacía.
+- **Archivo por juego** (`card_file`): `<disco>.card.raw` junto al `.iso`, en el
+  formato «raw» de Dolphin. Se escribe un segundo después de que el juego
+  termine de guardar, y al cerrar; se sustituye entero, y lo que había al
+  empezar queda en `.bak`. `--gc-card <archivo|off>` en ezyemu, `--card` en el
+  runner. Con `--gc-benchmark` no hay tarjeta.
+- Probado: Mario Kart y Dave Mirra guardan y, en otro arranque, recuperan;
+  Sunshine crea su archivo, también en la ventana. Spider-Man 2 la acepta,
+  pero no se ha guardado con él. Sin probar: F5 con partida guardada.
+- **Pendiente, diseño de la interfaz:** el usuario quiere una pantalla de inicio
+  con biblioteca y elección de consola, diseñada en Stitch y en un worktree
+  aparte. La sesión espera a que confíe en el repositorio en la app.
+- **Pendiente, Mario Sunshine va lento en Ciudad Delfino** (lo vio el usuario el
+  2026-12-23, en ventana, con las opciones por defecto): bajón grande de
+  velocidad al llegar a la ciudad. Pidió dejarlo para luego. Sin medir aún:
+  empezar por reproducirlo con el runner y ver qué lo frena. En esa partida
+  el juego leyó los contadores de píxeles del PE (0x18–0x2E) y el EFB desde
+  la CPU, que siguen sin modelar; no se sabe si tiene relación.
+- Mejoras aplazadas por el usuario ese día: esas dos funciones gráficas.
+- **Dave Mirra BMX 2:** el usuario dice que iba bien de velocidad. No guardó
+  partida ni dijo si salió al menú. Al arrancar iba al 76–83 % en ventana.
+- **Pendiente, Spider-Man 2** (lento en la ciudad) y detalles gráficos de los
+  cuatro juegos de GameCube. El usuario los deja para luego.
+
+#### Juegos de prueba propuestos al usuario (2026-12-23)
+
+Los consigue él; discos de GameCube en versión USA. En negrita, por dónde empezar.
+
+- **GameCube:** **Wind Waker**, **Super Smash Bros. Melee**, **Luigi's Mansion**,
+  Metroid Prime, Twilight Princess, F-Zero GX, Resident Evil 4, Animal
+  Crossing, Paper Mario: The Thousand-Year Door, Sonic Adventure 2: Battle.
+- **GBA:** **Pokémon Emerald**, **The Minish Cap**, **Mario Kart: Super
+  Circuit**, Metroid Fusion, Golden Sun, Super Mario Advance 4, Castlevania:
+  Aria of Sorrow, Advance Wars, Kirby: Nightmare in Dream Land, V-Rally 3.
+- **N64:** **Super Mario 64**, **Star Fox 64**, **Ocarina of Time**, GoldenEye
+  007, Banjo-Kazooie, F-Zero X, Super Smash Bros., Paper Mario, Donkey Kong
+  64, Wave Race 64.
+- N64 ya guarda en SRAM, FlashRAM, EEPROM de 4 y 16 Kbit y Controller Pak
+  (2026-12-24). Siguen faltando las texturas YUV y el Rumble Pak.
+
+### 2026-12-24 (madrugada) — Guardado de N64 y prueba de 12 juegos
+
+El usuario se fue a dormir y dejó 4 juegos de GBA, 5 de N64 y 3 de GameCube. Los
+zip se extrajeron junto a los originales, cada uno en su carpeta (los de GameCube
+eran 7z con nombre `.zip`). Ningún juego se probó a mano: todo con pulsaciones
+automáticas de los runners (`--press`, y `--save`/`--saves`/`--card`).
+
+**Hecho (rama `gc/indirect`):**
+- **N64, guardado:** `cart_save.*` (SRAM, FlashRAM) y `pif.*` (EEPROM de 16 Kbit,
+  Controller Pak, desafío del CIC 6105). El tipo sale del ID del cartucho.
+  Archivos junto a la ROM: `.eep`, `.sra`, `.fla`, `.mpk`.
+- **N64, arranque del CIC 6105:** Ocarina of Time y Donkey Kong 64 no arrancaban.
+  Faltaban el código del IPL2 en IMEM, dos registros y el tiempo de leer el
+  semáforo desde el RSP.
+- **N64, comparar denormales** ya no lanza excepción (Donkey Kong 64 se paraba al
+  entrar al menú). n64-systemtest pasa de 737 a **449 fallos** de 3721.
+- **N64, gráficos:** texturas RGBA32, rectángulos girados, «color on coverage»
+  (la línea diagonal de Mario 64), imágenes de 8 bits, rectángulos con
+  profundidad.
+- **N64, velocidad:** el JIT de CPU ejecuta código que pasa por la TLB (GoldenEye:
+  arranque 8 → 40 campos/s, jugando 5 → 15) y no recompila si solo cambian datos
+  de la misma página (Ocarina, 35 → 46). `--cpu-jit` queda activado por defecto.
+- **GB y GBA con mando** (antes solo teclado).
+- **GameCube:** modos analógicos del mando 0-7 (Luigi's Mansion no arrancaba),
+  ajuste de rango de la niebla (Twilight Princess dejaba dibujos fuera) y
+  coordenadas de relieve o emboss (Luigi's Mansion).
+
+**Resultado de cada juego:**
+| Juego | Hasta dónde llegó | Velocidad |
+|---|---|---|
+| Minish Cap, Metroid Fusion, Pokémon Emerald, Ultra Violet | intro y primeros minutos | 2x o más sin ventana |
+| Super Mario 64 | castillo | ~45-58 campos/s de 60 |
+| Star Fox 64 | intro de Corneria | ~45 |
+| Ocarina of Time | nombre, partida e inicio de la historia | ~35-50 |
+| Donkey Kong 64 | menú e intro | ~25-50 |
+| GoldenEye 007 | primera misión | ~10-15 |
+| Luigi's Mansion | paseando por la mansión | 100-160 % a 3x |
+| Smash Bros. Melee | combate completo | 110-140 % a 3x (54-90 % los primeros 10 s, al crear shaders) |
+| Twilight Princess | Link en Ordon, menús, partida creada | 110-140 % a 3x |
+
+Comprobado: Release 255/255, Debug 13/13 y las
+20 imágenes de la carrera de Mario Kart Double Dash idénticas.
+
+**Pendiente:**
+- [ ] **N64 más rápido:** es lo que más se nota. GoldenEye va al 20-25 %. El tiempo
+      se va en el RSP interpretado y en esperar al RDP por software; el camino es
+      HLE de F3D/F3DEX2 o un RDP en la GPU. El JIT del RSP apenas cambia nada.
+- [ ] N64: puntos de color en bordes (horizonte de Ocarina, borde de Mario 64).
+- [ ] Spider-Man (N64) se ve oscuro en textos y escenas; ya era así antes de hoy.
+- [ ] GameCube: lectura del EFB por la CPU (brillo del sol en Twilight Princess).
+- [ ] Que el usuario pruebe con su mando los 12 juegos, sobre todo sonido.
+
+### 2026-12-24 — Interfaz unida, portadas reales e icono
+
+- **Interfaz** (inicio, biblioteca, buscar, ajustes, pausa, partidas) unida a
+  `gc/indirect`. `ezyemu` sin argumentos la abre.
+- **Portadas reales** (`cover_art`): se bajan solas de `libretro-thumbnails` por el
+  nombre del archivo y quedan en `%APPDATA%/ezyemu/covers`. Se apaga en Ajustes >
+  General. De los 19 juegos del usuario llegaron 18; Ultra Violet (hack) no está.
+  Cada caja conserva su forma. Diseño: `docs/superpowers/specs/2026-12-24-covers-and-icon-design.md`.
+- **Icono** del programa, la ventana y la barra: `tools/make_icon.py` lo dibuja.
+- **N64:** una lista nueva del RDP espera a que acabe la que se está leyendo
+  (Donkey Kong 64). Con prueba; falta volver a jugarlo.
+- Comprobado: Release 255/255; Debug 13/13 antes de las portadas y las pruebas de
+  la interfaz después. Portadas vistas en la ventana real con sus juegos.
+- [ ] Que el usuario use la interfaz con su mando y abra juegos desde ella.
+
+#### Para retomar desde otra app u otra PC (2026-12-24)
+
+- La rama de trabajo es **`gc/indirect`**, no `main` (va muy por detrás).
+  `git switch gc/indirect && git pull`. `claude/ui-library-40010b` ya está unida.
+- **No están en Git** y hay que copiarlos aparte: los juegos (`E:\Rom nintendo`) con
+  sus partidas al lado (`.sav`, `.eep`, `.sra`, `.fla`, `.mpk`, `.ssN`, `.card.raw`), las ROM
+  de prueba (`roms/`, `testdata/`) y los ajustes (`%APPDATA%/ezyemu`). La carpeta `build/`
+  no se copia: se compila de nuevo en cada PC.
+- `ezyemu.exe` necesita Windows x64 y Visual C++ Redistributable 2015-2022 (x64);
+  para GameCube, una gráfica con Direct3D 11.
+- Las velocidades anotadas son de un i7-4790 con una RX 570 y 16 GB.
+- **Release:** antes de fiarse de pruebas o medidas, borrar los `.iobj` y `.ipdb` y compilar
+  con `_LINK_=/LTCG` (en Git Bash, `-LTCG`): el enlace incremental ha dado binarios malos.
+- Probar la interfaz escribe en los ajustes reales del usuario
+  (`%APPDATA%/ezyemu/interface.txt`): dejarlos como estaban.

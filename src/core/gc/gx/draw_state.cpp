@@ -144,8 +144,33 @@ BlendState blend_state(const State& state) {
 
 }  // namespace
 
+void stretch_depth(const DrawState& draw, std::span<ClipVertex> vertices) {
+    if (draw.depth_scale == 1 && draw.depth_offset == 0) return;
+    for (auto& v : vertices) v.pos[2] = draw.depth_scale * v.pos[2] + draw.depth_offset * v.pos[3];
+}
+
+LineStyle line_style(const State& state) {
+    static constexpr std::array<float, 8> kGrowth = {0, 1.0f / 16, 1.0f / 8, 1.0f / 4, 1.0f / 2, 1, 1, 1};
+    const std::uint32_t size = state.bp(0x22);
+    LineStyle style;
+    style.line.pixels = static_cast<float>(size & 0xFF) / 6.0f;
+    style.point.pixels = static_cast<float>(size >> 8 & 0xFF) / 6.0f;
+    style.line.texture = kGrowth[size >> 16 & 7];
+    style.point.texture = kGrowth[size >> 19 & 7];
+    for (unsigned i = 0; i < 8; ++i) {
+        const std::uint32_t s = state.bp(static_cast<std::uint8_t>(0x30 + 2 * i));
+        style.line.coordinates = static_cast<std::uint8_t>(style.line.coordinates | (s >> 18 & 1) << i);
+        style.point.coordinates = static_cast<std::uint8_t>(style.point.coordinates | (s >> 19 & 1) << i);
+    }
+    const Viewport vp = state.viewport();
+    style.width = std::max(1.0f, std::abs(2.0f * vp.wd));
+    style.height = std::max(1.0f, std::abs(2.0f * vp.ht));
+    return style;
+}
+
 DrawState draw_state(const State& state) {
     DrawState d;
+    d.lines = line_style(state);
     const Viewport vp = state.viewport();
 
     // Scissor (ScissorResult and Best()).
@@ -213,14 +238,21 @@ DrawState draw_state(const State& state) {
     constexpr double kMaxDepth = 16777215.0;
     const double near_end = double{vp.far_z} - double{vp.z_range}, far_end = vp.far_z;
     const double lo = std::min(near_end, far_end), hi = std::max(near_end, far_end);
-    if (!(lo >= -1.0 && hi <= kMaxDepth + 1.0)) {
+    if (!std::isfinite(lo) || !std::isfinite(hi)) {
         throw GxError("XF viewport: the depth range [" + std::to_string(lo) + ", " + std::to_string(hi) +
                           "] (zRange " + std::to_string(vp.z_range) + ", farZ " + std::to_string(vp.far_z) +
-                          ") is outside 0..2^24: an oversized depth range is not implemented",
+                          ") is not finite",
                       0x101C);
     }
-    d.viewport.min_depth = static_cast<float>(std::clamp(lo / kMaxDepth, 0.0, 1.0));
-    d.viewport.max_depth = static_cast<float>(std::clamp(hi / kMaxDepth, 0.0, 1.0));
+    if (lo >= -1.0 && hi <= kMaxDepth + 1.0) {
+        d.viewport.min_depth = static_cast<float>(std::clamp(lo / kMaxDepth, 0.0, 1.0));
+        d.viewport.max_depth = static_cast<float>(std::clamp(hi / kMaxDepth, 0.0, 1.0));
+    } else {
+        d.viewport.min_depth = 0.0f;
+        d.viewport.max_depth = 1.0f;
+        d.depth_scale = static_cast<float>((hi - lo) / kMaxDepth);
+        d.depth_offset = static_cast<float>(lo / kMaxDepth);
+    }
 
     // ZMODE.
     const std::uint32_t zmode = state.bp(0x40);

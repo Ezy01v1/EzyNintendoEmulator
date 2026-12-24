@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -39,9 +40,14 @@ struct BusError : GekkoError {
     bool pc_known;
 };
 
+// A device register that is not modeled: with Omissions, it reads 0 and ignores writes.
+struct UnmodeledRegister : BusError {
+    using BusError::BusError;
+};
+
 // Special-purpose register numbers (as mfspr/mtspr encode them, halves already swapped).
 namespace spr {
-inline constexpr int kXer = 1, kLr = 8, kCtr = 9, kDsisr = 18, kDar = 19, kDec = 22, kSrr0 = 26, kSrr1 = 27;
+inline constexpr int kXer = 1, kLr = 8, kCtr = 9, kDsisr = 18, kDar = 19, kDec = 22, kSdr1 = 25, kSrr0 = 26, kSrr1 = 27;
 inline constexpr int kTbl = 268, kTbu = 269;  // time base reads (mftb)
 inline constexpr int kSprg0 = 272;            // SPRG0..3 = 272..275
 inline constexpr int kTblWrite = 284, kTbuWrite = 285, kPvr = 287;
@@ -78,13 +84,20 @@ struct GekkoState {
     std::array<std::uint32_t, 4> sprg{};
     std::array<std::uint32_t, 8> ibat{}, dbat{};  // [2i] = upper, [2i + 1] = lower word of BAT i
     std::array<std::uint32_t, 8> gqr{};           // stored here; used by the paired singles
-    std::array<std::uint32_t, 16> sr{};           // stored only: no page tables (BAT-only MMU)
+    std::array<std::uint32_t, 16> sr{};           // segments, for what no BAT maps
+    std::uint32_t sdr1 = 0;                       // where the page table is
     std::uint32_t hid0 = 0, hid1 = 0, hid2 = 0, hid4 = 0, wpar = 0, dmau = 0, dmal = 0, l2cr = 0;
     std::array<std::uint32_t, 7> perf_monitor{};  // MMCR0, PMC1, PMC2, SIA, MMCR1, PMC3, PMC4
     bool reservation = false;               // lwarx/stwcx.
     std::uint32_t reservation_address = 0;  // the EA lwarx used; stwcx. stores only to the same one
     bool external_interrupt = false;   // the level of the interrupt line (PI)
     bool decrementer_pending = false;  // DEC went from >= 0 to negative; taken when MSR[EE]
+    // Only within native code: what FPSCR[FPRF] still has to be set from (gekko_jit.cpp).
+    struct alignas(16) LateFprf {
+        static constexpr std::uint64_t kNone = ~std::uint64_t{0};
+        std::uint64_t result = kNone;
+        std::uint32_t compare = 0, unused = 0;
+    } late_fprf;
 };
 
 class Gekko;
@@ -113,7 +126,7 @@ public:
                                    kProgramTrap = 0x00020000;
     // DSISR bits of a DSI.
     static constexpr std::uint32_t kDsisrNoTranslation = 0x40000000, kDsisrProtection = 0x08000000,
-                                   kDsisrStore = 0x02000000;
+                                   kDsisrStore = 0x02000000, kDsisrDirectStore = 0x80000000;
     // HID0[ICE]/[DCE]: instruction and data caches enabled. No cache is modeled, but dcbz and
     // dcbz_l raise alignment while DCE = 0, as on the 750.
     static constexpr std::uint32_t kHid0Ice = 0x00008000, kHid0Dce = 0x00004000;
@@ -168,7 +181,11 @@ public:
         Syscall = 0xC00,
     };
 
-    explicit Gekko(CpuBus& bus);
+    // Optional instruction span starts at physical address zero and stays stable for the CPU's lifetime.
+    explicit Gekko(CpuBus& bus, std::span<const std::uint8_t> instruction_ram = {});
+    // Direct data access to ordinary RAM starting at physical zero. The mapping must
+    // stay valid until replaced. An empty span restores bus access for all data.
+    void set_fastmem(std::span<std::uint8_t> ram);
 
     // Power-on state: pc at the system reset vector 0xFFF00100, MSR[IP] set, the rest zero.
     void reset();
@@ -182,11 +199,21 @@ public:
     // going from >= 0 to negative requests the decrementer exception.
     void advance_timebase(std::uint64_t ticks);
 
-    // BAT translation of an effective address. Identity when MSR[IR] (instruction) or MSR[DR]
-    // (data) is off. Otherwise the first of the 4 IBAT or DBAT pairs that matches; empty
-    // when none does or its protection forbids the access. No side effects: the CPU's own
-    // accesses turn an empty result into ISI or DSI.
+    // Translation of an effective address. Identity when MSR[IR] (instruction) or MSR[DR]
+    // (data) is off. Otherwise the first of the 4 IBAT or DBAT pairs that matches, then the
+    // page table; empty when neither maps it or the protection forbids the access. No side
+    // effects (neither the TLB nor the table's R and C bits change): the CPU's own accesses
+    // turn an empty result into ISI or DSI.
     [[nodiscard]] std::optional<std::uint32_t> translate(std::uint32_t ea, bool instruction, bool write) const;
+    // The same with the BATs only: a mapping that lasts until a BAT or MSR changes.
+    [[nodiscard]] std::optional<std::uint32_t> translate_block(std::uint32_t ea, bool instruction, bool write) const;
+    // tlbie: forgets the pages of the TLB set `ea` selects, on both sides.
+    void invalidate_tlb(std::uint32_t ea);
+    // For native code: where a data access goes, through the TLB as the CPU's own, or nothing
+    // (and nothing changes) if it would raise an exception or stop the emulation.
+    [[nodiscard]] std::optional<std::uint32_t> try_data_address(std::uint32_t ea, bool write) noexcept;
+    // TLB misses since the start.
+    [[nodiscard]] std::uint64_t page_walks() const { return page_walks_; }
 
     [[nodiscard]] std::uint32_t gpr(int index) const { return s_.gpr[static_cast<std::size_t>(index)]; }
     void set_gpr(int index, std::uint32_t value) { s_.gpr[static_cast<std::size_t>(index)] = value; }
@@ -233,6 +260,14 @@ public:
 
     // --- Services for the instruction handlers that cannot fault (the faulting ones are
     // private, reached through GekkoOps in gekko_ops.hpp) ---
+
+    // The instruction cache is modeled only for a loop that clears its own code with dcbz: on the
+    // console it goes on from the cache. The apploader ends a game's restart that way, before
+    // jumping to the game (the loop at 0x81300594). So before dcbz clears the line at `ea`, one
+    // near the pc is kept, and an instruction of zeros, which is illegal, is looked up there.
+    static constexpr std::uint32_t kNearCode = 256;
+    void keep_fetched_line(std::uint32_t ea);
+    [[nodiscard]] std::uint32_t kept_instruction() const;
 
     // Stops emulation: the executing instruction is not implemented.
     [[noreturn]] void unimplemented(std::uint32_t word) const;
@@ -284,12 +319,43 @@ private:
     }
 
     std::uint32_t data_address(std::uint32_t ea, bool write);
+
+    // Translation by segment and page (PEM 7.5, 7.6), for what no BAT maps.
+    enum class PageResult : std::uint8_t { Hit, Miss, Protection, NoExecute, DirectStore };
+    // A TLB of the 750: 64 sets, selected by EA[14-19], of 2 ways. It holds what the table
+    // said until tlbie, like the hardware's: software changes an entry, then invalidates it.
+    struct TlbEntry {
+        std::uint64_t tag = 0;  // kTlbValid | VSID << 16 | page index
+        std::uint32_t page = 0; // the second word of the table entry
+        std::uint32_t at = 0;   // its physical address
+    };
+    static constexpr std::uint64_t kTlbValid = std::uint64_t{1} << 63;
+    static constexpr std::uint32_t kPteReferenced = 0x100, kPteChanged = 0x80;
+    struct TlbSet {
+        std::array<TlbEntry, 2> ways;
+        std::uint8_t oldest = 0;
+    };
+    // Looks the page up in the table: false if it has none. Changes nothing.
+    bool find_page(std::uint64_t tag, TlbEntry& entry) const;
+    [[nodiscard]] PageResult check_page(std::uint32_t segment, std::uint32_t page, bool write) const;
+    // As the CPU does it: through the TLB, setting R and C in the table.
+    PageResult page_lookup(std::uint32_t ea, bool instruction, bool write, std::uint32_t& paddr);
+    std::array<std::array<TlbSet, 64>, 2> tlb_{};  // data, instructions
+    std::uint64_t page_walks_ = 0;
     // A DMAL write with T set: moves lines between MEM1 and the locked cache (gekko.cpp).
     void locked_cache_dma();
 
     CpuBus& bus_;
+    std::span<const std::uint8_t> instruction_ram_;
+    std::span<std::uint8_t> data_ram_;
     GekkoState s_;
     const GekkoDecodeTables* tables_;
+    struct KeptLine {
+        std::uint32_t at = ~0u;  // physical
+        std::array<std::uint32_t, 8> words{};
+    };
+    std::array<KeptLine, 2 * kNearCode / 32 + 1> kept_lines_{};  // the oldest is replaced
+    std::size_t next_kept_ = 0;
 };
 
 }  // namespace ezy::gc

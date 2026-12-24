@@ -185,15 +185,27 @@ TEST_CASE("texture sizes and coordinate scales in the constants") {
     CHECK(k.texdims[2][3] == 16);
 }
 
+TEST_CASE("fog range adjustment is in the key and its table in the constants") {
+    gx::State s;
+    bp(s, 0xF1, 2u << 21);
+    CHECK_FALSE(gx::make_pixel_key(s).fog_range);
+    const std::size_t hash = gx::make_pixel_key(s).hash();
+    bp(s, 0xE8, 1u << 10 | (320u + 342u));
+    for (unsigned i = 0; i < 5; ++i) bp(s, static_cast<std::uint8_t>(0xE9 + i), (0x102u + 2 * i) << 12 | (0x101u + 2 * i));
+    CHECK(gx::make_pixel_key(s).fog_range);
+    CHECK(gx::make_pixel_key(s).hash() != hash);
+    const auto k = gx::pixel_constants(s);
+    CHECK(k.fog_range[0] == 1.0f);
+    CHECK(k.fog_range[1] == 257.0f / 256.0f);
+    CHECK(k.fog_range[2] == 258.0f / 256.0f);
+    CHECK(k.fog_range[10] == 266.0f / 256.0f);
+    CHECK(k.fog_range[11] == 320.0f);
+}
+
 TEST_CASE("unsupported pixel features stop with an error") {
     gx::State s;
     SUBCASE("z freeze") {
         bp(s, 0x00, 1u << 19);
-        CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
-    }
-    SUBCASE("fog range adjustment") {
-        bp(s, 0xF1, 2u << 21);
-        bp(s, 0xE8, 1u << 10);
         CHECK_THROWS_AS((void)gx::make_pixel_key(s), gx::GxError);
     }
     SUBCASE("a Z24 colour format") {

@@ -17,6 +17,41 @@ constexpr std::uint64_t kField = 8'108'100;  // 486 MHz / 59.94 Hz
 constexpr std::uint32_t kLoop = DiscBuilder::kTextAddress + 6 * 4;  // the synthetic program's b 0
 }  // namespace
 
+TEST_CASE("the profiler separates stores that complete a GX burst on the field boundary") {
+    DiscBuilder builder;
+    const auto image = builder.write("profile_fifo");
+    auto gc = GameCube::create(image);
+    REQUIRE(gc != nullptr);
+    const auto pc = gc->cpu().pc();
+    const auto store = ppc::stw(3, 0, 4);
+    gc->cpu().state().gpr[4] = 0xC0000000u | Memory::kPipeBase;
+    for (unsigned i = 0; i < 2; ++i) gc->memory().write32((pc & 0x0FFFFFFFu) + 4 * i, store);
+    for (unsigned i = 0; i < 6; ++i) gc->memory().write32(Memory::kPipeBase, 0);
+    gc->scheduler().advance_to(kField - 2);
+    gc->dispatch_events();
+    InstructionProfile profile;
+    gc->run_profiled_field(profile);
+    REQUIRE(profile.interpreted.size() == 2);
+    CHECK(profile.interpreted.at((std::uint64_t{pc} << 32) | store).burst_calls == 0);
+    CHECK(profile.interpreted.at((std::uint64_t{pc + 4} << 32) | store).burst_calls == 1);
+    CHECK(gc->gx().last_field().fifo_bytes == 32);
+}
+
+TEST_CASE("the runner profiles only the requested fields and preserves the guest clock") {
+    DiscBuilder builder;
+    const auto image = builder.write("profile_range");
+    auto gc = GameCube::create(image);
+    REQUIRE(gc != nullptr);
+    InstructionProfile profile;
+    std::ostringstream out;
+    const auto run = ezy::gc_runner::run_fields(*gc, 2, out, 1, {}, &profile, 2);
+    REQUIRE(run.exit_code == 0);
+    REQUIRE(profile.interpreted.size() == 1);
+    CHECK((profile.interpreted.begin()->first >> 32) == kLoop);
+    CHECK(profile.interpreted.begin()->second.calls == kField);
+    CHECK(gc->cycles() == 2 * kField);
+}
+
 TEST_CASE("the runner boots the synthetic disc and reports its stats") {
     DiscBuilder builder;
     const auto image = builder.write("runner");
@@ -148,4 +183,21 @@ TEST_CASE("the runner prints only the final stats when print_every is 0") {
     const std::string text = out.str();
     CHECK(text.find("field 1:") == std::string::npos);
     CHECK(text.find("field 2:") != std::string::npos);
+}
+
+TEST_CASE("the runner prints each finished field exactly once") {
+    DiscBuilder builder;
+    const auto image = builder.write("runner_print_every_field");
+    auto gc = GameCube::create(image);
+    REQUIRE(gc != nullptr);
+
+    std::ostringstream out;
+    const ezy::gc_runner::RunReport report = ezy::gc_runner::run_fields(*gc, 3, out, 1);
+    REQUIRE(report.exit_code == 0);
+    std::istringstream lines(out.str());
+    std::vector<std::string> reported_fields;
+    for (std::string line; std::getline(lines, line);) {
+        if (line.starts_with("field ")) reported_fields.push_back(line.substr(0, line.find(':')));
+    }
+    CHECK(reported_fields == std::vector<std::string>{"field 1", "field 2", "field 3"});
 }

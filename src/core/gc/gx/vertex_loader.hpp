@@ -67,6 +67,28 @@ struct LoadedVertex {
 std::vector<LoadedVertex> load_vertices(const State& state, std::uint8_t vat, std::span<const std::uint8_t> data,
                                         std::uint16_t count, std::span<const std::uint8_t> mem1);
 
+// Append one primitive to a display-list batch. Skipped indices do not count toward its range.
+void append_vertices(std::vector<LoadedVertex>& out, const State& state, std::uint8_t vat,
+                     std::span<const std::uint8_t> data, std::uint16_t count, std::span<const std::uint8_t> mem1);
+
+struct PrimitiveRange;
+
+// Whether the vertices of the current format have a normal.
+[[nodiscard]] inline bool loads_normals(const State& state) { return (state.vertex_format().vcd_lo >> 11 & 3) != 0; }
+
+// Consecutive primitive commands of one VAT group, whole, as the FIFO or a display list has them.
+struct RawBatch {
+    std::span<const std::uint8_t> commands;
+    std::size_t last = 0;  // where the last command starts
+    std::uint32_t vertex_bytes = 0;
+    std::uint8_t vat = 0;
+};
+// Decodes a batch into empty vectors.
+void load_batch(const RawBatch& batch, const State& state, std::span<const std::uint8_t> mem1,
+                std::vector<PrimitiveRange>& ranges, std::vector<LoadedVertex>& vertices);
+// Gives `state` the batch's last normal, if it has one, without decoding the rest.
+void take_last_normal(const RawBatch& batch, State& state, std::span<const std::uint8_t> mem1);
+
 // The bytes the loader reads for one vertex of VAT group `vat`, from its own decoding plan. It
 // equals VertexFormat::vertex_size (load_vertices asserts it); throws GxError where that is
 // nullopt (a direct color of an undefined format, whose size is unknown).

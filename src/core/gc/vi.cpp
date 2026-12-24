@@ -1,6 +1,9 @@
 #include "gc/vi.hpp"
 
 #include <algorithm>
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <cstdio>
 #include <span>
 #include <string>
@@ -20,7 +23,7 @@ constexpr std::uint64_t kCyclesPerSample = 36;  // 486 MHz / 13.5 MHz
 [[noreturn]] void unmodeled(const char* what, std::uint32_t offset) {
     char b[16];
     std::snprintf(b, sizeof b, "%X", offset);
-    throw BusError(std::string(what) + " of the unmodeled video interface register at offset 0x" + b, kBase + offset);
+    throw UnmodeledRegister(std::string(what) + " of the unmodeled video interface register at offset 0x" + b, kBase + offset);
 }
 
 bool is_di_high(std::uint32_t offset) { return offset >= 0x30 && offset <= 0x3C && (offset & 3) == 0; }
@@ -168,6 +171,57 @@ std::uint32_t Vi::xfb_bottom() const {
     return (reg32(0x1C) & 0x10000000) ? (r & 0xFFFFFF) << 5 : (r & 0xFFFFFF);
 }
 
+#if defined(_M_X64) || defined(__SSE2__)
+namespace {
+// WPL is in groups of 16 pixels. Process eight at a time with the same
+// signed BT.601 arithmetic and saturating clamp as yuv_to_argb.
+void decode_row(const std::uint8_t* p, std::uint32_t* out, int width) {
+    const auto pairs = [](short x, short y) { return _mm_setr_epi16(x, y, x, y, x, y, x, y); };
+    const auto channel = [](__m128i lo, __m128i hi) {
+        const auto round = _mm_set1_epi32(128);
+        const auto values = _mm_packs_epi32(_mm_srai_epi32(_mm_add_epi32(lo, round), 8),
+                                             _mm_srai_epi32(_mm_add_epi32(hi, round), 8));
+        return _mm_packus_epi16(values, values);
+    };
+    for (int x = 0; x < width; x += 8, p += 16) {
+        const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+        const auto y = _mm_sub_epi16(_mm_and_si128(bytes, _mm_set1_epi16(255)), _mm_set1_epi16(16));
+        const auto uv = _mm_sub_epi16(_mm_srli_epi16(bytes, 8), _mm_set1_epi16(128));
+        constexpr int us = _MM_SHUFFLE(2, 2, 0, 0), vs = _MM_SHUFFLE(3, 3, 1, 1);
+        const auto u = _mm_shufflehi_epi16(_mm_shufflelo_epi16(uv, us), us);
+        const auto v = _mm_shufflehi_epi16(_mm_shufflelo_epi16(uv, vs), vs);
+        const auto yu0 = _mm_unpacklo_epi16(y, u), yu1 = _mm_unpackhi_epi16(y, u);
+        const auto r = channel(_mm_madd_epi16(_mm_unpacklo_epi16(y, v), pairs(298, 409)),
+                               _mm_madd_epi16(_mm_unpackhi_epi16(y, v), pairs(298, 409)));
+        const auto b = channel(_mm_madd_epi16(yu0, pairs(298, 516)), _mm_madd_epi16(yu1, pairs(298, 516)));
+        const auto dv = _mm_mullo_epi16(v, _mm_set1_epi16(-208));  // fits in signed 16 bits
+        const auto sign = _mm_srai_epi16(dv, 15);
+        const auto g = channel(_mm_add_epi32(_mm_madd_epi16(yu0, pairs(298, -100)), _mm_unpacklo_epi16(dv, sign)),
+                               _mm_add_epi32(_mm_madd_epi16(yu1, pairs(298, -100)), _mm_unpackhi_epi16(dv, sign)));
+        const auto bg = _mm_unpacklo_epi8(b, g), ra = _mm_unpacklo_epi8(r, _mm_set1_epi8(-1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + x), _mm_unpacklo_epi16(bg, ra));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + x + 4), _mm_unpackhi_epi16(bg, ra));
+    }
+}
+}  // namespace
+#endif
+
+Vi::Scanout Vi::scanout() const {
+    const int acv = active_lines();
+    if (acv == 0) return {};
+    const int wpl = (regs_[0x48 / 2] >> 8) & 0x7F;
+    const int width = wpl == 0 ? kXfbWidth : wpl * 16;
+    const std::uint32_t units = regs_[0x48 / 2] & 0xFFu;
+    const std::uint32_t stride = units == 0 ? 2 * static_cast<std::uint32_t>(width) : units * 32;
+    const std::uint32_t top = xfb_top(), bottom = xfb_bottom();
+    if (interlaced()) {
+        if (bottom <= top || (bottom - top) * 2 != stride) return {};
+        return {top, stride / 2, width, acv * 2};
+    }
+    if (acv <= 240) return {};  // each line is shown twice
+    return {top, stride, width, acv};
+}
+
 Image Vi::xfb_image(std::span<const std::uint8_t> ram) const {
     const int acv = active_lines() == 0 ? 480 : active_lines();
     const bool interlaced_mode = interlaced();
@@ -199,10 +253,14 @@ Image Vi::xfb_image(std::span<const std::uint8_t> ram) const {
         if (at + row_bytes > ram.size()) continue;  // outside MEM1: this row stays black
         const std::uint8_t* p = ram.data() + at;
         std::uint32_t* out = image.argb.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(image.width);
+#if defined(_M_X64) || defined(__SSE2__)
+        decode_row(p, out, image.width);
+#else
         for (int x = 0; x < image.width; x += 2, p += 4) {  // Y0 U Y1 V
             out[x] = yuv_to_argb(p[0], p[1], p[3]);
             out[x + 1] = yuv_to_argb(p[2], p[1], p[3]);
         }
+#endif
     }
     return image;
 }

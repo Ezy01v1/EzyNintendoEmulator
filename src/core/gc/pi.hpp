@@ -65,6 +65,13 @@ public:
     [[nodiscard]] std::uint32_t fifo_write_pointer() const { return fifo_wptr_; }
     // The write-gather pipe advances the pointer (Task 6).
     void set_fifo_write_pointer(std::uint32_t value) { fifo_wptr_ = value & kFifoMask; }
+    // The write pointer has gone from the end back to the base. Until the CPU writes that
+    // register, it reads with bit 26 set: a display list that is written through the pipe did
+    // not fit in its buffer (the SDK's GXEndDisplayList then gives a size of 0).
+    void wrap_fifo() {
+        fifo_wptr_ = fifo_base_;
+        fifo_wrapped_ = true;
+    }
     [[nodiscard]] std::uint32_t reset_code() const { return reset_code_; }
 
     std::uint16_t read16(std::uint32_t offset) override;
@@ -78,6 +85,7 @@ private:
     std::uint32_t cause_ = (1u << kRswState) | (1u << kVi);  // Dolphin's Init(): RST_BUTTON | VI
     std::uint32_t mask_ = 0;
     std::uint32_t fifo_base_ = 0, fifo_end_ = 0, fifo_wptr_ = 0;
+    bool fifo_wrapped_ = false;
     std::uint32_t reset_code_ = 0;
     bool line_ = false;
     std::array<std::uint64_t, kCauseCount> counts_{};

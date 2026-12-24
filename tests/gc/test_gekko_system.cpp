@@ -4,6 +4,7 @@
 #include <initializer_list>
 #include <utility>
 
+#include "gc/memory.hpp"
 #include "ppc_asm.hpp"
 
 using namespace ppc;
@@ -126,6 +127,116 @@ TEST_CASE("an address no BAT covers raises DSI with DAR and DSISR") {
     CHECK(cpu.spr(spr::kDar) == 0xD0000000);
     CHECK(cpu.spr(spr::kDsisr) == 0x0A000000);
     CHECK(f.bus.read32(0x00500000) == 0);
+}
+
+namespace {
+// A page table of 64 KiB at 0x20000 and one page: VSID 0x123456 for segment 7.
+constexpr std::uint32_t kTable = 0x20000, kVsid = 0x123456;
+// Writes the entry of `ea` into slot `slot` of its group (the secondary one if asked).
+std::uint32_t map_page(GekkoFixture& f, std::uint32_t ea, std::uint32_t page, bool secondary = false, std::uint32_t slot = 0) {
+    std::uint32_t hash = (kVsid & 0x7FFFF) ^ ((ea >> 12) & 0xFFFF);
+    if (secondary) hash = ~hash;
+    const std::uint32_t at = kTable + ((hash << 6) & 0xFFC0) + slot * 8;
+    f.bus.write32(at, 0x80000000 | (kVsid << 7) | (secondary ? 0x40u : 0u) | ((ea >> 22) & 0x3F));
+    f.bus.write32(at + 4, page);
+    return at + 4;
+}
+void use_pages(GekkoFixture& f, std::uint32_t segment = kVsid) {
+    boot_bats(f.cpu);
+    f.cpu.set_spr(spr::kSdr1, kTable);
+    f.cpu.state().sr[7] = segment;
+    f.cpu.set_msr(kIr | kDr | kMe);
+}
+constexpr std::uint32_t tlbie(int rb) { return (31u << 26) | (static_cast<std::uint32_t>(rb) << 11) | (306u << 1); }
+}  // namespace
+
+TEST_CASE("pages translate what no BAT maps, with their R and C bits") {
+    GekkoFixture f;
+    use_pages(f);
+    const std::uint32_t pte = map_page(f, 0x7E345000, 0x00041000 | 2);
+    f.bus.write32(0x41678, 0xCAFEF00D);
+    f.cpu.set_gpr(4, 0x7E345678);
+    CHECK(f.cpu.translate(0x7E345678, false, true) == 0x41678u);
+    CHECK_FALSE(f.cpu.translate_block(0x7E345678, false, false).has_value());
+    CHECK(f.bus.read32(pte) == 0x00041002);  // looking changes nothing
+    load_at(f, 0x3000, 0x80003000, {lwz(3, 0, 4), stw(3, 4, 4)});
+    f.run(1);
+    CHECK(f.cpu.gpr(3) == 0xCAFEF00D);
+    CHECK(f.bus.read32(pte) == 0x00041102);  // R
+    f.run(1);
+    CHECK(f.bus.read32(0x4167C) == 0xCAFEF00D);
+    CHECK(f.bus.read32(pte) == 0x00041182);  // R and C
+
+    // The last slot of the secondary group.
+    map_page(f, 0x7E346000, 0x00050000 | 2, true, 7);
+    CHECK(f.cpu.translate(0x7E346010, false, false) == 0x50010u);
+    // A page that is not there: DSI, and the handler can map it and retry.
+    f.cpu.set_gpr(4, 0x7E347000);
+    f.cpu.set_pc(0x80003004);
+    f.run(1);
+    CHECK(f.cpu.pc() == 0x300);
+    CHECK(f.cpu.spr(spr::kDar) == 0x7E347004);
+    CHECK(f.cpu.spr(spr::kDsisr) == 0x42000000);
+    map_page(f, 0x7E347000, 0x00060000 | 2);
+    f.cpu.set_msr(kIr | kDr | kMe);
+    f.cpu.set_pc(f.cpu.spr(spr::kSrr0));
+    f.run(1);
+    CHECK(f.bus.read32(0x60004) == 0xCAFEF00D);
+}
+
+TEST_CASE("the TLB keeps a page until tlbie") {
+    GekkoFixture f;
+    use_pages(f);
+    const std::uint32_t pte = map_page(f, 0x7E345000, 0x00041000 | 2);
+    f.bus.write32(0x41000, 1);
+    f.bus.write32(0x42000, 2);
+    f.cpu.set_gpr(4, 0x7E345000);
+    load_at(f, 0x3000, 0x80003000, {lwz(3, 0, 4), lwz(5, 0, 4), tlbie(4), lwz(6, 0, 4)});
+    f.run(1);
+    f.bus.write32(pte, 0x00042000 | 2);
+    f.run(3);
+    CHECK(f.cpu.gpr(3) == 1);
+    CHECK(f.cpu.gpr(5) == 1);
+    CHECK(f.cpu.gpr(6) == 2);
+}
+
+TEST_CASE("page protection follows the segment's keys") {
+    // {segment bits, PP, load allowed, store allowed} for the supervisor.
+    struct Case { std::uint32_t key, pp; bool load, store; };
+    for (const auto& c : {Case{0, 0, true, true}, Case{0, 1, true, true}, Case{0, 2, true, true}, Case{0, 3, true, false},
+                          Case{0x40000000, 0, false, false}, Case{0x40000000, 1, true, false},
+                          Case{0x40000000, 2, true, true}, Case{0x40000000, 3, true, false},
+                          Case{0x20000000, 0, true, true}}) {
+        CAPTURE(c.key);
+        CAPTURE(c.pp);
+        GekkoFixture f;
+        use_pages(f, kVsid | c.key);
+        const std::uint32_t pte = map_page(f, 0x7E345000, 0x00041000 | c.pp);
+        f.cpu.set_gpr(4, 0x7E345000);
+        CHECK(f.cpu.translate(0x7E345000, false, false).has_value() == c.load);
+        CHECK(f.cpu.translate(0x7E345000, false, true).has_value() == c.store);
+        load_at(f, 0x3000, 0x80003000, {stw(3, 0, 4)});
+        f.run(1);
+        CHECK(f.cpu.pc() == (c.store ? 0x80003004u : 0x300u));
+        if (!c.store) CHECK(f.cpu.spr(spr::kDsisr) == 0x0A000000);
+        CHECK(((f.bus.read32(pte) & 0x80) != 0) == c.store);
+    }
+}
+
+TEST_CASE("code runs from pages, and not from a no-execute segment") {
+    GekkoFixture f;
+    use_pages(f);
+    map_page(f, 0x7E345000, 0x00003000 | 2);
+    load_at(f, 0x3000, 0x7E345000, {addi(3, 0, 5), addi(3, 3, 1)});
+    f.run(2);
+    CHECK(f.cpu.gpr(3) == 6);
+    CHECK(f.cpu.pc() == 0x7E345008);
+    f.cpu.state().sr[7] |= 0x10000000;
+    CHECK_FALSE(f.cpu.translate(0x7E345000, true, false).has_value());
+    f.cpu.set_pc(0x7E345000);
+    f.run(1);
+    CHECK(f.cpu.pc() == 0x400);
+    CHECK((f.cpu.spr(spr::kSrr1) & 0x78000000) == 0x10000000);
 }
 
 TEST_CASE("a fetch no IBAT covers raises ISI") {
@@ -315,7 +426,7 @@ TEST_CASE("sc, rfi, mtmsr, mfspr and mtspr of HID, SPRG, BAT, DEC, TB") {
     CHECK(cpu.gpr(8) == 1000);
     CHECK(cpu.gpr(9) == 0x89ABCDEF);
 
-    // Segment registers are stored (no page tables: BAT-only translation).
+    // Segment registers are stored.
     cpu.set_gpr(3, 0x20000005);
     cpu.set_gpr(4, 0xE0000000);
     f.load({mtsr(3, 3), mfsr(5, 3), mtsrin(3, 4), mfsrin(6, 4)});
@@ -574,4 +685,86 @@ TEST_CASE("the performance monitor SPRs are stored, and their user-level copies 
     f.run(1);
     CHECK(cpu.pc() == 0x700);  // program exception, privileged
     CHECK(cpu.spr(spr::kSrr1) == (kPr | Gekko::kProgramPrivileged));
+}
+
+TEST_CASE("Fastmem uses live big-endian data only within the mapped span and respects DBAT writes") {
+    FlatBus bus;
+    std::array<std::uint8_t, 16> direct{};
+    Gekko cpu(bus);
+    cpu.set_fastmem(direct);
+    boot_bats(cpu);
+    cpu.set_msr(kIr | kDr | Gekko::kMsrFp);
+    cpu.set_pc(0x80003000u);
+    cpu.set_gpr(4, 0x80000000u);
+    cpu.set_gpr(3, 0xABCD1234);
+    std::uint32_t at = 0x3000;
+    for (auto word : {stw(3, 0, 4), lbz(5, 0, 4), lhz(6, 2, 4), stw(3, 5, 4),
+                      lwz(7, 5, 4), stfd(1, 8, 4), lfd(2, 8, 4), lwz(8, 16, 4), stw(3, 0, 4)}) {
+        bus.write32(at, word);
+        at += 4;
+    }
+    cpu.set_ps(1, -2.0, 0.0);
+    bus.write32(16, 0xA0B0C0D0);
+    cpu.step();
+    CHECK(direct[0] == 0xAB);
+    CHECK(direct[3] == 0x34);
+    CHECK(bus.read32(0) == 0);
+    direct[0] = 0xFE;
+    for (int i = 0; i < 7; ++i) cpu.step();
+    CHECK(cpu.gpr(5) == 0xFE);
+    CHECK(cpu.gpr(6) == 0x1234);
+    CHECK(cpu.gpr(7) == 0xABCD1234);
+    CHECK(cpu.ps0(2) == -2.0);
+    CHECK(direct[8] == 0xC0);
+    CHECK(cpu.gpr(8) == 0xA0B0C0D0);
+    cpu.set_fastmem({});
+    cpu.step();
+    CHECK(bus.read32(0) == 0xABCD1234);
+    CHECK(direct[0] == 0xFE);
+    cpu.set_fastmem(direct);
+    cpu.set_pc(0x80003020u);
+    cpu.set_spr(spr::kDbat0l, 1); // now read-only
+    cpu.step();
+    CHECK(cpu.pc() == 0x300);
+    CHECK(direct[0] == 0xFE);
+}
+
+TEST_CASE("direct instruction reads use live big-endian MEM1 after BAT translation") {
+    ezy::gc::Memory memory;
+    Gekko cpu(memory, memory.mem1());
+    constexpr std::uint32_t end = ezy::gc::Memory::kMem1Size - 4;
+    constexpr std::uint32_t pc = 0x80000000u | end;
+    boot_bats(cpu);
+    cpu.set_msr(kIr | kDr);
+    memory.write32(end, li(3, 0x1234));
+    cpu.set_pc(pc);
+    cpu.step();
+    CHECK(cpu.gpr(3) == 0x1234u);
+    CHECK(cpu.pc() == pc + 4);
+
+    memory.write32(end, li(3, 0x5678));
+    cpu.set_pc(pc);
+    cpu.step();
+    CHECK(cpu.gpr(3) == 0x5678u);
+
+    // The first word after RAM still goes through the bus with the executing PC attached.
+    try {
+        cpu.step();
+        FAIL_CHECK("Expected an unmapped instruction read to throw");
+    } catch (const ezy::gc::BusError& error) {
+        CHECK(error.pc == pc + 4);
+        CHECK(error.word_or_address == end + 4);
+    }
+}
+
+TEST_CASE("direct instruction reads outside MEM1 fall back to the bus") {
+    ezy::gc::Memory memory;
+    Gekko cpu(memory, memory.mem1());
+    cpu.set_msr(0);
+    cpu.set_spr(spr::kHid2, Gekko::kHid2Lce);
+    const auto address = ezy::gc::Memory::kLockedCacheBase;
+    memory.write32(address, li(3, 0x2345));
+    cpu.set_pc(address);
+    cpu.step();
+    CHECK(cpu.gpr(3) == 0x2345u);
 }

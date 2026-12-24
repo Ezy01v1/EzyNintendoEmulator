@@ -1,9 +1,15 @@
 #include "gc/gamecube.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <utility>
 
 #include "gc/disc.hpp"
+#include "gc/gekko/gekko_jit.hpp"
+#include "gc/gekko/gekko_ops.hpp"
+#include "gc/gx/deferred_copies.hpp"
 #include "gc/gx/draw_state.hpp"
+#include "gc/gx/draw_queue.hpp"
 #include "gc/gx/primitives.hpp"
 #include "gc/gx/transform.hpp"
 #include "gc/hle_boot.hpp"
@@ -21,11 +27,11 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
     : backend_(std::move(backend)),
       texture_cache_(*backend_),
       disc_(std::move(disc)),
-      cpu_(memory_),
+      cpu_(memory_, memory_.mem1()),
       vi_(scheduler_, pi_),
       di_(scheduler_, pi_, memory_.mem1(), *disc_),
       si_(scheduler_, pi_),
-      exi_(pi_, memory_.mem1()),
+      exi_(scheduler_, pi_, memory_.mem1()),
       ai_(scheduler_, pi_),
       dsp_(scheduler_, pi_, memory_.mem1(), ai_),
       gx_(pi_, memory_.mem1()) {
@@ -47,16 +53,23 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
     // scissor, depth, blend, the TEV's pixel shader key and constants) and the textures the TEV
     // stages sample.
     gx_.set_backend(backend_.get());
-    gx_.set_draw_sink([this](std::uint8_t primitive, std::uint8_t, std::vector<gx::LoadedVertex>&& vertices) {
+    gx_.set_batch_sink([this](std::span<const gx::PrimitiveRange> ranges, std::vector<gx::LoadedVertex>& vertices) {
         const gx::State& state = gx_.state();
         const gx::CullMode cull = gx::cull_mode(state);
-        if (cull == gx::CullMode::All && primitive < static_cast<std::uint8_t>(gx::Primitive::Lines)) return;
-        const std::vector<gx::ClipVertex> clip = gx::transform(state, vertices);
-        const std::vector<gx::ClipVertex> triangles = gx::assemble(primitive, clip, cull);
-        if (triangles.empty()) return;
-        auto draw = gx::draw_state(state);
-        texture_cache_.bind_draw_textures(state, draw);
-        backend_->draw(draw, triangles);
+        if (cull == gx::CullMode::All && ranges.front().primitive < static_cast<std::uint8_t>(gx::Primitive::Lines)) return;
+        if (draws_) {
+            // Texture data and XF must be latched before the Gekko can resume.
+            try {
+                auto draw = prepare_draw();
+                draws_->push(state, draw, cull, ranges, vertices);
+                return;
+            } catch (const gx::GxError&) {
+                // An invalid texture can be harmless on a fully culled primitive.
+                // Re-evaluate in the normal order, after all earlier draws.
+                draws_->drain();
+            }
+        }
+        draw_now(ranges, vertices, cull);
     });
 
     // Interrupt wiring: peripherals -> PI cause bits -> the Gekko's external interrupt line.
@@ -68,32 +81,343 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
     hle_boot_gx(gx_.state());
 }
 
-GameCube::~GameCube() = default;
+gx::DrawState GameCube::prepare_draw() {
+    const auto& state = gx_.state();
+    auto draw = [&] {
+        gx::ScopedTimer timer(backend_->profile, &gx::Profile::draw_state);
+        return gx::draw_state(state);
+    }();
+    gx::ScopedTimer timer(backend_->profile, &gx::Profile::textures);
+    texture_cache_.bind_draw_textures(state, draw, gx_.mem1_epoch());
+    return draw;
+}
+
+void GameCube::draw_now(std::span<const gx::PrimitiveRange> ranges, std::vector<gx::LoadedVertex>& vertices, gx::CullMode cull) {
+    const auto measure = [this](auto stage, auto work) {
+        gx::ScopedTimer timer(backend_->profile, stage);
+        return work();
+    };
+    auto clip = measure(&gx::Profile::transform, [&] { return gx::transform(gx_.state(), vertices); });
+    auto triangles = measure(&gx::Profile::assemble, [&] {
+        std::vector<gx::PrimitiveRange> parts(ranges.begin(), ranges.end());
+        if (gx::widen(gx::line_style(gx_.state()), parts, clip)) cull = gx::CullMode::None;
+        return gx::assemble_batch(parts, clip, cull);
+    });
+    if (triangles.empty()) return;
+    const auto draw = prepare_draw();
+    gx::stretch_depth(draw, triangles);
+    measure(&gx::Profile::draw, [&] { backend_->draw(draw, triangles); });
+}
+
+// The batch sink's work with the vertices still to be decoded.
+void GameCube::queue_batch(const gx::RawBatch& batch, bool in_mem1) {
+    auto& state = gx_.state();
+    const gx::CullMode cull = gx::cull_mode(state);
+    const auto primitive = static_cast<gx::Primitive>((batch.commands[0] & 0x78) >> 3);
+    // For later draws without normals, also if nothing of this one is drawn.
+    gx::take_last_normal(batch, state, state.mem1());
+    if (cull == gx::CullMode::All && primitive < gx::Primitive::Lines) return;
+    if (try_queue(batch, cull, in_mem1)) return;
+    draws_->drain();
+    std::vector<gx::PrimitiveRange> ranges;
+    std::vector<gx::LoadedVertex> vertices;
+    gx::load_batch(batch, state, state.mem1(), ranges, vertices);
+    draw_now(ranges, vertices, cull);
+}
+
+// False if the draw state is invalid. That can be harmless on a fully culled primitive: it has
+// to be evaluated again in the normal order, after all earlier draws.
+bool GameCube::try_queue(const gx::RawBatch& batch, gx::CullMode cull, bool in_mem1) {
+    try {
+        // Texture data and XF must be latched before the Gekko can resume.
+        // They change with the registers, and with MEM1: a new epoch.
+        const auto version = gx_.state().version(), epoch = gx_.mem1_epoch();
+        if (!last_draw_ || last_draw_version_ != version || last_draw_epoch_ != epoch) {
+            last_draw_.reset();
+            last_draw_ = std::make_shared<const gx::DrawState>(prepare_draw());
+            last_draw_version_ = version;
+            last_draw_epoch_ = epoch;
+        }
+        draws_->push(gx_.state(), last_draw_, cull, batch, in_mem1);
+        return true;
+    } catch (const gx::GxError&) {
+        return false;
+    }
+}
+
+GameCube::~GameCube() {
+    // What is left uses the backend without its queue.
+    try {
+        set_threaded_gx(false);
+    } catch (...) {
+        gx_.stop_thread();
+        backend_->set_queue({});  // the drawing thread had failed
+        draws_.reset();
+    }
+}
+
+void GameCube::set_tolerant(bool enabled) {
+    const bool threaded = draws_ != nullptr;
+    set_threaded_gx(false);
+    omissions_ = enabled ? std::make_unique<Omissions>() : nullptr;
+    memory_.set_omissions(omissions_.get());
+    gx_.set_omissions(omissions_.get());
+    set_threaded_gx(threaded);
+}
+
+void GameCube::set_threaded_gx(bool enabled) {
+    last_draw_.reset();
+    if (enabled && !draws_) {
+        draws_ = std::make_unique<gx::DrawQueue>(*backend_, memory_.mem1_alias(), 2, omissions_.get());
+        if (!memory_.mem1_alias().empty()) {
+            gx_.set_raw_sink({[this](const gx::RawBatch& batch, bool in_mem1) { queue_batch(batch, in_mem1); },
+                              [this] { draws_->wait_loaded(); }});
+            gx_.start_thread(memory_.mem1_alias());
+        }
+        if (backend_->queues_calls()) {
+            backend_->set_queue({[this](gx::Backend::Work work) { return draws_->push(std::move(work)); },
+                                 [this](std::uint64_t number) { draws_->wait(number); }});
+        } else {
+            gx_.set_draw_fence([this] { draws_->drain(); });
+            texture_cache_.set_draw_fence([this] { draws_->drain(); });
+        }
+    } else if (!enabled && draws_) {
+        gx_.sync();
+        gx_.stop_thread();
+        draws_->drain();
+        gx_.set_raw_sink({});
+        gx_.set_draw_fence({});
+        texture_cache_.set_draw_fence({});
+        backend_->set_queue({});
+        draws_.reset();
+    }
+}
+
+bool GameCube::set_deferred_copies(bool enabled) {
+    last_draw_.reset();
+    if (enabled && !gx::DeferredCopies::available()) return false;
+    if (enabled && !deferred_) {
+        deferred_ = std::make_unique<gx::DeferredCopies>(*backend_, memory_.mem1(), memory_.mem1_alias());
+        gx_.set_deferred_copies(deferred_.get());
+        texture_cache_.set_resident([this](std::uint32_t address, gx::TextureFormat format, int width, int height) {
+            return deferred_->texture(address, format, width, height);
+        });
+        texture_cache_.set_before_read([this](std::uint32_t at, std::size_t bytes) { deferred_->prepare_access(at, bytes); });
+    } else if (!enabled && deferred_) {
+        deferred_->resolve_all();
+        gx_.set_deferred_copies(nullptr);
+        texture_cache_.set_resident({});
+        texture_cache_.set_before_read({});
+        deferred_.reset();
+    }
+    return true;
+}
 
 void GameCube::run_field() {
+    execute_field<false>(nullptr);
+    end_field();
+}
+
+void GameCube::run_profiled_field(InstructionProfile& profile) {
+    execute_field<true>(&profile);
+    end_field();
+}
+
+void GameCube::end_field() {
+    gx_.sync();
+    // Draws can go on into the next field if the backend keeps the order. The profile has to
+    // hold whole fields, though.
+    if (draws_ && (!backend_->queues_calls() || backend_->profile.enabled)) draws_->drain();
+    if (draws_ && memory_shared_) draws_->wait_loaded();
+    if (deferred_) deferred_->end_field();
+}
+
+template<bool Profile>
+void GameCube::execute_field(InstructionProfile* profile) {
+    using Clock = std::chrono::steady_clock;
+    const auto elapsed = [](Clock::time_point start) {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now() - start).count());
+    };
+    // Whoever has asked for the memory may have edited RAM directly between fields.
+    if (cpu_jit_ && memory_shared_) cpu_jit_->recheck_code();
     const std::uint64_t fields_before = vi_.fields();
-    while (vi_.fields() == fields_before) step();
+    if constexpr (!Profile) {
+        if (!cpu_jit_ && !idle_skip_) {
+            while (vi_.fields() == fields_before) step();
+            return;
+        }
+    }
+    std::uint32_t last = cpu_.pc();
+    while (vi_.fields() == fields_before) {
+        const auto before = std::exchange(last, cpu_.pc());
+        if constexpr (!Profile) {
+            if (!cpu_jit_ || !worth_native(last, before) || !run_jit_block(last)) {
+                step();
+            } else if (cpu_jit_->interpret_next() && vi_.fields() == fields_before) {
+                last = cpu_.pc();
+                step();
+            }
+        } else {
+            std::uint32_t count = 0;
+            if (cpu_jit_ && worth_native(last, before)) {
+                const auto begin = Clock::now();
+                count = run_jit_block(last);
+                auto& sample = count ? profile->native : profile->fallback;
+                sample.ns += elapsed(begin);
+                ++sample.calls;
+                sample.instructions += count;
+            }
+            if (!count) {
+                const auto& s = cpu_.state();
+                const bool pending = (s.msr & Gekko::kMsrEe) && (s.external_interrupt || s.decrementer_pending);
+                const auto addr = cpu_.translate(last, true, false);
+                // Never perform an extra fetch from a device to collect a profile.
+                const bool in_ram = !pending && addr && std::uint64_t{*addr} + 4 <= memory_.mem1().size();
+                const auto word = in_ram ? memory_.read32(*addr) : 0u;
+                const auto fifo_before = gx_.counters().fifo_bytes;
+                const auto begin = Clock::now();
+                step();
+                const auto ns = elapsed(begin);
+                auto& sample = in_ram ? profile->interpreted[(std::uint64_t{last} << 32) | word]
+                                      : profile->interrupt;
+                ++sample.calls;
+                ++sample.instructions;
+                sample.ns += ns;
+                // A VI event during step() moves the completed counters to last_field().
+                const auto& counters = vi_.fields() == fields_before ? gx_.counters() : gx_.last_field();
+                if (counters.fifo_bytes > fifo_before) {
+                    ++sample.burst_calls;
+                    sample.burst_ns += ns;
+                }
+            }
+        }
+        if (idle_skip_ && last - 8u == cpu_.pc() && vi_.fields() == fields_before) skip_idle_loop();
+    }
 }
 
 void GameCube::step() {
-    if (!pc_trace_.empty()) {
-        pc_trace_[pc_trace_next_] = cpu_.pc();
-        if (++pc_trace_next_ == pc_trace_.size()) pc_trace_next_ = 0;
-        if (pc_trace_count_ < pc_trace_.size()) ++pc_trace_count_;
-    }
+    if (!pc_trace_.empty()) record_pc(cpu_.pc());
     const int cycles = cpu_.step();
     ++instructions_;
-    scheduler_.advance(static_cast<std::uint64_t>(cycles));
+    retire(static_cast<std::uint32_t>(cycles));
+}
+
+bool GameCube::set_cpu_jit(bool enabled) {
+    if (enabled && !GekkoJit::available()) return false;
+    if (enabled && !cpu_jit_) cpu_jit_ = std::make_unique<GekkoJit>(memory_.mem1(), 1, true);
+    const auto writes = enabled ? cpu_jit_->writes() : Mem1Writes{};
+    memory_.set_mem1_writes(writes);
+    di_.set_mem1_writes(writes);
+    dsp_.set_mem1_writes(writes);
+    exi_.set_mem1_writes(writes);
+    gx_.set_mem1_writes(writes);
+    texture_cache_.set_mem1_writes(writes);
+    cpu_.set_fastmem(enabled ? memory_.mem1() : std::span<std::uint8_t>{});
+    if (!enabled) cpu_jit_.reset();
+    return true;
+}
+
+std::uint64_t GameCube::cycles_until_interrupt() const {
+    const auto event = scheduler_.cycles_until_event();
+    const auto& state = cpu_.state();
+    if ((state.msr & Gekko::kMsrEe) != 0 && (state.external_interrupt || state.decrementer_pending)) return 0;
+    // Also with interrupts off: native code can switch them on.
+    if ((state.dec & 0x80000000u) != 0) return event;
+    const auto decrementer_cycles = (std::uint64_t{state.dec} + 1u) * 12u - cycle_remainder_;
+    return std::min(event, decrementer_cycles);
+}
+
+// A block that starts at `pc`, after the instruction at `before`, is worth compiling if the code
+// comes there often other than from the middle of another block: the instructions around an
+// event run one by one, and so does everything until it is hot.
+bool GameCube::worth_native(std::uint32_t pc, std::uint32_t before) {
+    constexpr std::uint64_t kLongestBlock = 64;
+    const bool inside = pc == before + 4 && !cpu_jit_->interpreted(before);
+    return inside || cycles_until_interrupt() < kLongestBlock ? cpu_jit_->hot(pc) : cpu_jit_->ready(pc);
+}
+
+std::uint32_t GameCube::run_jit_block(std::uint32_t& last) {
+    const auto limit = cycles_until_interrupt();
+    std::uint32_t count;
+    if (pc_trace_.empty()) {
+        count = cpu_jit_->run_chain(cpu_, limit, last);
+    } else {
+        const auto pc = cpu_.pc();
+        count = cpu_jit_->run(cpu_, limit);
+        if (!count) cpu_jit_->cool(pc);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            last = pc + i * 4u;
+            record_pc(last);
+        }
+    }
+    if (count != 0) {
+        jit_instructions_ += count;
+        instructions_ += count;
+        retire(count);
+    }
+    cpu_jit_->check(cpu_);
+    return count;
+}
+
+void GameCube::skip_idle_loop() {
+    // The guest has just branched back to a three-instruction polling loop. Each whole trip
+    // leaves PC, NPC, r0 and CR unchanged if the aligned, side-effect-free MEM1 word is still zero.
+    const auto& state = cpu_.state();
+    const auto expected_cr0 = (2u | (state.xer >> 31)) << 28;
+    if (state.gpr[0] != 0 || (state.cr & 0xF0000000u) != expected_cr0 || state.npc != state.pc) return;
+
+    const auto code = cpu_.translate(state.pc, true, false);
+    const auto ram_size = memory_.mem1().size();
+    // The three instruction fetches must share one BAT mapping and live in ordinary RAM.
+    if (!code || (*code & 3u) != 0 || (*code & 0xFFFu) > 0xFF4u ||
+        std::uint64_t{*code} + 12u > ram_size) return;
+    const auto load = memory_.read32(*code);
+    if ((load & 0xFFE00000u) != 0x80000000u || memory_.read32(*code + 4u) != 0x28000000u ||
+        memory_.read32(*code + 8u) != 0x4182FFF8u) return;  // lwz r0,d(rA); cmplwi r0,0; beq -8
+    const auto poll = cpu_.translate(ea_d(cpu_, load), false, false);
+    if (!poll || (*poll & 3u) != 0 || std::uint64_t{*poll} + 4u > ram_size ||
+        memory_.read32(*poll) != 0) return;
+
+    // Leave the boundary instruction to step(), so events and interrupts keep their normal
+    // ordering. The bound also keeps arithmetic and the decrementer's bulk update in range.
+    constexpr std::uint64_t max_cycles = 8'108'100;
+    const auto limit = std::min(max_cycles, cycles_until_interrupt());
+    if (limit <= 3) return;
+    const auto cycles = static_cast<std::uint32_t>((limit - 1) / 3 * 3);
+    if (!pc_trace_.empty()) {
+        const auto keep = static_cast<std::uint32_t>(std::min<std::size_t>(cycles, pc_trace_.size()));
+        for (std::uint32_t i = cycles - keep; i < cycles; ++i)
+            record_pc(state.pc + (i % 3u) * 4u);
+    }
+    idle_instructions_ += cycles;
+    instructions_ += cycles;
+    retire(cycles);
+}
+
+void GameCube::record_pc(std::uint32_t pc) {
+    pc_trace_[pc_trace_next_] = pc;
+    if (++pc_trace_next_ == pc_trace_.size()) pc_trace_next_ = 0;
+    if (pc_trace_count_ < pc_trace_.size()) ++pc_trace_count_;
+}
+
+void GameCube::retire(std::uint32_t cycles) {
+    scheduler_.advance(cycles);
     // The time base ticks once per 12 CPU cycles; the decrementer follows it.
-    cycle_remainder_ += static_cast<std::uint64_t>(cycles);
+    cycle_remainder_ += cycles;
     if (cycle_remainder_ >= 12) {
         cpu_.advance_timebase(cycle_remainder_ / 12);
         cycle_remainder_ %= 12;
     }
+    if (scheduler_.may_have_due()) dispatch_due_events();
+}
+
+// Keep exception handling off the per-instruction path so retire can be inlined.
+void GameCube::dispatch_due_events() {
     try {
         dispatch_events();
     } catch (const BusError& e) {
-        throw BusError(e, cpu_.pc());  // an event handler's bus error gets the PC it happened at
+        throw BusError(e, cpu_.pc());
     }
 }
 
@@ -101,7 +425,10 @@ void GameCube::dispatch_events() {
     while (const auto due = scheduler_.pop_due()) {
         switch (due->type) {
             case EventType::ViLine:
-                if (vi_.on_event(due->when)) gx_.end_field();
+                if (vi_.on_event(due->when)) {
+                    gx_.sync();
+                    gx_.end_field();
+                }
                 break;
             case EventType::DiTransfer: di_.on_event(); break;
             case EventType::SiPoll: si_.on_event(due->when); break;
@@ -109,6 +436,9 @@ void GameCube::dispatch_events() {
             case EventType::AiDmaStart: dsp_.on_ai_dma_start(); break;
             case EventType::AiDmaBlock: dsp_.on_ai_dma_block(due->when); break;
             case EventType::AiSample: ai_.on_event(); break;
+            case EventType::DspMail: dsp_.on_mail_due(); break;
+            case EventType::CardDone: exi_.on_card_done(); break;
+            case EventType::CardDma: exi_.on_card_dma_done(); break;
             case EventType::Count: break;
         }
     }
@@ -128,7 +458,19 @@ std::vector<std::uint32_t> GameCube::recent_pcs() const {
     return pcs;
 }
 
-Image GameCube::xfb() const { return vi_.xfb_image(memory_.mem1()); }
+Image GameCube::xfb() const {
+    if (deferred_) {
+        // Both fields of the largest picture: 640 pixels, 576 lines, any line stride.
+        for (const auto at : {vi_.xfb_top(), vi_.xfb_bottom()}) deferred_->prepare_access(at, 255 * 32 * 576);
+    }
+    return vi_.xfb_image(memory_.mem1());
+}
+
+gx::SharedPicture GameCube::shared_xfb() const {
+    if (!deferred_) return {};
+    const auto scan = vi_.scanout();
+    return scan.height ? deferred_->show(scan.address, scan.stride, scan.width, scan.height) : gx::SharedPicture{};
+}
 
 Stats GameCube::stats() const {
     Stats s;

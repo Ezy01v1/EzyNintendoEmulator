@@ -1,6 +1,6 @@
 // VR4300 JIT: the branches as native code, with the interpreter's exact results
 // (Vr4300::branch and its callers in vr4300_ops.cpp):
-//  - targets come from the virtual address of the delay slot (the block's kseg0 address);
+//  - targets come from the virtual address of the delay slot (the block's);
 //  - the links (JAL, JALR, the REGIMM -AL forms) are the branch's address + 8, written
 //    after the compared or jumped-to register was read (JALR rd == rs jumps to the old
 //    value), and by the -AL forms even when the branch is not taken;

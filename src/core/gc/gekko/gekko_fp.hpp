@@ -10,6 +10,8 @@
 // frsp and fctiw[z] do set FI, FR and XX. Enabled exceptions (FE0/FE1) are not taken; with
 // VE or ZE set, the scalar instructions leave frD alone, as the PEM says.
 
+#include "common/float_bits.hpp"
+
 #include <array>
 #include <bit>
 #include <cfenv>
@@ -123,25 +125,7 @@ inline double round_frc(double c) {
 
 // lfs and psq_l's float type: a single widened to a double exactly. No rounding and no
 // quieting: a signaling NaN stays signaling; a denormal single becomes a normal double.
-inline u64 single_to_double(u32 word) {
-    const u64 x = word;
-    const u32 exp = (word >> 23) & 0xFF;
-    const u32 frac = word & 0x7FFFFF;
-    if (exp == 0 && frac != 0) {
-        u64 e = 1023 - 126;
-        u64 f = frac;
-        do {
-            f <<= 1;
-            --e;
-        } while ((f & 0x800000) == 0);
-        return ((x & 0x80000000) << 32) | (e << 52) | ((f & 0x7FFFFF) << 29);
-    }
-    // Sign and exponent MSB copied, then three copies of the complemented MSB (a normal
-    // number) or of the MSB itself (zero, infinity, NaN), then the rest of the word.
-    const u64 msb = (x >> 30) & 1;
-    const u64 fill = (exp != 0 && exp != 0xFF) ? (msb ^ 1) : msb;
-    return ((x & 0xC0000000) << 32) | (fill * 0x3800000000000000) | ((x & 0x3FFFFFFF) << 29);
-}
+using ezy::single_to_double;
 
 // stfs: a double narrowed to a single by selecting bits, with no rounding. Values in the
 // single denormal range are denormalized (truncating); smaller ones are undefined in the PEM

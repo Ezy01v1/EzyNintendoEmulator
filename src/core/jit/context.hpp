@@ -22,6 +22,14 @@ struct PageBarrierView {
 // The backend reads `failed` as one byte.
 static_assert(sizeof(std::atomic<bool>) == 1 && std::atomic<bool>::is_always_lock_free);
 
+// A device port that collects the bytes stored to it, in memory order. Filling it is the
+// device's work: Context::fill_gather.
+struct GatherBuffer {
+    static constexpr std::uint32_t kSize = 32;
+    std::uint32_t count = 0;
+    std::uint8_t data[kSize]{};
+};
+
 // What every compiled block receives as its only argument. The pointers (guest, ram,
 // code_pages) must not change while a block runs: the block may keep them in registers.
 struct Context {
@@ -33,6 +41,16 @@ struct Context {
     std::int64_t budget;                 // cycles the current block may still use (strict)
     std::int64_t extra_cycles;           // dynamic cycles added by helpers in this block
     void* user;                          // the front-end
+    GatherBuffer* gather;                // nullptr: the port cannot be reached now
+    std::uint64_t gathered;              // stores native code put there
+    std::uint32_t gather_full;           // set to 1 by an exit at a store that would fill it
+    // Does the store that fills the port: the low `bytes` of value. Set whenever gather is.
+    enum Fill : std::uint32_t { kFilled = 0, kNotFilled = 1, kFilledAndLeave = 2 };
+    std::uint32_t (*fill_gather)(Context*, std::uint64_t value, std::uint32_t bytes) noexcept;
+    std::uint8_t* scratchpad;            // a second, small RAM; nullptr: it cannot be reached now
+    // Where the RAM behind another address is, for `bytes` there, or nullptr: for a checked access
+    // out of the other reaches. For a store it has done what a store must (marks, code).
+    std::uint8_t* (*far_ram)(Context*, std::uint32_t paddr, std::uint32_t bytes, std::uint32_t store) noexcept;
     // The slow path the backend calls; noexcept, set by the front-end. No C++ exception may
     // cross a native frame. (A barrier's slow path is an exit, not a call: IrBuilder::barrier.)
     std::uint32_t (*code_write)(Context*, std::uint32_t paddr, std::uint32_t bytes) noexcept;  // 1 = compiled code changed

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <span>
 
+#include "n64/cart_save.hpp"
 #include "n64/cartridge.hpp"
 #include "n64/mi.hpp"
 #include "n64/scheduler.hpp"
@@ -17,7 +18,7 @@ class Pi {
 public:
     [[nodiscard]] std::uint32_t read(std::uint32_t offset) const;
     void write(std::uint32_t offset, std::uint32_t value, Mi& mi, Scheduler& scheduler, std::span<std::uint8_t> rdram,
-               const Cartridge& cart);
+               const Cartridge& cart, CartSave& save);
     void finish_dma(Mi& mi);
     [[nodiscard]] bool busy() const { return busy_; }
 
@@ -27,7 +28,8 @@ public:
     }
 
 private:
-    void copy_to_rdram(std::uint32_t length, std::span<std::uint8_t> rdram, const Cartridge& cart);
+    void copy_to_rdram(std::uint32_t length, std::span<std::uint8_t> rdram, const Cartridge& cart, const CartSave& save);
+    void copy_from_rdram(std::uint32_t length, std::span<const std::uint8_t> rdram, CartSave& save);
     // Duration in CPU cycles of a DMA of `length` bytes on the domain of `cart_addr`.
     [[nodiscard]] std::uint64_t dma_cycles(std::uint32_t cart_addr, std::uint32_t length) const;
 

@@ -23,7 +23,7 @@ struct Block {
     std::uint32_t key = 0;               // mode key it was compiled for
     std::uint32_t paddr = 0, words = 0;  // never crosses a 4 KiB page
     std::uint32_t min_cycles = 0;        // static cycles of the whole block
-    std::span<const BlockExit> exits;    // indexed by the tag BlockFn returns
+    std::span<const BlockExit> exits;    // indexed by IR exit id
     std::span<const std::uint32_t> code; // the words compiled (for the check mode)
 };
 
@@ -63,8 +63,11 @@ public:
     // unaligned, outside RAM, crosses a 4 KiB page or `code` does not hold `words` words.
     const Block& insert(const Block& block, std::span<const BlockExit> exits, std::span<const std::uint32_t> code);
     // Drops every block of every page overlapping [begin, end) and clears those marks.
-    // Returns true if any block existed.
+    // Returns true if any block existed. With keep_untouched(), a page where the range holds no
+    // word of a block keeps its blocks and its mark.
     bool invalidate(std::uint32_t begin, std::uint32_t end);
+    // For games that keep data next to their code: writing it does not recompile the page.
+    void keep_untouched(bool enabled) { keep_untouched_ = enabled; }
     void flush();  // everything, including the code buffer
 
     [[nodiscard]] CodeBuffer& code() { return code_; }
@@ -83,6 +86,9 @@ private:
 
     void* arena_alloc(std::size_t bytes);
 
+    [[nodiscard]] bool holds_code(std::uint32_t page, std::uint32_t begin, std::uint32_t end) const;
+
+    bool keep_untouched_ = false;
     std::uint32_t ram_size_;
     CodeBuffer code_;
     CodePages pages_;

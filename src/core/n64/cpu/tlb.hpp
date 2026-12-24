@@ -25,10 +25,13 @@ public:
     void write(int index, const Cop0& cop0);  // TLBWI / TLBWR
     void read(int index, Cop0& cop0) const;   // TLBR
     [[nodiscard]] int probe(const Cop0& cop0) const;  // TLBP: index, or -1
+    // Changes whenever an entry may have: what a cache of translations compares.
+    [[nodiscard]] std::uint32_t version() const { return version_; }
 
     template <class Ar>
     void serialize(Ar& ar) {
         ar(entries_);
+        if constexpr (Ar::kLoading) ++version_;
     }
 
 private:
@@ -42,6 +45,7 @@ private:
     [[nodiscard]] static bool matches(const Entry& e, std::uint64_t vaddr, std::uint8_t asid);
 
     std::array<Entry, 32> entries_{};
+    std::uint32_t version_ = 0;  // host bookkeeping, not saved
 };
 
 }  // namespace ezy::n64

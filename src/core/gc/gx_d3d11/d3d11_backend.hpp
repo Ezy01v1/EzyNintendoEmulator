@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -22,6 +23,8 @@ namespace ezy::gc::gx {
 //   shader passes the position, both colour channels and the eight texture coordinates; its
 //   pixel shader is generated from the DrawState's PixelShaderKey (hlsl_gen.hpp) and cached
 //   per key, with PixelConstants in constant buffer b0 and texture map i in t<i>/s<i>.
+//   With a `shader_cache` file (shader_cache.hpp) the ones compiled in earlier runs are created
+//   with the device, and new ones are added to it.
 // - Draw: viewport (with its depth range), scissor, depth (enable, function, update), the
 //   textures the TEV stages sample (a sampling stage without a texture throws BackendError),
 //   and the BlendState: dual-source blending (the 8-bit TEV alpha is the second output) with
@@ -33,8 +36,14 @@ namespace ezy::gc::gx {
 //   and no per-channel mask): its pixel shader outputs the colour and, through SV_Depth, the
 //   depth; the blend write mask picks RGB and/or alpha, the depth test is ALWAYS with writes
 //   only when depth is cleared.
+// - Scale: with `scale` 2 to 4, the EFB drawn into has that many times the pixels each way, for
+//   sharper pictures than the console's. What the game reads (read_*, read_copy) still is
+//   640x528, the middle one of each group of pixels; copy_texture and show_copy give the larger
+//   size where the copy was made with it.
 // - Errors: any failed HRESULT throws BackendError with d3d11_error_message.
-[[nodiscard]] std::unique_ptr<Backend> make_d3d11_backend(bool warp);
+[[nodiscard]] std::unique_ptr<Backend> make_d3d11_backend(bool warp, bool anisotropic = false,
+                                                         const std::filesystem::path& shader_cache = {},
+                                                         int scale = 1);
 
 // The message of a failed Direct3D call `call` (an HRESULT `hr`): the call and the HRESULT in
 // hex; for DXGI_ERROR_DEVICE_REMOVED and DXGI_ERROR_DEVICE_RESET (a lost device), also the

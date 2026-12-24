@@ -33,6 +33,7 @@ Tlb::Result Tlb::translate(std::uint64_t vaddr, std::uint8_t asid) const {
 }
 
 void Tlb::write(int index, const Cop0& cop0) {
+    ++version_;
     Entry& e = entries_[static_cast<std::size_t>(index & 31)];
     // PageMask bits come in pairs (4 KB, 16 KB, ... 16 MB); the TLB keeps a pair only when
     // its upper bit is set (n64-systemtest: 0x2000 reads back as 0).

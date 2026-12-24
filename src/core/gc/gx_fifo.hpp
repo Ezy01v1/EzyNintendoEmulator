@@ -1,21 +1,30 @@
 #pragma once
 
+#include "gc/mem1_writes.hpp"
+
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <span>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "gc/gx/backend.hpp"
 #include "gc/gx/gx_state.hpp"
+#include "gc/gx/primitives.hpp"
 #include "gc/gx/vertex_loader.hpp"
 #include "gc/gx_vertex.hpp"
 #include "gc/mmio.hpp"
+#include "gc/omissions.hpp"
 
 namespace ezy::gc {
+
+namespace gx { class DeferredCopies; }
 
 class Pi;
 
@@ -139,6 +148,7 @@ struct GxCounters {
 // Any other offset (the bounding box and the performance counters) throws BusError.
 class GxFifo final : public WriteGatherPipe {
 public:
+    void set_mem1_writes(Mem1Writes writes) { writes_ = writes; }
     static constexpr std::uint32_t kBurst = 32;
 
     // `mem1` is MEM1 in guest order (Memory::mem1()); the PE and CP causes go to `pi`, the
@@ -147,7 +157,22 @@ public:
     GxFifo(const GxFifo&) = delete;
     GxFifo& operator=(const GxFifo&) = delete;
 
+    ~GxFifo() override;
+
+    // Has a thread of its own run the commands, reading `mem1`, a view of MEM1 it can use while
+    // the Gekko runs. The Gekko waits for it where it could tell the difference from running
+    // them at once, as without the thread: a draw done, a token or an EFB copy in the FIFO, any
+    // access to the CP's or PE's registers, and sync(). Sinks and the backend are then called
+    // on that thread. (What the guest changes in MEM1 before one of those points can reach
+    // earlier commands, as on the console.)
+    void start_thread(std::span<const std::uint8_t> mem1);
+    void stop_thread();
+    // Until every command written so far is done. Throws what one threw.
+    void sync();
+
+    jit::GatherBuffer* buffer() noexcept override { return &gather_; }
     void write(std::span<const std::uint8_t> bytes) override;
+    void store(std::uint64_t value, unsigned bytes) override;
     // The PI's FIFO reset (PI 0x18 bit 0, GXAbortFrame): the gathered bytes and the CP's
     // partial command are dropped (Dolphin's ResetGatherPipe and ResetVideoBuffer).
     void reset_pipe();
@@ -175,12 +200,32 @@ public:
     // which reads back black.
     void set_backend(gx::Backend* backend) { backend_ = backend ? backend : own_backend_.get(); }
     [[nodiscard]] gx::Backend& backend() { return *backend_; }
+    // Not owned; nullptr (the default) copies synchronously.
+    void set_deferred_copies(gx::DeferredCopies* deferred) { deferred_ = deferred; }
+    // MEM1 is stable within synchronous CP execution until the next EFB copy.
+    [[nodiscard]] std::uint64_t mem1_epoch() const { return mem1_epoch_; }
 
     using DrawSink = std::function<void(std::uint8_t primitive, std::uint8_t vat, std::vector<gx::LoadedVertex>&&)>;
     using BpSink = std::function<void(std::uint32_t)>;
     // See the class comment; an empty function removes the sink.
-    void set_draw_sink(DrawSink sink) { draw_sink_ = std::move(sink); }
+    void set_draw_fence(std::function<void()> fence) { fence_ = std::move(fence); }
+    // A consumer may exchange the vertex buffer for reusable storage.
+    using BatchSink = std::function<void(std::span<const gx::PrimitiveRange>, std::vector<gx::LoadedVertex>&)>;
+    void set_draw_sink(DrawSink sink) { draw_sink_ = std::move(sink); batch_sink_ = {}; }
+    void set_batch_sink(BatchSink sink) { batch_sink_ = std::move(sink); draw_sink_ = {}; }
+    // Instead of the batch sink: the commands as they are, for a sink that decodes them
+    // (gx::load_batch), possibly later and on another thread. A batch from a display list
+    // points into MEM1, another is only valid during the call. `loaded` has to wait until no
+    // earlier batch will be read from MEM1: the guest is about to learn that the GX is done
+    // with what it sent. The state's last normal is the sink's business (gx::take_last_normal).
+    struct RawSink {
+        std::function<void(const gx::RawBatch&, bool in_mem1)> batch;
+        std::function<void()> loaded;
+    };
+    void set_raw_sink(RawSink sink) { raw_sink_ = std::move(sink); }
     void set_bp_sink(BpSink sink) { bp_sink_ = std::move(sink); }
+    // Not owned; nullptr (the default): what is not modeled throws.
+    void set_omissions(Omissions* omissions) { omissions_ = omissions; }
 
 private:
     struct CpRegs final : MmioHandler {
@@ -201,9 +246,10 @@ private:
     };
     // Where a run of commands comes from, for the addresses in errors.
     struct Source {
-        bool list;            // a display list (else the FIFO's queued blocks)
-        std::uint32_t base;   // the list's address
-        std::size_t origin;   // the FIFO: the run's first byte's index in pending_
+        bool list;            // a display list (else the FIFO)
+        bool linear;          // `base` is where the run is in MEM1: a list, or FIFO blocks in place
+        std::uint32_t base;
+        std::size_t origin;   // else: the run's first byte's index in pending_
     };
 
     std::uint16_t cp_read16(std::uint32_t offset);
@@ -215,6 +261,12 @@ private:
     // Reads and runs the FIFO while the CP may (see the class comment), then updates the CP
     // cause.
     void run_cp();
+    void consume();
+    // The thread.
+    void notice_burst();  // the Gekko has completed one that the thread will read
+    void submit();
+    void work();
+    void await_gekko();   // on it, before what the Gekko can see at once
     // Runs the complete commands at the start of `data`. `pos` ends as the bytes they took (a
     // command cut short by the end of `data` is left); it moves past each command as it
     // completes, so after a throw it is the offending command's offset.
@@ -227,6 +279,8 @@ private:
     void efb_copy(std::uint32_t copy, std::uint32_t at);
     [[nodiscard]] std::uint32_t address_of(const Source& source, std::size_t offset) const;
 
+    void wait_loaded() const { if (raw_sink_.loaded) raw_sink_.loaded(); }
+
     // The CP register a FIFO offset (0x20-0x3E) is a half of.
     std::uint32_t& fifo_register(std::uint32_t offset);
     [[nodiscard]] bool at_breakpoint() const;
@@ -236,11 +290,14 @@ private:
 
     Pi& pi_;
     std::span<std::uint8_t> mem1_;
+    Mem1Writes writes_;
+    gx::DeferredCopies* deferred_ = nullptr;
+    Omissions* omissions_ = nullptr;
     CpRegs cp_regs_{*this};
     PeRegs pe_regs_{*this};
 
-    std::array<std::uint8_t, kBurst> gather_{};
-    std::size_t gathered_ = 0;
+    jit::GatherBuffer gather_;
+    static_assert(jit::GatherBuffer::kSize == kBurst);
 
     // CP
     std::uint16_t cp_ctrl_ = 0, perf_select_ = 0;
@@ -254,8 +311,30 @@ private:
     gx::State state_;
     std::unique_ptr<gx::Backend> own_backend_ = gx::make_null_backend();
     gx::Backend* backend_ = own_backend_.get();
+    std::uint64_t mem1_epoch_ = 0;
     DrawSink draw_sink_;
+    BatchSink batch_sink_;
+    RawSink raw_sink_;
+    std::function<void()> fence_;
+    std::vector<gx::PrimitiveRange> ranges_;
+    std::vector<gx::LoadedVertex> batch_;
     BpSink bp_sink_;
+
+    // The thread, if it runs. Counts are bursts since it started.
+    struct Worker {
+        std::thread thread;
+        std::uint64_t written = 0;                 // the Gekko's: completed, submitted or not
+        std::uint64_t given = 0;                   // the Gekko's copy of `submitted`
+        std::uint8_t last = 0;                     // the last byte written
+        bool sync_next = false;                    // a command to wait for may end in the next burst
+        alignas(64) std::atomic<std::uint64_t> submitted{0};
+        alignas(64) std::atomic<std::uint64_t> done{0};
+        std::atomic<bool> waiting{false};          // the Gekko is in sync()
+        std::atomic<bool> wanted{false};           // the thread needs it there
+        std::exception_ptr failure;                // with it nothing more runs
+    };
+    std::unique_ptr<Worker> worker_;
+    std::span<const std::uint8_t> read_;  // MEM1 for whoever runs the commands
 
     // PE
     std::uint16_t pe_ctrl_ = 0;  // the two enables

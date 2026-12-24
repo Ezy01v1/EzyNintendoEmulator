@@ -29,15 +29,15 @@ void State::load_cp(std::uint8_t reg, std::uint32_t value) {
         case 0x00:
         case 0x10:
         case 0x20: return;  // performance-metric commands (UNKNOWN_00/10/20): accepted, no effect
-        case 0x30: cp_matrix_index_[0] = value; return;  // MATINDEX_A: accepted, stored
-        case 0x40: cp_matrix_index_[1] = value; return;  // MATINDEX_B: accepted, stored
-        case 0x50: vertex_.vcd_lo = value; return;
-        case 0x60: vertex_.vcd_hi = value; return;
-        case 0x70: vertex_.vat_a[reg & 7u] = value; return;
-        case 0x80: vertex_.vat_b[reg & 7u] = value; return;
-        case 0x90: vertex_.vat_c[reg & 7u] = value; return;
-        case 0xA0: array_base_[reg & 15u] = value & kPhysicalMask; return;
-        case 0xB0: array_stride_[reg & 15u] = value & 0xFF; return;
+        case 0x30: set(cp_matrix_index_[0], value); return;  // MATINDEX_A: accepted, stored
+        case 0x40: set(cp_matrix_index_[1], value); return;  // MATINDEX_B: accepted, stored
+        case 0x50: set(vertex_.vcd_lo, value); return;
+        case 0x60: set(vertex_.vcd_hi, value); return;
+        case 0x70: set(vertex_.vat_a[reg & 7u], value); return;
+        case 0x80: set(vertex_.vat_b[reg & 7u], value); return;
+        case 0x90: set(vertex_.vat_c[reg & 7u], value); return;
+        case 0xA0: set(array_base_[reg & 15u], value & kPhysicalMask); return;
+        case 0xB0: set(array_stride_[reg & 15u], value & 0xFF); return;
         default: throw GxError("LOAD_CP_REG of the unknown CP register " + hex(reg, 2), reg);
     }
 }
@@ -62,7 +62,7 @@ void State::load_xf(std::uint16_t addr, std::span<const std::uint32_t> values) {
                           a);
         }
     }
-    for (std::size_t i = 0; i < values.size(); ++i) xf_[addr + i] = values[i];
+    for (std::size_t i = 0; i < values.size(); ++i) set(xf_[addr + i], values[i]);
 }
 
 void State::load_indexed(int which, std::uint32_t word) {
@@ -85,7 +85,7 @@ void State::load_indexed(int which, std::uint32_t word) {
     }
     for (std::uint32_t i = 0; i < count; ++i) {
         const std::uint8_t* p = mem1_.data() + from + 4 * i;
-        xf_[addr + i] = std::uint32_t{p[0]} << 24 | std::uint32_t{p[1]} << 16 | std::uint32_t{p[2]} << 8 | p[3];
+        set(xf_[addr + i], std::uint32_t{p[0]} << 24 | std::uint32_t{p[1]} << 16 | std::uint32_t{p[2]} << 8 | p[3]);
     }
 }
 
@@ -216,6 +216,8 @@ void State::load_bp(std::uint32_t word) {
             c[2] = s11(stored & 0x7FF), c[1] = s11(stored >> 12 & 0x7FF);
         }
     }
+    // A palette can change without its registers; what only triggers something is no state.
+    if (reg == 0x65 || (reg != kBpMask && bp_[reg] != stored && !bp_has_side_effect(reg))) ++version_;
     if (reg != kBpMask) bp_[kBpMask] = kBpValueMask;
     bp_[reg] = stored;
 }

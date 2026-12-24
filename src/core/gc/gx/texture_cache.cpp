@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
+#include <iterator>
 
 #include "gc/gx/gx_state.hpp"
 #include "gc/gx/texture_decode.hpp"
@@ -37,6 +39,14 @@ TextureSampler sampler(const State& state, unsigned unit) {
 
 std::uint64_t content_hash(std::span<const std::uint8_t> image, std::span<const std::uint16_t> palette) {
     std::uint64_t hash = 14695981039346656037ull;
+    // The cache always compares the actual bytes before reusing a handle.
+    // Process the full tiles a word at a time for the backend's content key.
+    while (image.size() >= sizeof(std::uint64_t)) {
+        std::uint64_t chunk;
+        std::memcpy(&chunk, image.data(), sizeof(chunk));
+        hash = std::rotl(hash ^ chunk, 27) * 1099511628211ull;
+        image = image.subspan(sizeof(chunk));
+    }
     for (const auto byte : image) hash = (hash ^ byte) * 1099511628211ull;
     for (const auto word : palette) hash = (hash ^ word) * 1099511628211ull;
     return hash;
@@ -49,6 +59,10 @@ TextureCache::~TextureCache() {
 }
 
 TextureHandle TextureCache::get(const State& state, unsigned unit) {
+    return lookup(state, unit, 0);
+}
+
+TextureHandle TextureCache::lookup(const State& state, unsigned unit, std::uint64_t epoch) {
     if (unit >= 8) throw GxError("GX texture unit is outside 0..7", 0x88);
     if ((state.texture_register(0x8C, unit) & (1u << 21)) != 0) {
         throw GxError("manually cached GX textures are not implemented", 0x8C);
@@ -63,6 +77,10 @@ TextureHandle TextureCache::get(const State& state, unsigned unit) {
     }
     const auto mem1 = state.mem1();
     if (address + size > mem1.size()) throw GxError("GX texture is outside MEM1", 0x94);
+    if (resident_ && levels == 1 && palette_size(format) == 0) {
+        if (const auto handle = resident_(address, format, width(image), height(image)); handle.id) return handle;
+    }
+    if (before_read_) before_read_(address, size);
     const auto bytes = mem1.subspan(address, size);
 
     auto tlut = TlutFormat::IA8;
@@ -73,15 +91,27 @@ TextureHandle TextureCache::get(const State& state, unsigned unit) {
         tlut = static_cast<TlutFormat>(palette_reg >> 10);
         palette = state.palette((palette_reg & 0x3FF) * 256, count);
     }
-    const TextureKey key{address, image, palette_reg, content_hash(bytes, palette), levels};
-    const auto cached = std::ranges::find_if(entries_, [&](const Entry& entry) {
-        return entry.key == key && std::ranges::equal(entry.bytes, bytes) && std::ranges::equal(entry.palette, palette);
-    });
-    if (cached != entries_.end()) {
-        entries_.splice(entries_.begin(), entries_, cached);
-        return entries_.front().handle;
+    // The byte comparison detects changes from every MEM1 writer, including DMA. It is not
+    // needed while no page of the texture has been written.
+    // Only a new backend texture needs a content hash.
+    const auto written = writes_.generations && size ? writes_.sum(address, size) : 0;
+    const auto [first, last] = by_address_.equal_range(address);
+    for (auto it = first; it != last; ++it) {
+        const auto entry = it->second;
+        if (entry->key.image == image && entry->key.palette == palette_reg &&
+            entry->key.levels == levels && std::ranges::equal(entry->palette, palette) &&
+            ((epoch && entry->verified_epoch == epoch) || (writes_.generations && entry->written == written) ||
+             std::ranges::equal(entry->bytes, bytes))) {
+            // TLUT loads can change the palette even within a single display list.
+            entry->verified_epoch = epoch;
+            entry->written = written;
+            entries_.splice(entries_.begin(), entries_, entry);
+            return entry->handle;
+        }
     }
 
+    ScopedTimer timer(backend_.profile, &Profile::new_texture);
+    const TextureKey key{address, image, palette_reg, content_hash(bytes, palette), levels};
     auto decoded = decode_texture(format, width(image), height(image), bytes, palette, tlut);
     auto offset = texture_size(format, width(image), height(image));
     for (unsigned level = 1; level < levels; ++level) {
@@ -90,27 +120,44 @@ TextureHandle TextureCache::get(const State& state, unsigned unit) {
         decoded.insert(decoded.end(), mip.begin(), mip.end());
         offset += texture_size(format, w, h);
     }
-    entries_.push_front({key, {bytes.begin(), bytes.end()}, {palette.begin(), palette.end()}, {}});
+    const auto cost = bytes.size_bytes() + palette.size_bytes() + decoded.size() * sizeof(std::uint32_t);
+    // A backend without a queue of its own must not be drawing now.
+    if (fence_) fence_();
+    entries_.push_front({key, {bytes.begin(), bytes.end()}, {palette.begin(), palette.end()}, {}, cost, epoch, written});
     try {
         entries_.front().handle = backend_.texture(key, width(image), height(image), decoded);
+        by_address_.emplace(address, entries_.begin());
     } catch (...) {
+        if (entries_.front().handle.id) backend_.release_texture(entries_.front().handle);
         entries_.pop_front();
         throw;
     }
-    constexpr std::size_t kCachedTextures = 32;  // A draw can reference at most eight units.
-    if (entries_.size() > kCachedTextures) {
-        backend_.release_texture(entries_.back().handle);
+    // Bound both small textures and the combined CPU + GPU payload. Keep at least
+    // eight most recently used handles alive while binding a single draw.
+    resident_bytes_ += cost;
+    constexpr std::size_t budget = 96 * 1024 * 1024;
+    while (entries_.size() > 1024 || (resident_bytes_ > budget && entries_.size() > 8)) {
+        const auto victim = std::prev(entries_.end());
+        const auto [begin, end] = by_address_.equal_range(victim->key.address);
+        for (auto it = begin; it != end; ++it) {
+            if (it->second == victim) {
+                by_address_.erase(it);
+                break;
+            }
+        }
+        resident_bytes_ -= victim->cost;
+        backend_.release_texture(victim->handle);
         entries_.pop_back();
     }
     return entries_.front().handle;
 }
 
-void TextureCache::bind_draw_textures(const State& state, DrawState& draw) {
+void TextureCache::bind_draw_textures(const State& state, DrawState& draw, std::uint64_t epoch) {
     const auto bind = [&](unsigned unit) {
         unit &= 7;
         if (draw.textures[unit].id == 0) {
             draw.samplers[unit] = sampler(state, unit);
-            draw.textures[unit] = get(state, unit);
+            draw.textures[unit] = lookup(state, unit, epoch);
         }
     };
     const PixelShaderKey& key = draw.pixel;

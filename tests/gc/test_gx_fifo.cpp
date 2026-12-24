@@ -4,7 +4,9 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -14,6 +16,8 @@
 #include "gc/gekko/gekko.hpp"
 #include "gc/gx_fifo.hpp"
 #include "gc/gx/backend.hpp"
+#include "gc/gx/draw_queue.hpp"
+#include "gc/gx/transform.hpp"
 #include "gc/gx/vertex_loader.hpp"
 #include "gc/gx_vertex.hpp"
 #include "gc/memory.hpp"
@@ -179,10 +183,16 @@ TEST_CASE("pipe writes reach the FIFO in 32-byte bursts and wrap from end to bas
     }
     for (std::uint32_t i = 32; i < 96; ++i) CHECK(ram_at(0x10000 + i) == i);
     CHECK(pi.fifo_write_pointer() == 0x10000);
+    // It says that it has wrapped until the CPU writes it: how GXEndDisplayList knows that a list
+    // did not fit.
+    CHECK(pi.read32(kPiFifoWptr) == (0x10000u | 1u << 26));
     for (int i = 0; i < 32; ++i) mem.write8(Memory::kPipeBase, byte());
     for (std::uint32_t i = 0; i < 32; ++i) CHECK(ram_at(0x10000 + i) == 96 + i);  // back at the base
     CHECK(ram_at(0x10060) == 0);                                                     // never past the end
     CHECK(pi.fifo_write_pointer() == 0x10020);
+    CHECK(pi.read32(kPiFifoWptr) == (0x10020u | 1u << 26));
+    pi.write32(kPiFifoWptr, 0x10020);
+    CHECK(pi.read32(kPiFifoWptr) == 0x10020u);
     CHECK(gx.counters().fifo_bytes == 128);
 
     SUBCASE("linked, the CP's write pointer and distance follow each burst within the CP's FIFO") {
@@ -938,7 +948,18 @@ TEST_CASE("the machine draws the FIFO's primitives through transform and assembl
         c.f32(-0.5f).f32(-0.5f).f32(-0.5f).f32(0).f32(0.5f).f32(-0.5f).f32(0.5f).f32(-0.5f).f32(-0.5f);
     };
     triangle(setup);
+    auto& profile = gc->backend().profile;
+    CHECK(profile.run_cp.calls == 0);
+    profile.enabled = true;
     gc->gx().write(setup.pad().b);
+    CHECK(profile.run_cp.calls == setup.b.size() / 32);
+    CHECK(profile.load_vertices.calls == 1);
+    CHECK(profile.transform.calls == 1);
+    CHECK(profile.assemble.calls == 1);
+    CHECK(profile.draw_state.calls == 1);
+    CHECK(profile.textures.calls == 1);
+    CHECK(profile.draw.calls == 1);
+    CHECK(profile.vertex_map.calls == 0);
     auto& backend = static_cast<gx::NullBackend&>(gc->backend());
     CHECK(backend.draws() == 1);
     CHECK(backend.triangles() == 1);
@@ -947,11 +968,334 @@ TEST_CASE("the machine draws the FIFO's primitives through transform and assembl
     culled.bp(0x00, 3u << 14);
     triangle(culled);
     gc->gx().write(culled.pad().b);
+    CHECK(profile.load_vertices.calls == 2);
+    CHECK(profile.transform.calls == 1);
+    CHECK(profile.draw.calls == 1);
+    profile.enabled = false;
     CHECK(backend.draws() == 1);
-    // Lines are not implemented yet: the draw stops with a GX error.
+    // A line is two triangles, whatever is culled.
     Cmds lines;
-    lines.bp(0x00, 0).u8(0xA8).u16(2).f32(0).f32(0).f32(0).f32(1).f32(1).f32(0);
-    CHECK_THROWS_AS(gc->gx().write(lines.pad().b), gx::GxError);
+    lines.bp(0x00, 3u << 14).bp(0x22, 6).u8(0xA8).u16(2).f32(0).f32(0).f32(-0.5f).f32(1).f32(1).f32(-0.5f);
+    gc->gx().write(lines.pad().b);
+    CHECK(backend.draws() == 2);
+    CHECK(backend.triangles() == 3);
+}
+
+TEST_CASE("a tolerant machine leaves out the draws it cannot do and goes on") {
+    DiscBuilder builder;
+    const auto image = builder.write("gx_tolerant");
+    for (const bool threaded : {false, true}) {
+        CAPTURE(threaded);
+        auto gc = GameCube::create(image);
+        REQUIRE(gc != nullptr);
+        gc->set_threaded_gx(threaded);
+        gc->set_tolerant(true);
+        gc->memory().write16(0x0C000000 + kCpCtrl, kGpLink);  // the FIFO is only the pipe's
+        auto& mem = gc->memory();
+        for (const std::uint32_t reg : {kCpBase, kCpWptr, kCpRptr}) {
+            mem.write16(0x0C000000 + reg, 0x0000);
+            mem.write16(0x0C000000 + reg + 2, 0x0010);
+        }
+        mem.write16(0x0C000000 + kCpEnd, 0x7FE0);
+        mem.write16(0x0C000000 + kCpEnd + 2, 0x0010);
+        mem.write32(0x0C003000 + kPiFifoBase, 0x00100000);
+        mem.write32(0x0C003000 + kPiFifoEnd, 0x00107FE0);
+        mem.write32(0x0C003000 + kPiFifoWptr, 0x00100000);
+        mem.write16(0x0C000000 + kCpCtrl, kGpRead | kGpLink);
+        const auto f = [](float v) { return std::bit_cast<std::uint32_t>(v); };
+        const auto triangle = [](Cmds& c, std::uint32_t opcode) {
+            c.u8(opcode).u16(3);
+            c.f32(-0.5f).f32(-0.5f).f32(-0.5f).f32(0).f32(0.5f).f32(-0.5f).f32(0.5f).f32(-0.5f).f32(-0.5f);
+        };
+        Cmds c;
+        c.xf_values(0, {f(1), 0, 0, 0, 0, f(1), 0, 0, 0, 0, f(1), 0});
+        c.xf_values(0x101A, {f(320), f(-264), f(16777215), f(662), f(606), f(16777215)});
+        c.xf_values(0x1020, {f(1), 0, f(1), 0, f(1), 0, 1});
+        c.cp(0x50, 1u << 9).cp(0x70, 1u | 4u << 1);
+        c.bp(0x05, 0);              // no such register
+        c.bp(0x00, 1u << 19);
+        triangle(c, 0x90);          // z freeze
+        c.bp(0x00, 0);
+        triangle(c, 0x90);
+        gc->gx().write(c.pad().b);
+        gc->set_threaded_gx(false);
+        CHECK(static_cast<gx::NullBackend&>(gc->backend()).triangles() == 1);
+        CHECK(gc->omissions()->list().size() >= 2);
+    }
+}
+
+TEST_CASE("the render queue preserves strip boundaries, drains across wraps and relays errors") {
+    gx::NullBackend backend;
+    backend.profile.enabled = true;
+    gx::DrawQueue queue(backend);
+    gx::State xf;
+    const std::array<float, 6> viewport{320, -264, 16777215, 662, 606, 16777215};
+    xf.load_xf(0x101A, std::bit_cast<std::array<std::uint32_t, 6>>(viewport));
+    const auto strip = static_cast<std::uint8_t>(gx::Primitive::TriangleStrip);
+    const std::array ranges{gx::PrimitiveRange{strip, 3}, gx::PrimitiveRange{strip, 3}};
+    std::vector<gx::LoadedVertex> vertices;
+    constexpr unsigned kDraws = 2 * gx::DrawQueue::kJobs + 1;
+    std::uint64_t number = 0;
+    for (unsigned i = 0; i < kDraws; ++i) {
+        vertices.resize(6);
+        queue.push(xf, {}, gx::CullMode::None, ranges, vertices);
+        CHECK(vertices.empty());
+        if (i >= gx::DrawQueue::kJobs) CHECK(vertices.capacity() >= 6);
+        // Other work runs in its place between the draws.
+        if (i == kDraws / 2) number = queue.push([&backend, i] { CHECK(backend.draws() == i + 1); });
+    }
+    CHECK(number == kDraws / 2 + 2);
+    queue.wait(number);
+    CHECK(backend.profile.drain.calls == 1);
+    queue.drain();
+    CHECK(backend.profile.enqueue.calls == kDraws);
+    CHECK(backend.profile.transform.calls == kDraws);
+    CHECK(backend.profile.assemble.calls == kDraws);
+    CHECK(backend.profile.draw.calls == kDraws);
+    CHECK(backend.profile.drain.calls == 2);
+    CHECK(backend.draws() == kDraws);
+    CHECK(backend.triangles() == 2 * kDraws);
+    const std::array invalid{gx::PrimitiveRange{strip, 7}};
+    vertices.resize(6);
+    queue.push(xf, {}, gx::CullMode::None, invalid, vertices);
+    CHECK_THROWS_AS(queue.drain(), gx::GxError);
+    CHECK_THROWS_AS(queue.push(xf, {}, gx::CullMode::None, ranges, vertices), gx::GxError);
+}
+
+TEST_CASE("the render queue prepares each batch once, however full it gets") {
+    struct Counter final : gx::Backend {
+        std::size_t triangles = 0;
+        void draw(const gx::DrawState&, std::span<const gx::ClipVertex>) override {}
+        void draw_packed(const gx::DrawState&, std::span<const std::uint8_t>, std::span<const std::uint32_t> i) override {
+            triangles += i.size() / 3;
+        }
+        void clear(gx::Rect, std::uint32_t, std::uint32_t, bool, bool, bool) override {}
+        void read_color(gx::Rect, std::span<std::uint32_t>) override {}
+        void read_depth(gx::Rect, std::span<std::uint32_t>) override {}
+        gx::TextureHandle texture(const gx::TextureKey&, int, int, std::span<const std::uint32_t>) override { return {1}; }
+    } backend;
+    std::vector<std::uint8_t> mem1(64);
+    Cmds triangle;
+    triangle.u8(0x90).u16(3);
+    for (const int v : {0, 0, 0, 0, 1, 0, 1, 0, 0}) triangle.u16(static_cast<std::uint32_t>(v));
+    std::ranges::copy(triangle.b, mem1.begin());
+    gx::State state;
+    const std::array<float, 6> viewport{320, -264, 16777215, 662, 606, 16777215};
+    state.load_xf(0x101A, std::bit_cast<std::array<std::uint32_t, 6>>(viewport));
+    state.load_cp(0x50, 1u << 9);
+    state.load_cp(0x70, 1u | 3u << 1);
+    const gx::RawBatch batch{std::span(mem1).first(triangle.b.size()), 0, 6, 0};
+    gx::DrawQueue queue(backend, mem1);
+    std::size_t expected = 0;
+    // Other work, done while the preparers sleep, then enough batches to go round the queue. A new
+    // draw state each time keeps them apart.
+    for (int round = 0; round < 400; ++round) {
+        for (int i = 0; i < 40 + round % 90; ++i) queue.push([] {});
+        for (std::size_t i = 0; i < gx::DrawQueue::kJobs + 8; ++i) {
+            queue.push(state, std::make_shared<const gx::DrawState>(), gx::CullMode::None, batch, true);
+            ++expected;
+        }
+        queue.wait_loaded();  // forever, if one was counted twice
+        if (round % 8 == 0) queue.drain();
+    }
+    queue.drain();
+    CHECK(backend.triangles == expected);
+}
+
+TEST_CASE("the render queue joins batches only while nothing but their vertices changes") {
+    struct Recorder final : gx::Backend {
+        std::vector<std::pair<float, std::size_t>> draws;  // the viewport's x, triangles
+        void draw(const gx::DrawState&, std::span<const gx::ClipVertex>) override {}
+        void clear(gx::Rect, std::uint32_t, std::uint32_t, bool, bool, bool) override {}
+        void read_color(gx::Rect, std::span<std::uint32_t>) override {}
+        void read_depth(gx::Rect, std::span<std::uint32_t>) override {}
+        gx::TextureHandle texture(const gx::TextureKey&, int, int, std::span<const std::uint32_t>) override { return {1}; }
+        void draw_packed(const gx::DrawState& state, std::span<const std::uint8_t>, std::span<const std::uint32_t> i) override {
+            draws.emplace_back(state.viewport.x, i.size() / 3);
+        }
+    } backend;
+    // Ten triangle commands of 16-bit positions, one after another in MEM1.
+    std::vector<std::uint8_t> mem1(4096);
+    Cmds commands;
+    for (int i = 0; i < 10; ++i) {
+        commands.u8(0x90).u16(3);
+        for (const int v : {0, 0, 0, 0, 1, 0, 1, 0, 0}) commands.u16(static_cast<std::uint32_t>(v));
+    }
+    std::ranges::copy(commands.b, mem1.begin());
+    constexpr std::size_t kBytes = 3 + 3 * 6;
+    gx::State state;
+    const std::array<float, 6> viewport{320, -264, 16777215, 662, 606, 16777215};
+    state.load_xf(0x101A, std::bit_cast<std::array<std::uint32_t, 6>>(viewport));
+    state.load_cp(0x50, 1u << 9);
+    state.load_cp(0x70, 1u | 3u << 1);
+    const auto draw = [](float x) {
+        gx::DrawState d;
+        d.viewport.x = x;
+        return std::make_shared<const gx::DrawState>(d);
+    };
+    const auto first = draw(1), second = draw(2);
+    std::size_t next = 0;
+    gx::DrawQueue queue(backend, mem1);
+    const auto push = [&](const auto& d) {
+        queue.push(state, d, gx::CullMode::None, {std::span(mem1).subspan(kBytes * next++, kBytes), 0, 6, 0}, true);
+    };
+    for (int i = 0; i < 3; ++i) push(first);
+    push(second);
+    const auto version = state.version();
+    state.load_cp(0x70, 1u | 3u << 1);  // the same value: no change
+    CHECK(state.version() == version);
+    push(second);
+    state.load_xf(0x0000, std::array{std::bit_cast<std::uint32_t>(2.0f)});
+    CHECK(state.version() != version);
+    push(second);
+    queue.drain();
+    // However many were joined, each state's triangles are there, in order.
+    std::vector<std::pair<float, std::size_t>> total;
+    for (const auto& [x, n] : backend.draws) {
+        if (total.empty() || total.back().first != x) total.emplace_back(x, 0);
+        total.back().second += n;
+    }
+    CHECK(total == std::vector<std::pair<float, std::size_t>>{{1.0f, 3}, {2.0f, 3}});
+}
+
+TEST_CASE("a machine with graphics threads draws the same triangles and answers the guest the same") {
+    struct Recorder final : gx::Backend {
+        std::vector<std::vector<gx::ClipVertex>> draws;
+        void draw(const gx::DrawState&, std::span<const gx::ClipVertex> t) override { draws.emplace_back(t.begin(), t.end()); }
+        void clear(gx::Rect, std::uint32_t, std::uint32_t, bool, bool, bool) override {}
+        void read_color(gx::Rect, std::span<std::uint32_t> p) override { std::ranges::fill(p, 0u); }
+        void read_depth(gx::Rect, std::span<std::uint32_t> p) override { std::ranges::fill(p, 0u); }
+        gx::TextureHandle texture(const gx::TextureKey&, int, int, std::span<const std::uint32_t>) override { return {1}; }
+    };
+    DiscBuilder builder;
+    const auto image = builder.write("gx_threads");
+    struct Machine {
+        Recorder* backend;
+        std::unique_ptr<GameCube> gc;
+    };
+    const auto make = [&](bool threaded) {
+        auto backend = std::make_unique<Recorder>();
+        auto* raw = backend.get();
+        auto gc = GameCube::create(image, std::move(backend));
+        REQUIRE(gc != nullptr);
+        auto& mem = gc->memory();
+        constexpr std::uint32_t kCp = 0x0C000000, kPi = 0x0C003000;
+        mem.write32(kPi + kPiFifoBase, 0x00100000);
+        mem.write32(kPi + kPiFifoEnd, 0x00107FE0);
+        mem.write32(kPi + kPiFifoWptr, 0x00100000);
+        for (const std::uint32_t reg : {kCpBase, kCpWptr, kCpRptr}) {
+            mem.write16(kCp + reg, 0x0000);
+            mem.write16(kCp + reg + 2, 0x0010);
+        }
+        mem.write16(kCp + kCpEnd, 0x7FE0);
+        mem.write16(kCp + kCpEnd + 2, 0x0010);
+        mem.write16(kCp + kCpHiMark, 0x4000);
+        mem.write16(kCp + kCpCtrl, kGpRead | kGpLink);
+        gc->set_threaded_gx(threaded);
+        return Machine{raw, std::move(gc)};
+    };
+    auto plain = make(false), threaded = make(true);
+    std::uint32_t seed = 1;
+    const auto random = [&](std::uint32_t n) { return (seed = seed * 1664525 + 1013904223) / 65536 % n; };
+    const auto f = [](float v) { return std::bit_cast<std::uint32_t>(v); };
+    Cmds setup;
+    setup.xf_values(0, {f(1), 0, 0, 0, 0, f(1), 0, 0, 0, 0, f(1), 0});
+    setup.xf_values(0x400, {f(1), 0, 0, 0, f(1), 0, 0, 0, f(1)});
+    setup.xf_values(0x101A, {f(320), f(-264), f(16777215), f(662), f(606), f(16777215)});
+    setup.xf_values(0x1020, {f(1), 0, f(1), 0, f(1), 0, 1});
+    // One lit channel, so the normals matter, also the remembered one.
+    setup.xf_values(0x1009, {1, 0, 0, 0xFFFFFFFF}).xf_values(0x100E, {1u << 1 | 1u << 2 | 2u << 7});
+    setup.xf_values(0x603, {0xFF804000}).xf_values(0x60A, {f(1), f(2), f(4)});
+    setup.cp(0x70, 1u | 4u << 1 | 4u << 10).cp(0xA0, 0x200000).cp(0xB0, 12).cp(0xA1, 0x210000).cp(0xB1, 12);
+    for (auto* m : {&plain, &threaded}) m->gc->gx().write(Cmds(setup).pad().b);
+    for (int round = 0; round < 60; ++round) {
+        // The arrays change as soon as the GX says it is done with the previous ones.
+        for (std::uint32_t at = 0; at < 0x20000; at += 4) {
+            const auto value = f(static_cast<float>(random(2001)) / 1000.0f - 1.0f);
+            if (at % 0x10000 < 0x1000)
+                for (auto* m : {&plain, &threaded}) m->gc->memory().write32(0x200000 + at, value);
+        }
+        Cmds list, commands;
+        const auto primitives = [&](Cmds& to, bool normals) {
+            for (auto n = 1 + random(12); n > 0; --n) {
+                const auto count = 3 + random(20);
+                to.u8(std::array{0x90u, 0x98u, 0xA0u, 0x80u}[random(4)]).u16(count);
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    to.u16(random(12) ? random(300) : 0xFFFF);
+                    if (normals) to.u16(random(300));
+                }
+            }
+        };
+        for (int part = 0; part < 6; ++part) {
+            // What the guest can see, both in the FIFO and in a list, anywhere in a burst.
+            for (auto* to : {&commands, &list}) {
+                to->nop(static_cast<int>(random(32)));
+                if (random(3) == 0) to->bp(random(2) ? 0x47 : 0x48, random(0x10000));
+                if (random(4) == 0) to->bp(0x45, 2);
+            }
+            const bool normals = random(3) != 0;
+            const auto cull = random(4) << 14;
+            for (auto* to : {&commands, &list}) {
+                to->bp(0x00, cull).cp(0x50, 3u << 9 | (normals ? 3u << 11 : 0u));
+                primitives(*to, normals);
+            }
+        }
+        list.pad();
+        for (std::uint32_t i = 0; i < list.b.size(); ++i)
+            for (auto* m : {&plain, &threaded}) m->gc->memory().write8(0x230000 + i, list.b[i]);
+        commands.call_dl(0x230000, static_cast<std::uint32_t>(list.b.size())).bp(0x45, 2).pad();
+        constexpr std::uint32_t kPe = 0x0C001000, kPiCause = 0x0C003000;
+        std::array<std::uint32_t, 2> seen{};
+        for (auto* m : {&plain, &threaded}) {
+            auto& bus = m->gc->memory();
+            // Through the bus, as the Gekko.
+            for (std::size_t i = 0; i < commands.b.size(); i += 4)
+                bus.write32(Memory::kPipeBase, std::uint32_t{commands.b[i]} << 24 | std::uint32_t{commands.b[i + 1]} << 16 |
+                                                   std::uint32_t{commands.b[i + 2]} << 8 | commands.b[i + 3]);
+            auto& s = seen[m == &threaded];
+            s = bus.read32(kPiCause) ^ std::uint32_t{bus.read16(kPe + kPeToken)} << 16;
+            bus.write16(kPe + kPeCtrl, static_cast<std::uint16_t>(kTokenEnable | kFinishEnable | (round % 2 ? kTokenAck | kFinishAck : 0)));
+        }
+        REQUIRE(seen[0] == seen[1]);
+    }
+    CHECK(threaded.gc->gx().counters().vertices == plain.gc->gx().counters().vertices);
+    CHECK(threaded.gc->gx().counters().primitives == plain.gc->gx().counters().primitives);
+    threaded.gc->set_threaded_gx(false);  // waits for all of it
+    CHECK(threaded.gc->gx().state().last_normal() == plain.gc->gx().state().last_normal());
+    // The queue may join batches, but not reorder them.
+    CHECK(plain.backend->draws.size() > 200);
+    CHECK(threaded.backend->draws.size() <= plain.backend->draws.size());
+    const auto all = [](const Recorder& recorder) {
+        std::vector<gx::ClipVertex> triangles;
+        for (const auto& draw : recorder.draws) triangles.insert(triangles.end(), draw.begin(), draw.end());
+        return triangles;
+    };
+    const auto a = all(*plain.backend), b = all(*threaded.backend);
+    REQUIRE(a.size() == b.size());
+    REQUIRE(std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0);
+
+    // An index outside MEM1 stops the machine by the time the GX says it is done.
+    threaded.gc->set_threaded_gx(true);
+    const auto broken = Cmds{}.bp(0x00, 0).cp(0x50, 3u << 9).cp(0xA0, 0x017FFFF0).u8(0x90).u16(3).u16(0).u16(9).u16(9).bp(0x45, 2).pad();
+    CHECK_THROWS_AS(threaded.gc->gx().write(broken.b), gx::GxError);
+}
+
+TEST_CASE("display lists batch adjacent primitives without joining strips or crossing state writes") {
+    GxRig rig;
+    rig.linked_fifo(0x20000, 0x20FE0);
+    std::vector<std::size_t> sizes;
+    rig.gx.set_batch_sink([&](auto ranges, const auto& vertices) {
+        sizes.push_back(ranges.size());
+        CHECK(vertices.size() == ranges.size() * 3);
+        for (const auto& range : ranges) CHECK(range.count == 3);
+    });
+    Cmds list;
+    list.u8(0x98).u16(3).u8(0x98).u16(3).bp(0x00, 0).u8(0x90).u16(3).u8(0x91).u16(3).pad();
+    rig.put(0x30000, list);
+    rig.send(Cmds{}.call_dl(0x30000, 32).pad());
+    CHECK(sizes == std::vector<std::size_t>{2, 1, 1});
+    CHECK(rig.gx.counters().primitives == 4);
+    CHECK(rig.gx.counters().vertices == 12);
 }
 
 TEST_CASE("the FIFO hands primitives to the draw sink") {
@@ -1003,6 +1347,39 @@ TEST_CASE("the FIFO hands primitives to the draw sink") {
     // A loader error stops at the primitive: an indexed position outside MEM1.
     rig.send(Cmds{}.cp(0x50, 2u << 9).cp(0x72, 0).cp(0xA0, 0x017FFFFF).pad());
     CHECK_THROWS_AS(rig.send(Cmds{}.u8(0x92).u16(1).u8(0).pad()), gx::GxError);
+}
+
+TEST_CASE("a lit FIFO draw without normals uses the last raw normal from a previous draw") {
+    GxRig rig;
+    rig.linked_fifo(0x20000, 0x20FE0);
+    std::vector<gx::ClipVertex> lit;
+    rig.gx.set_draw_sink([&](std::uint8_t, std::uint8_t, std::vector<gx::LoadedVertex>&& vertices) {
+        if (!vertices.empty() && !vertices.front().has_normal) lit = gx::transform(rig.gx.state(), vertices);
+    });
+
+    // Direct u8 XY positions and float XYZ normals. The last decoded normal is -Z.
+    Cmds load_normals;
+    load_normals.cp(0x50, 1u << 9 | 1u << 11).cp(0x70, 4u << 10);
+    load_normals.u8(0xB8).u16(2).u16(0).f32(0).f32(0).f32(1).u16(0).f32(0).f32(0).f32(-1);
+    rig.send(load_normals.pad());
+    REQUIRE(rig.gx.counters().primitives == 1);
+
+    // Normals now absent. The current matrix flips Z so the remembered -Z faces the red light.
+    constexpr std::uint32_t kOne = std::bit_cast<std::uint32_t>(1.0f);
+    constexpr std::uint32_t kMinusOne = std::bit_cast<std::uint32_t>(-1.0f);
+    Cmds light_vertex;
+    light_vertex.cp(0x50, 1u << 9)
+        .xf_values(0x400, {kOne, 0, 0, 0, kOne, 0, 0, 0, kMinusOne})
+        .xf_values(0x1009, {1, 0, 0, 0xFFFFFFFF})
+        .xf_values(0x100E, {1u << 1 | 1u << 2 | 2u << 7})
+        .xf_values(0x603, {0xFF000000})
+        .xf_values(0x60A, {0, 0, std::bit_cast<std::uint32_t>(4.0f)})
+        .u8(0xB8).u16(1).u16(0);
+    rig.send(light_vertex.pad());
+    REQUIRE(lit.size() == 1);
+    CHECK(lit[0].color[0][0] == 1.0f);
+    CHECK(lit[0].color[0][1] == 0.0f);
+    CHECK(lit[0].color[0][2] == 0.0f);
 }
 
 TEST_CASE("an unmodelled GX register through the FIFO stops naming it and the command's address") {

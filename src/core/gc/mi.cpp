@@ -15,7 +15,7 @@ constexpr std::uint16_t kMaskBits = 0x1F;
 [[noreturn]] void unmodeled(const char* what, std::uint32_t offset) {
     char b[16];
     std::snprintf(b, sizeof b, "%X", offset);
-    throw BusError(std::string(what) + " of the unmodeled memory interface register at offset 0x" + b,
+    throw UnmodeledRegister(std::string(what) + " of the unmodeled memory interface register at offset 0x" + b,
                    kBase + offset);
 }
 bool store_only(std::uint32_t offset) { return offset <= 0x10 || offset == 0x20 || offset == 0x22 || offset == 0x24; }

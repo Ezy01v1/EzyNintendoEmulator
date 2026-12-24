@@ -5,7 +5,9 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
+#include <random>
 #include <vector>
 
 #include "gc/gx/gx_state.hpp"
@@ -50,6 +52,26 @@ void check_color(const float* c, int r, int g, int b, int a) {
     CHECK(c[3] == doctest::Approx(a / 255.0).epsilon(kEps));
 }
 }  // namespace
+
+TEST_CASE("position transforms reuse consecutive rows and switch back within a primitive") {
+    gx::State s;
+    full_viewport(s);
+    identity(s, 0);
+    xff(s, 12, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+    xff(s, 0x1020, {1, 0, 1, 0, 1, 0});
+    xf(s, 0x1026, {1});
+    std::vector<gx::LoadedVertex> vertices(4, at(1, 2, 3));
+    vertices[1].pos_matrix = vertices[2].pos_matrix = 3;
+    vertices[2].pos[0] = 2;
+    const auto out = gx::transform(s, vertices);
+    REQUIRE(out.size() == 4);
+    CHECK(out[0].pos[0] == 1 - pcc(320));
+    CHECK(out[1].pos[0] == 18 - pcc(320));
+    CHECK(out[1].pos[1] == 46 - pcc(-264));
+    CHECK(out[1].pos[2] == 75);
+    CHECK(out[2].pos[0] == 19 - pcc(320));
+    CHECK(out[3].pos[0] == out[0].pos[0]);
+}
 
 TEST_CASE("perspective and orthographic projections match Dolphin's math") {
     gx::State s;
@@ -147,10 +169,10 @@ TEST_CASE("lighting: ambient, diffuse clamp, attenuation") {
         xf(s, 0x1010, {1u << 1});  // alpha: lighting on, no lights, ambient register (A 0)
         check_color(one(s, v).color[0], 128, 160, 24, 0);
     }
-    SUBCASE("a light on a vertex without a normal throws") {
+    SUBCASE("before any normal is loaded diffuse lighting contributes nothing") {
         xf(s, 0x100E, {kLit | 2u << 7});
         v.has_normal = false;
-        CHECK_THROWS_AS(one(s, v), gx::GxError);
+        check_color(one(s, v).color[0], 16, 31, 8, 255);
     }
     SUBCASE("the undefined diffuse function 3 throws") {
         xf(s, 0x100E, {kLit | 3u << 7});
@@ -251,14 +273,114 @@ TEST_CASE("texgen from position, normal and color with post matrix") {
         check3(o.tex[0], 2.5, -2.75, 4.0);
         check3(o.tex[3], 3.0, -0.5, 1.0);
     }
-    SUBCASE("emboss and the binormal rows are not implemented") {
-        xf(s, 0x1040, {1u << 4});
-        CHECK_THROWS_AS(one(s, v), gx::GxError);
-        xf(s, 0x1040, {3u << 7});
-        CHECK_THROWS_AS(one(s, v), gx::GxError);
-    }
     SUBCASE("the generator count cannot exceed the eight texture coordinates") {
         xf(s, 0x103F, {9});
         CHECK_THROWS_AS(one(s, v), gx::GxError);
+    }
+}
+
+TEST_CASE("texgen from the tangent and the binormal, and emboss towards a light") {
+    gx::State s;
+    identity(s, 0);
+    full_viewport(s);
+    xff(s, 0x400, {1, 0, 0, 0, 1, 0, 0, 0, 1});
+    xff(s, 0x603 + 16 * 2 + 7, {1, 2, 9});  // light 2, straight in front of the vertex along z
+    auto v = at(1, 2, 4);
+    v.has_normal = true;
+    v.tangent[0] = 0.5f, v.tangent[2] = 0.25f;
+    v.binormal[1] = 3.0f, v.binormal[2] = -0.5f;
+    v.tex[0][0] = 0.125f, v.tex[0][1] = 0.75f;
+    xf(s, 0x103F, {4});
+    xf(s, 0x1040, {
+                      5u << 7,                       // texture coordinate 0
+                      1u << 4 | 0u << 12 | 2u << 15,  // emboss: from the first, light 2
+                      1u << 2 | 3u << 7,             // tangent
+                      1u << 2 | 4u << 7,             // binormal
+                  });
+    const auto check = [](const float* t, float x, float y, float z) {
+        CHECK(t[0] == doctest::Approx(x));
+        CHECK(t[1] == doctest::Approx(y));
+        CHECK(t[2] == doctest::Approx(z));
+    };
+    const auto o = one(s, v);
+    check(o.tex[0], 0.125f, 0.75f, 1.0f);
+    check(o.tex[1], 0.125f + 0.25f, 0.75f - 0.5f, 1.0f);
+    check(o.tex[2], 0.5f, 0.0f, 1.0f);
+    check(o.tex[3], 0.0f, 3.0f, 1.0f);
+}
+
+TEST_CASE("the vector transform gives the scalar one's bits") {
+    std::mt19937 random(3);
+    const auto number = [&]() -> float {
+        switch (random() % 24) {
+            case 0: return 0.0f;
+            case 1: return -0.0f;
+            case 2: return std::bit_cast<float>(static_cast<std::uint32_t>(random()));
+            default: return static_cast<float>(static_cast<int>(random() % 4001) - 2000) / static_cast<float>(1 + random() % 1000);
+        }
+    };
+    std::vector<gx::ClipVertex> fast, slow;
+    for (int round = 0; round < 4000; ++round) {
+        gx::State s;
+        std::vector<float> words(0x100);
+        for (const auto [from, count] : {std::pair{0, 0x100}, {0x400, 0x60}, {0x500, 0x100}}) {
+            for (int i = 0; i < count; ++i) words[static_cast<std::size_t>(i)] = number();
+            for (int i = 0; i < count; i += 16)
+                s.load_xf(static_cast<std::uint16_t>(from + i),
+                          std::bit_cast<std::array<std::uint32_t, 16>>(*reinterpret_cast<std::array<float, 16>*>(&words[static_cast<std::size_t>(i)])));
+        }
+        for (std::uint16_t i = 0; i < 8; ++i) {
+            const auto at = static_cast<std::uint16_t>(0x603 + 16 * i);
+            xf(s, at, {static_cast<std::uint32_t>(random())});
+            for (std::uint16_t k = 1; k < 13; ++k) xff(s, static_cast<std::uint16_t>(at + k), {number()});
+        }
+        full_viewport(s);
+        if (round % 3 == 0) xff(s, 0x101A, {number(), number(), number()});
+        xff(s, 0x1020, {number(), number(), number(), number(), number(), number()});
+        xf(s, 0x1026, {static_cast<std::uint32_t>(random() % 2)});
+        xf(s, 0x1009, {static_cast<std::uint32_t>(random() % 3), static_cast<std::uint32_t>(random()), static_cast<std::uint32_t>(random()),
+                       static_cast<std::uint32_t>(random()), static_cast<std::uint32_t>(random())});
+        for (std::uint16_t i = 0; i < 4; ++i) {
+            auto control = static_cast<std::uint32_t>(random() & 0x7FFF);
+            if ((control >> 7 & 3) == 3) control &= ~0x100u;  // no diffuse function 3
+            xf(s, static_cast<std::uint16_t>(0x100E + i), {control});
+        }
+        const auto generators = static_cast<std::uint32_t>(random() % 9);
+        xf(s, 0x103F, {generators});
+        xf(s, 0x1012, {static_cast<std::uint32_t>(random() % 2)});
+        for (std::uint16_t i = 0; i < 8; ++i) {
+            constexpr std::uint32_t kRows[]{0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+            const std::uint32_t type = random() % 4 ? 0 : 1 + random() % 3;
+            xf(s, static_cast<std::uint16_t>(0x1040 + i), {static_cast<std::uint32_t>(random() % 4) << 1 | type << 4 | kRows[random() % 12] << 7 | static_cast<std::uint32_t>(random() % 64) << 12});
+            xf(s, static_cast<std::uint16_t>(0x1050 + i), {static_cast<std::uint32_t>(random() % 64) | static_cast<std::uint32_t>(random() % 2) << 8});
+        }
+        if (random() % 2) s.set_last_normal({number(), number(), number()});
+        std::vector<gx::LoadedVertex> vertices(random() % 20);
+        const bool normals = random() % 2 != 0;
+        const auto mask = static_cast<std::uint8_t>(random() % 4);
+        for (auto& v : vertices) {
+            for (auto* field : {v.pos, v.normal, v.tangent, v.binormal}) for (int k = 0; k < 3; ++k) field[k] = number();
+            for (auto& t : v.tex) t[0] = number(), t[1] = number();
+            for (auto& c : v.color) c = random();
+            v.pos_matrix = static_cast<std::uint8_t>(random() % 64);
+            for (auto& m : v.tex_matrix) m = static_cast<std::uint8_t>(random() % 64);
+            v.has_normal = normals;
+            v.color_mask = mask;
+        }
+        fast = gx::transform(s, vertices, std::move(fast));
+        slow = gx::transform_scalar(s, vertices, std::move(slow));
+        REQUIRE(fast.size() == slow.size());
+        // The payload and sign of a NaN depend on the order of the operands.
+        const auto same = [](float a, float b) {
+            return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b) || (std::isnan(a) && std::isnan(b));
+        };
+        for (std::size_t i = 0; i < fast.size(); ++i) {
+            const auto a = std::bit_cast<std::array<float, sizeof(gx::ClipVertex) / 4>>(fast[i]);
+            const auto b = std::bit_cast<std::array<float, sizeof(gx::ClipVertex) / 4>>(slow[i]);
+            for (std::size_t k = 0; k < a.size(); ++k) {
+                INFO("round " << round << " vertex " << i << " float " << k << ": " << a[k] << " " << b[k]);
+                REQUIRE(same(a[k], b[k]));
+            }
+        }
     }
 }

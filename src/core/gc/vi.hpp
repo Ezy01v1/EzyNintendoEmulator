@@ -103,6 +103,12 @@ public:
     // is (480p). ACV = 0 (VI not set up) is treated as 480 rows. An XFB outside MEM1 gives
     // black.
     [[nodiscard]] Image xfb_image(std::span<const std::uint8_t> ram) const;
+    // Where that picture is, if its rows are evenly spaced in one buffer (height 0: they are not).
+    struct Scanout {
+        std::uint32_t address = 0, stride = 0;
+        int width = 0, height = 0;
+    };
+    [[nodiscard]] Scanout scanout() const;
 
     std::uint16_t read16(std::uint32_t offset) override;
     std::uint32_t read32(std::uint32_t offset) override;

@@ -2,10 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
+
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 // The math follows Dolphin master's VideoCommon (read 2026-11-28); each step names the function
 // it mirrors. Floats stay floats where the shader computes in floats, and the lighting
@@ -75,16 +81,8 @@ std::string hex(unsigned v) {
     return buf;
 }
 
-// GenerateLightShader: the factor k such that lacc += round(k * light colour). `normal` is
-// nullptr when the vertex has none.
-float light_factor(const LitChannel& ch, std::uint16_t reg, const Light& l, Vec3 pos, const Vec3* normal) {
-    if (normal == nullptr) {
-        throw GxError("XF " + hex(reg) +
-                          ": a light is enabled on a vertex without a normal (Dolphin then uses the last normal "
-                          "loaded): not implemented",
-                      reg);
-    }
-    const Vec3 n = *normal;
+// GenerateLightShader: the factor k such that lacc += round(k * light colour).
+float light_factor(const LitChannel& ch, std::uint16_t reg, const Light& l, Vec3 pos, Vec3 n) {
     Vec3 ldir;
     float attn = 1.0f;
     switch (ch.atten_func) {
@@ -132,11 +130,29 @@ int round_int(float v) { return static_cast<int>(std::nearbyint(v)); }
 
 using Lights = std::array<Light, 8>;
 
+// VertexShaderGen's EmbossMap: how far a bump map's second reading moves, the direction to the
+// light in the vertex's tangent space. The tangent and binormal are turned but not normalized.
+Vec3 emboss_offset(const State& s, const LoadedVertex& v, Vec3 light_position, Vec3 pos) {
+    const auto nm = s.normal_matrix(v.pos_matrix);
+    const auto turned = [&](const float* a) {
+        return Vec3{nm[0] * a[0] + nm[1] * a[1] + nm[2] * a[2], nm[3] * a[0] + nm[4] * a[1] + nm[5] * a[2],
+                    nm[6] * a[0] + nm[7] * a[1] + nm[8] * a[2]};
+    };
+    const Vec3 d = light_position - pos;
+    if (dot(d, d) == 0.0f) return {};
+    const Vec3 to_light = normalize(d);
+    return {dot(to_light, turned(v.tangent)), dot(to_light, turned(v.binormal)), 0.0f};
+}
+
 // GenerateLightingShaderHeader's dolphin_calculate_lighting_chn<j>: the lit colour, 0-1.
-std::array<float, 4> lit_color(const State& s, const Lights& lights, unsigned j, Int4 base, Vec3 pos,
-                               const Vec3* normal) {
-    const LitChannel color = s.color_channel(j), alpha = s.alpha_channel(j);
-    const Int4 material = from_register(s.material_color(j)), ambient = from_register(s.ambient_color(j));
+struct Channel {
+    LitChannel color, alpha;
+    Int4 material, ambient;
+};
+
+std::array<float, 4> lit_color(const Channel& channel, const Lights& lights, unsigned j, Int4 base, Vec3 pos,
+                               Vec3 normal) {
+    const auto& [color, alpha, material, ambient] = channel;
     Int4 mat{}, lacc{};
     for (int c = 0; c < 3; ++c) {
         mat.c[c] = color.mat_from_vertex ? base.c[c] : material.c[c];
@@ -170,16 +186,49 @@ std::array<float, 4> lit_color(const State& s, const Lights& lights, unsigned j,
     return out;
 }
 
-// A 3x4 matrix (rows of 4) times (v, 1).
-Vec3 mul34(const std::array<float, 12>& m, Vec3 v) {
-    return {m[0] * v.x + m[1] * v.y + m[2] * v.z + m[3], m[4] * v.x + m[5] * v.y + m[6] * v.z + m[7],
-            m[8] * v.x + m[9] * v.y + m[10] * v.z + m[11]};
-}
+// XF state is constant during a draw, but vertices may select different matrices.
+struct PositionTransform {
+    unsigned index = 64;
+#if defined(_M_X64) || defined(__SSE2__)
+    __m128 x, y, z, translation;
+#else
+    std::array<float, 12> m;
+#endif
+
+    Vec3 apply(const State& s, unsigned row, Vec3 v) {
+        row &= 63;
+        if (index != row) {
+            index = row;
+#if defined(_M_X64) || defined(__SSE2__)
+            const auto matrix = s.position_matrix(row);
+            x = _mm_loadu_ps(matrix.data());
+            y = _mm_loadu_ps(matrix.data() + 4);
+            z = _mm_loadu_ps(matrix.data() + 8);
+            translation = _mm_setzero_ps();
+            _MM_TRANSPOSE4_PS(x, y, z, translation);
+#else
+            m = s.position_matrix(row);
+#endif
+        }
+#if defined(_M_X64) || defined(__SSE2__)
+        // One output coordinate per lane, preserving the scalar accumulation order.
+        auto p = _mm_add_ps(_mm_mul_ps(x, _mm_set1_ps(v.x)), _mm_mul_ps(y, _mm_set1_ps(v.y)));
+        p = _mm_add_ps(p, _mm_mul_ps(z, _mm_set1_ps(v.z)));
+        float result[4];
+        _mm_storeu_ps(result, _mm_add_ps(p, translation));
+        return {result[0], result[1], result[2]};
+#else
+        return {m[0] * v.x + m[1] * v.y + m[2] * v.z + m[3], m[4] * v.x + m[5] * v.y + m[6] * v.z + m[7],
+                m[8] * v.x + m[9] * v.y + m[10] * v.z + m[11]};
+#endif
+    }
+};
 
 }  // namespace
 
-std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> vertices) {
-    std::vector<ClipVertex> out;
+std::vector<ClipVertex> transform_scalar(const State& s, std::span<const LoadedVertex> vertices,
+                                         std::vector<ClipVertex> out) {
+    out.clear();
     out.reserve(vertices.size());
 
     const Projection proj = s.projection();
@@ -198,29 +247,47 @@ std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> 
         throw GxError("XF 0x103F: more than eight texture generators", 0x103F);
     }
     const bool dual_tex = s.dual_tex();
-    Lights lights;
-    for (unsigned i = 0; i < 8; ++i) lights[i] = light(s, i);
-    // A channel is lit only when something reads it (Dolphin's shader computes both, but here a
-    // light on a vertex without a normal throws, which must not happen for an unused channel).
+    std::array<TexGen, 8> generators;
+    // A channel is lit only when read by TEV or a texture generator.
     bool needs[2] = {num_chans >= 1, num_chans >= 2};
     for (unsigned i = 0; i < num_tex_gens; ++i) {
-        const std::uint8_t type = s.tex_gen(i).type;
+        generators[i] = s.tex_gen(i);
+        const std::uint8_t type = generators[i].type;
         if (type == 2) needs[0] = true;
         if (type == 3) needs[1] = true;
     }
 
+    Channel channels[2];
+    unsigned mask = 0;
+    for (unsigned j = 0; j < 2; ++j) {
+        if (!needs[j]) continue;
+        channels[j] = {s.color_channel(j), s.alpha_channel(j), from_register(s.material_color(j)),
+                       from_register(s.ambient_color(j))};
+        if (channels[j].color.lighting) mask |= channels[j].color.light_mask;
+        if (channels[j].alpha.lighting) mask |= channels[j].alpha.light_mask;
+    }
+    Lights lights;
+    for (unsigned i = 0; i < 8; ++i) {
+        if (mask & (1u << i)) lights[i] = light(s, i);
+    }
+    PositionTransform position;
+    const auto& cached_normal = s.last_normal();
+    const bool has_cached_normal = cached_normal != std::array<float, 3>{};
     for (const LoadedVertex& v : vertices) {
         ClipVertex o{};
 
         // WriteVertexBody: position and normal.
         const Vec3 raw{v.pos[0], v.pos[1], v.pos[2]};
-        const Vec3 p = mul34(s.position_matrix(v.pos_matrix), raw);
+        const Vec3 p = position.apply(s, v.pos_matrix, raw);
         Vec3 n;
-        if (v.has_normal) {
+        if (mask && (v.has_normal || has_cached_normal)) {
             const auto nm = s.normal_matrix(v.pos_matrix);
-            const Vec3 rn{v.normal[0], v.normal[1], v.normal[2]};
-            n = normalize(Vec3{nm[0] * rn.x + nm[1] * rn.y + nm[2] * rn.z, nm[3] * rn.x + nm[4] * rn.y + nm[5] * rn.z,
-                               nm[6] * rn.x + nm[7] * rn.y + nm[8] * rn.z});
+            const float* rn = v.has_normal ? v.normal : cached_normal.data();
+            const Vec3 transformed{nm[0] * rn[0] + nm[1] * rn[1] + nm[2] * rn[2],
+                                   nm[3] * rn[0] + nm[4] * rn[1] + nm[5] * rn[2],
+                                   nm[6] * rn[0] + nm[7] * rn[1] + nm[8] * rn[2]};
+            const float length2 = dot(transformed, transformed);
+            if (length2 > 0.0f) n = scale(transformed, 1.0f / std::sqrt(length2));
         }
 
         // LoadProjectionMatrix.
@@ -248,9 +315,8 @@ std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> 
         const bool has0 = (v.color_mask & 1) != 0, has1 = (v.color_mask & 2) != 0;
         const std::uint32_t in0 = has0 ? v.color[0] : has1 ? v.color[1] : 0xFFFFFFFFu;
         const std::uint32_t in1 = has0 && has1 ? v.color[1] : 0xFFFFFFFFu;
-        const Vec3* normal = v.has_normal ? &n : nullptr;
-        const std::array<float, 4> lit0 = needs[0] ? lit_color(s, lights, 0, from_vertex(in0), p, normal) : std::array<float, 4>{};
-        const std::array<float, 4> lit1 = needs[1] ? lit_color(s, lights, 1, from_vertex(in1), p, normal) : std::array<float, 4>{};
+        const std::array<float, 4> lit0 = needs[0] ? lit_color(channels[0], lights, 0, from_vertex(in0), p, n) : std::array<float, 4>{};
+        const std::array<float, 4> lit1 = needs[1] ? lit_color(channels[1], lights, 1, from_vertex(in1), p, n) : std::array<float, 4>{};
         for (int c = 0; c < 4; ++c) {
             o.color[0][c] = num_chans >= 1 ? lit0[static_cast<std::size_t>(c)] : 0.0f;
             o.color[1][c] = num_chans >= 2 ? lit1[static_cast<std::size_t>(c)] : 0.0f;
@@ -258,9 +324,15 @@ std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> 
 
         // Texture coordinates.
         for (unsigned i = 0; i < num_tex_gens; ++i) {
-            const TexGen g = s.tex_gen(i);
+            const TexGen& g = generators[i];
             const auto reg = static_cast<std::uint16_t>(0x1040 + i);
-            if (g.type == 1) throw GxError("XF " + hex(reg) + ": the emboss (bump map) texgen is not implemented", reg);
+            if (g.type == 1) {
+                const Vec3 offset = emboss_offset(s, v, light(s, g.emboss_light).pos, p);
+                o.tex[i][0] = o.tex[g.emboss_source][0] + offset.x;
+                o.tex[i][1] = o.tex[g.emboss_source][1] + offset.y;
+                o.tex[i][2] = o.tex[g.emboss_source][2] + offset.z;
+                continue;
+            }
             if (g.type == 2 || g.type == 3) {
                 const auto& lit = g.type == 2 ? lit0 : lit1;
                 o.tex[i][0] = lit[0];
@@ -279,8 +351,11 @@ std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> 
                 case 2:
                     throw GxError("XF " + hex(reg) + ": a regular texgen from the colour row is not defined", reg);
                 case 3:
+                    if (v.has_normal) coord[0] = v.tangent[0], coord[1] = v.tangent[1], coord[2] = v.tangent[2];
+                    break;
                 case 4:
-                    throw GxError("XF " + hex(reg) + ": a texgen from the binormal/tangent row is not implemented", reg);
+                    if (v.has_normal) coord[0] = v.binormal[0], coord[1] = v.binormal[1], coord[2] = v.binormal[2];
+                    break;
                 default:
                     if (g.source_row > 12) {
                         throw GxError("XF " + hex(reg) + ": texgen source row " + std::to_string(g.source_row) +
@@ -326,5 +401,277 @@ std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> 
     }
     return out;
 }
+
+#if defined(_M_X64) || defined(__SSE2__)
+namespace {
+
+// A matrix by columns, so one output component per lane. Sums keep transform_scalar()'s order.
+struct Columns {
+    __m128 c[4];
+
+    // Rows of four words at these addresses, the fourth lane 0.
+    static Columns rows(const State& s, unsigned a, unsigned b, unsigned c) {
+        const auto row = [&](unsigned at) {
+            return _mm_castsi128_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s.xf_words() + at)));
+        };
+        auto r0 = row(a), r1 = row(b), r2 = row(c), r3 = _mm_setzero_ps();
+        _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+        return {{r0, r1, r2, r3}};
+    }
+    // The 3x3 part for (x, y, z, *).
+    __m128 rotate(__m128 v) const {
+        const auto x = _mm_shuffle_ps(v, v, 0x00), y = _mm_shuffle_ps(v, v, 0x55), z = _mm_shuffle_ps(v, v, 0xAA);
+        return _mm_add_ps(_mm_add_ps(_mm_mul_ps(c[0], x), _mm_mul_ps(c[1], y)), _mm_mul_ps(c[2], z));
+    }
+    __m128 apply(__m128 v) const { return _mm_add_ps(rotate(v), c[3]); }
+};
+
+__m128 load3(const float* p) {
+    return _mm_movelh_ps(_mm_castpd_ps(_mm_load_sd(reinterpret_cast<const double*>(p))), _mm_load_ss(p + 2));
+}
+float lane(__m128 v, int i) {
+    switch (i) {
+        case 0: return _mm_cvtss_f32(v);
+        case 1: return _mm_cvtss_f32(_mm_shuffle_ps(v, v, 0x55));
+        default: return _mm_cvtss_f32(_mm_movehl_ps(v, v));
+    }
+}
+Vec3 vec3(__m128 v) { return {lane(v, 0), lane(v, 1), lane(v, 2)}; }
+float length2(__m128 v) {
+    const auto q = _mm_mul_ps(v, v);
+    return lane(q, 0) + lane(q, 1) + lane(q, 2);
+}
+__m128i ints(Int4 v) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(v.c)); }
+__m128i pick(__m128i mask, __m128i yes, __m128i no) { return _mm_or_si128(_mm_and_si128(mask, yes), _mm_andnot_si128(mask, no)); }
+
+// lit_color() for a whole colour.
+struct LitVector {
+    LitChannel color, alpha;
+    std::uint16_t color_reg, alpha_reg;
+    __m128i material, material_mask;  // mask: from the vertex
+    __m128i start, start_mask;        // the light before any light source; likewise
+
+    LitVector() = default;
+    LitVector(const Channel& ch, unsigned j)
+        : color(ch.color), alpha(ch.alpha), color_reg(static_cast<std::uint16_t>(0x100E + j)),
+          alpha_reg(static_cast<std::uint16_t>(0x1010 + j)), material(ints(ch.material)) {
+        const auto mask = [](bool rgb, bool a) { return _mm_setr_epi32(-int{rgb}, -int{rgb}, -int{rgb}, -int{a}); };
+        material_mask = mask(color.mat_from_vertex, alpha.mat_from_vertex);
+        start = pick(mask(color.lighting, alpha.lighting), ints(ch.ambient), _mm_set1_epi32(255));
+        start_mask = mask(color.lighting && color.amb_from_vertex, alpha.lighting && alpha.amb_from_vertex);
+    }
+
+    __m128 shade(const Lights& lights, const std::array<__m128, 8>& colors, std::uint32_t vertex, Vec3 pos, Vec3 normal) const {
+        const auto zero = _mm_setzero_si128();
+        const auto base = _mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(vertex)), zero), zero);
+        const auto mat = pick(material_mask, base, material);
+        auto light = pick(start_mask, base, start);
+        if (color.lighting) {
+            const auto rgb = _mm_setr_epi32(-1, -1, -1, 0);
+            for (unsigned left = color.light_mask; left; left &= left - 1) {
+                const auto i = static_cast<std::size_t>(std::countr_zero(left));
+                const auto k = _mm_set1_ps(light_factor(color, color_reg, lights[i], pos, normal));
+                light = _mm_add_epi32(light, _mm_and_si128(rgb, _mm_cvtps_epi32(_mm_mul_ps(k, colors[i]))));
+            }
+        }
+        if (alpha.lighting) {
+            const auto a = _mm_setr_epi32(0, 0, 0, -1);
+            for (unsigned left = alpha.light_mask; left; left &= left - 1) {
+                const auto i = static_cast<std::size_t>(std::countr_zero(left));
+                const auto k = _mm_set1_ps(light_factor(alpha, alpha_reg, lights[i], pos, normal));
+                light = _mm_add_epi32(light, _mm_and_si128(a, _mm_cvtps_epi32(_mm_mul_ps(k, colors[i]))));
+            }
+        }
+        // Clamped to a byte by the two packs, then products under 2^16.
+        const auto l = _mm_unpacklo_epi8(_mm_packus_epi16(_mm_packs_epi32(light, light), zero), zero);
+        const auto factor = _mm_add_epi16(l, _mm_srli_epi16(l, 7));
+        const auto product = _mm_srli_epi16(_mm_mullo_epi16(_mm_packs_epi32(mat, mat), factor), 8);
+        return _mm_div_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(product, zero)), _mm_set1_ps(255.0f));
+    }
+};
+
+struct Generator {
+    std::uint8_t type = 0;
+    std::uint8_t row = 0;
+    std::uint8_t emboss_source = 0;
+    Vec3 emboss_light;  // its position
+    bool stq = false, abc1 = false, normalized = false;
+    Columns post;
+    unsigned index = 64;  // of the texture matrix in `matrix`
+    Columns matrix;
+};
+
+void check(const TexGen& g, unsigned i) {
+    const auto reg = static_cast<std::uint16_t>(0x1040 + i);
+    if (g.type >= 1 && g.type <= 3) return;
+    if (g.type != 0) throw GxError("XF " + hex(reg) + ": undefined texgen type", reg);
+    if (g.source_row == 2) throw GxError("XF " + hex(reg) + ": a regular texgen from the colour row is not defined", reg);
+    if (g.source_row > 12)
+        throw GxError("XF " + hex(reg) + ": texgen source row " + std::to_string(g.source_row) + " is not defined", reg);
+}
+
+}  // namespace
+
+std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> vertices, std::vector<ClipVertex> out) {
+    const unsigned num_tex_gens = s.num_tex_gens();
+    if (num_tex_gens > 8) throw GxError("XF 0x103F: more than eight texture generators", 0x103F);
+    // Every byte is written below: only what is new needs constructing.
+    out.resize(vertices.size());
+    if (vertices.empty()) return out;
+
+    // As in transform_scalar().
+    const Projection proj = s.projection();
+    const Viewport vp = s.viewport();
+    const float pcc = 7.0f / 12.0f - 0.5f;
+    const float pcc_x = pcc * (2.0f / (2.0f * vp.wd)), pcc_y = pcc * (2.0f / (2.0f * vp.ht));
+    const auto sign = [](float v) { return v > 0 ? 1.0f : v < 0 ? -1.0f : 0.0f; };
+    const float sign_x = sign(pcc_x), sign_y = sign(-pcc_y);
+    const bool reversed_depth = vp.z_range < 0;
+
+    const unsigned num_chans = std::min(s.num_color_channels(), 2u);
+    bool needs[2] = {num_chans >= 1, num_chans >= 2};
+    std::array<Generator, 8> generators;
+    for (unsigned i = 0; i < num_tex_gens; ++i) {
+        const auto g = s.tex_gen(i);
+        check(g, i);
+        auto& to = generators[i];
+        to.type = g.type;
+        to.row = g.source_row;
+        if (g.type == 1) to.emboss_source = g.emboss_source, to.emboss_light = light(s, g.emboss_light).pos;
+        to.stq = g.stq;
+        to.abc1 = g.abc1;
+        if (g.type == 2) needs[0] = true;
+        if (g.type == 3) needs[1] = true;
+        if (s.dual_tex()) {
+            const auto post = s.post_tex_gen(i);
+            const auto row = [&](unsigned k) { return 0x500 + ((post.index + k) & 0x3F) * 4; };
+            to.normalized = post.normalize;
+            to.post = Columns::rows(s, row(0), row(1), row(2));
+        }
+    }
+    const bool dual_tex = s.dual_tex();
+
+    LitVector channels[2];
+    unsigned mask = 0;
+    for (unsigned j = 0; j < 2; ++j) {
+        if (!needs[j]) continue;
+        const Channel ch{s.color_channel(j), s.alpha_channel(j), from_register(s.material_color(j)),
+                         from_register(s.ambient_color(j))};
+        channels[j] = {ch, j};
+        if (ch.color.lighting) mask |= ch.color.light_mask;
+        if (ch.alpha.lighting) mask |= ch.alpha.light_mask;
+    }
+    Lights lights;
+    std::array<__m128, 8> light_colors;
+    for (unsigned i = 0; i < 8; ++i) {
+        if (!(mask & (1u << i))) continue;
+        lights[i] = light(s, i);
+        light_colors[i] = _mm_cvtepi32_ps(ints(lights[i].color));
+    }
+
+    unsigned position_index = 64, normal_index = 64;
+    Columns position, normal_matrix;
+    const auto& cached_normal = s.last_normal();
+    const bool has_cached_normal = cached_normal != std::array<float, 3>{};
+    const auto one = _mm_set1_ps(1.0f);
+    const auto third = _mm_castsi128_ps(_mm_setr_epi32(0, 0, -1, 0));
+    const auto third_one = _mm_and_ps(third, one);
+    const auto first3 = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
+
+    ClipVertex* to = out.data();
+    for (const LoadedVertex& v : vertices) {
+        auto& o = *to++;
+        if (position_index != (v.pos_matrix & 63u)) {
+            position_index = v.pos_matrix & 63u;
+            const auto at = position_index * 4;
+            position = Columns::rows(s, at, at + 4, at + 8);
+        }
+        const auto p = vec3(position.apply(load3(v.pos)));
+        Vec3 n;
+        if (mask && (v.has_normal || has_cached_normal)) {
+            if (normal_index != (v.pos_matrix & 31u)) {
+                normal_index = v.pos_matrix & 31u;
+                const auto at = 0x400 + normal_index * 3;
+                normal_matrix = Columns::rows(s, at, at + 3, at + 6);  // rotate() leaves the fourth words out
+            }
+            const auto turned = normal_matrix.rotate(load3(v.has_normal ? v.normal : cached_normal.data()));
+            const float l2 = length2(turned);
+            if (l2 > 0.0f) n = vec3(_mm_mul_ps(turned, _mm_set1_ps(1.0f / std::sqrt(l2))));
+        }
+
+        const auto& r = proj.raw;
+        float cx, cy, cw;
+        const float cz = r[4] * p.z + r[5];
+        if (proj.orthographic) {
+            cx = r[0] * p.x + r[1];
+            cy = r[2] * p.y + r[3];
+            cw = 1.0f;
+        } else {
+            cx = r[0] * p.x + r[1] * p.z;
+            cy = r[2] * p.y + r[3] * p.z;
+            cw = -p.z;
+        }
+        o.pos[0] = cx * sign_x - cw * pcc_x;
+        o.pos[1] = cy * sign_y - cw * pcc_y;
+        o.pos[2] = reversed_depth ? -cz : cz + cw;
+        o.pos[3] = cw;
+
+        const bool has0 = (v.color_mask & 1) != 0, has1 = (v.color_mask & 2) != 0;
+        const std::uint32_t in0 = has0 ? v.color[0] : has1 ? v.color[1] : 0xFFFFFFFFu;
+        const std::uint32_t in1 = has0 && has1 ? v.color[1] : 0xFFFFFFFFu;
+        const auto lit0 = needs[0] ? channels[0].shade(lights, light_colors, in0, p, n) : _mm_setzero_ps();
+        const auto lit1 = needs[1] ? channels[1].shade(lights, light_colors, in1, p, n) : _mm_setzero_ps();
+        _mm_storeu_ps(o.color[0], num_chans >= 1 ? lit0 : _mm_setzero_ps());
+        _mm_storeu_ps(o.color[1], num_chans >= 2 ? lit1 : _mm_setzero_ps());
+
+        auto* tex = &o.tex[0][0];
+        static_assert(sizeof(o.tex) == 96);
+        for (int k = 0; k < 24; k += 4) _mm_storeu_ps(tex + k, _mm_setzero_ps());
+        for (unsigned i = 0; i < num_tex_gens; ++i) {
+            auto& g = generators[i];
+            __m128 t;
+            if (g.type == 1) {
+                const Vec3 offset = emboss_offset(s, v, g.emboss_light, p);
+                t = _mm_add_ps(load3(tex + 3 * g.emboss_source), _mm_setr_ps(offset.x, offset.y, 0.0f, 0.0f));
+            } else if (g.type != 0) {
+                t = _mm_or_ps(_mm_andnot_ps(third, _mm_and_ps(first3, g.type == 2 ? lit0 : lit1)), third_one);
+            } else {
+                __m128 coord;
+                if (g.row >= 5) {
+                    coord = _mm_movelh_ps(_mm_castpd_ps(_mm_load_sd(reinterpret_cast<const double*>(v.tex[g.row - 5]))), one);
+                } else {
+                    const float* const normal = g.row == 3 ? v.tangent : g.row == 4 ? v.binormal : v.normal;
+                    coord = g.row == 0 ? load3(v.pos) : v.has_normal ? load3(normal) : third_one;
+                    if (!g.abc1) coord = _mm_or_ps(_mm_andnot_ps(third, coord), third_one);
+                }
+                const auto nan = _mm_cmpunord_ps(coord, coord);
+                coord = _mm_or_ps(_mm_andnot_ps(nan, coord), _mm_and_ps(nan, one));
+                const auto index = v.tex_matrix[i] & 63u;
+                if (g.index != index) {
+                    g.index = index;
+                    g.matrix = Columns::rows(s, index * 4, index * 4 + 4, index * 4 + 8);
+                }
+                t = g.matrix.apply(coord);
+                if (!g.stq) t = _mm_or_ps(_mm_andnot_ps(third, t), third_one);
+                if (dual_tex) {
+                    if (g.normalized) t = _mm_mul_ps(t, _mm_set1_ps(1.0f / std::sqrt(length2(t))));
+                    t = g.post.apply(t);
+                }
+                if (lane(t, 2) == 0.0f) {
+                    t = _mm_setr_ps(std::clamp(lane(t, 0) / 2.0f, -1.0f, 1.0f), std::clamp(lane(t, 1) / 2.0f, -1.0f, 1.0f),
+                                    lane(t, 2), 0.0f);
+                }
+            }
+            _mm_storel_pi(reinterpret_cast<__m64*>(tex + 3 * i), t);
+            _mm_store_ss(tex + 3 * i + 2, _mm_movehl_ps(t, t));
+        }
+    }
+    return out;
+}
+#else
+std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> vertices, std::vector<ClipVertex> out) {
+    return transform_scalar(s, vertices, std::move(out));
+}
+#endif
 
 }  // namespace ezy::gc::gx

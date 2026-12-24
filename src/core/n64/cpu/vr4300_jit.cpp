@@ -195,6 +195,7 @@ void BlockBuilder::finish() {
 Vr4300Jit::Vr4300Jit(Vr4300& cpu, CpuBus& bus, std::size_t code_budget)
     : cpu_(cpu), bus_(bus), cache_(bus.direct_ram_size(), code_budget) {
     available_ = cache_.code().available();
+    cache_.keep_untouched(true);
     // Vr4300 is not standard-layout, so no offsetof: plain pointer differences.
     offsets_.gpr = offset_of(cpu, cpu.gpr_.data());
     offsets_.hi = offset_of(cpu, &cpu.hi_);
@@ -273,6 +274,43 @@ bool Vr4300Jit::kernel_mode() const { return cpu_.mode() == Vr4300::Mode::Kernel
 // of the same address for the other CU1 value). A native FPU must add them back, with
 // several keys per address so both variants stay cached.
 std::uint32_t Vr4300Jit::mode_key() const { return cpu_.allow_64bit_ops() ? 1U : 0U; }
+
+namespace {
+
+// A block key: bit 0 mode_key(), bit 31 mapped code, bits 1-19 then its virtual page.
+constexpr std::uint32_t kMappedKey = 0x80000000U;
+
+std::uint64_t block_address(std::uint32_t paddr, std::uint32_t key) {
+    if (!(key & kMappedKey)) return kKseg0 + paddr;
+    return (((key & ~kMappedKey) >> 1) << 12) | (paddr & 0xFFFU);
+}
+
+}  // namespace
+
+bool Vr4300Jit::locate(std::uint64_t pc, std::uint32_t mode, std::uint32_t& paddr, std::uint32_t& key) {
+    if (pc - kKseg0 < 0x20000000ULL) {
+        paddr = static_cast<std::uint32_t>(pc & 0x1FFFFFFF);
+        key = mode;
+        return std::uint64_t{paddr} + 4 <= bus_.direct_ram_size();
+    }
+    // kuseg. With ERL set it is not mapped, nor cached.
+    if (pc >= 0x80000000ULL || (cpu_.cop0_.status() & Cop0::kERL) != 0) return false;
+    const auto asid = static_cast<std::uint8_t>(cpu_.cop0_.read(Cop0::kEntryHi));
+    if (mapped_version_ != cpu_.tlb_.version() || mapped_asid_ != asid) {
+        mapped_.fill({});
+        mapped_version_ = cpu_.tlb_.version(), mapped_asid_ = asid;
+    }
+    const auto virtual_page = static_cast<std::uint32_t>(pc >> 12);
+    MappedPage& page = mapped_[virtual_page % mapped_.size()];
+    if (page.virtual_page != virtual_page) {
+        const Tlb::Result r = cpu_.tlb_.translate(pc, asid);
+        if (!r.hit || !r.valid || !r.cached || (r.paddr | 0xFFFU) >= bus_.direct_ram_size()) return false;
+        page = {virtual_page, r.paddr >> 12};
+    }
+    paddr = (page.physical_page << 12) | static_cast<std::uint32_t>(pc & 0xFFF);
+    key = kMappedKey | (virtual_page << 1) | mode;
+    return true;
+}
 
 std::uint64_t Vr4300Jit::run_instruction(jit::Context* ctx, std::uint64_t instr, std::uint64_t flags,
                                          std::uint64_t block_cycles) noexcept {
@@ -379,7 +417,7 @@ const jit::Block* Vr4300Jit::compile(std::uint32_t paddr, std::uint32_t key) {
     }
 
     jit::IrBuilder b;
-    BlockBuilder builder(b, offsets_, kKseg0 + paddr, allow_64bit, ctx_.ram_size);
+    BlockBuilder builder(b, offsets_, block_address(paddr, key), allow_64bit, ctx_.ram_size);
     const auto is = [&](jit::Value r, Status st) {
         return b.compare(jit::Cond::Eq, r, b.constant(jit::Type::I64, st));
     };
@@ -444,7 +482,7 @@ Vr4300Jit::Result Vr4300Jit::execute(std::uint64_t event_budget) {
     }
     const std::uint64_t until_compare = cpu_.cycles_until_compare();
     const std::uint64_t limit = std::min(event_budget, until_compare);
-    const std::uint32_t key = mode_key();
+    const std::uint32_t mode = mode_key();
     // The renderer's barrier view: a threaded RDP may come or go between calls.
     if (const auto view = bus_.barrier_view()) {
         barrier_view_ = *view;
@@ -457,10 +495,9 @@ Vr4300Jit::Result Vr4300Jit::execute(std::uint64_t event_budget) {
     try {
         for (;;) {
             const std::uint64_t pc = cpu_.pc_;
-            if (pc - kKseg0 >= 0x20000000ULL) break;  // kseg0 only
             if (pc & 3) break;  // a JR to an unaligned target: step()'s fetch raises AdEL
-            const auto paddr = static_cast<std::uint32_t>(pc & 0x1FFFFFFF);
-            if (std::uint64_t{paddr} + 4 > bus_.direct_ram_size()) break;
+            std::uint32_t paddr = 0, key = 0;
+            if (!locate(pc, mode, paddr, key)) break;
             const jit::Block* block = cache_.find(paddr, key);
             // An arbitrary resume (after a stop for the budget or an event) inside a compiled
             // block: compiling here would build a near-duplicate; the interpreter steps on until

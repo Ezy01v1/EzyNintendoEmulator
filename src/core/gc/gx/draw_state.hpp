@@ -7,6 +7,13 @@
 
 namespace ezy::gc::gx {
 
+// BP 0x22 (SU_LPSIZE): the line width in bits 0-7 and the point size in bits 8-15, in sixths of
+// a pixel; how much a texture coordinate grows across them in bits 16-18 and 19-21 (0, 1/16,
+// 1/8, 1/4, 1/2, 1). BP 0x30 + 2n bits 18 and 19 choose the coordinates, for lines and points.
+LineStyle line_style(const State& state);
+// For a depth range out of 0..2^24 - 1 (DrawState::depth_scale); nothing for the others.
+void stretch_depth(const DrawState& draw, std::span<ClipVertex> vertices);
+
 // The parts of a DrawState that this task owns, from the GX registers (Dolphin master,
 // VideoCommon/BPFunctions.cpp ComputeScissorRects and SetScissorAndViewport, read 2026-11-28):
 // - scissor: BP 0x20 (top-left) and 0x21 (bottom-right), x in bits 12-22, y in bits 0-10, an
@@ -23,8 +30,8 @@ namespace ezy::gc::gx {
 //   2^24, here 2^24 - 1 so the D24 buffer holds the 24-bit depth. The range is clamped to
 //   [0, 1] (as Dolphin without depth clamp) when its ends lie within one step of 0..2^24 - 1:
 //   the SDK's (and MKDD's) zRange = farZ = 2^24 then loses at most one depth step at the far
-//   end. A wider range (Dolphin's "oversized depth range", which it computes in the vertex
-//   shader) throws GxError.
+//   end. A wider one (Dolphin's "oversized depth range") goes to
+//   depth_scale and depth_offset; what lies outside the buffer's range is clipped.
 // - depth: BP 0x40 ZMODE: test enable bit 0, function bits 1-3, update bit 4. Updates need
 //   the test (Dolphin's backends: "if the test is disabled write is disabled too"). With late
 //   Z and constant U24 Z-texture replacement, BP 0xF4/0xF5 and the last active texture select

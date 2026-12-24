@@ -632,3 +632,44 @@ TEST_CASE("the resume rule keeps the interpreter's result") {
     }
     if (Twin{}.jit.available()) CHECK(skips > 0);
 }
+
+// GoldenEye 007 runs most of its code from kuseg, paged in from the cartridge.
+TEST_CASE("CPU JIT runs code the TLB maps, and follows a page that moves") {
+    const auto mtc0 = [](int rt, int rd) { return 0x40800000U | static_cast<std::uint32_t>(rt << 16 | rd << 11); };
+    constexpr std::uint32_t kTlbwi = 0x42000002;
+    Twin t;
+    t.lockstep = true;
+    // Two versions of a routine, at 0x3000 and 0x5000: a loop, a call within the page and a return.
+    for (const auto& [at, step] : {std::pair{0x3000U, 3}, {0x5000U, 5}}) {
+        t.program(at, {
+                          addiu(9, 0, 4),
+                          addiu(8, 8, step),   // the loop
+                          addiu(9, 9, -1),
+                          bne(9, 0, -3),
+                          addiu(10, 10, 1),
+                          special(31, 0, 0, 0, 0x08),  // JR ra
+                          addiu(11, 31, 0),
+                      });
+    }
+    std::vector<std::uint32_t> main = {
+        i(0x0F, 0, 4, 0x7F00),  // LUI a0: the virtual page
+        mtc0(4, 10), mtc0(0, 5), mtc0(0, 0),
+    };
+    for (const std::uint32_t page : {3U, 5U}) {
+        const std::vector<std::uint32_t> call = {
+            addiu(5, 0, static_cast<int>(page << 6 | 0x1F)),  // EntryLo: cached, dirty, valid, global
+            mtc0(5, 2), mtc0(5, 3), kTlbwi,
+            special(4, 0, 31, 0, 0x09),  // JALR ra, a0
+            addiu(12, 12, 1),
+        };
+        main.insert(main.end(), call.begin(), call.end());
+    }
+    main.push_back(kStop);
+    t.program(0x1000, main);
+    t.start(kKseg0 + 0x1000);
+    t.run_until_pc(kKseg0 + 0x1000 + 4 * (main.size() - 1));
+    CHECK(t.same());
+    CHECK(t.jit_cpu.gpr(8) == 4 * 3 + 4 * 5);
+    CHECK(t.jit_cpu.gpr(12) == 2);
+    if (t.jit.available()) CHECK(t.jit_instructions >= 2 * 15);  // nearly all of the routines
+}

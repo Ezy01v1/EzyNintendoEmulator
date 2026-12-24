@@ -1,6 +1,8 @@
 #include "n64/hle_boot.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 
 #include "n64/bus.hpp"
 #include "n64/cartridge.hpp"
@@ -13,7 +15,7 @@ void hle_boot(Vr4300& cpu, Bus& bus, const Cartridge& cart) {
     bus.rsp().write_memory(0x40, rom.subspan(0x40, 0xFC0));
 
     // GPRs as IPL2 leaves them for the IPL3.
-    constexpr int s3 = 19, s4 = 20, s5 = 21, s6 = 22, s7 = 23, sp = 29;
+    constexpr int t3 = 11, ra = 31, s3 = 19, s4 = 20, s5 = 21, s6 = 22, s7 = 23, sp = 29;
     cpu.set_gpr(s3, 0);  // boot device: cartridge
     switch (cart.region()) {
         case Region::Pal: cpu.set_gpr(s4, 0); break;
@@ -24,6 +26,13 @@ void hle_boot(Vr4300& cpu, Bus& bus, const Cartridge& cart) {
     cpu.set_gpr(s6, cic_seed(cart.cic()));
     cpu.set_gpr(s7, 0);  // console version
     cpu.set_gpr(sp, 0xFFFFFFFFA4001FF0ULL);
+    // The CIC 6105's IPL3 also uses what the IPL2 leaves behind: its first instructions in IMEM,
+    // which it mixes into its checksums, and two registers.
+    cpu.set_gpr(t3, 0xFFFFFFFFA4000040ULL);
+    cpu.set_gpr(ra, 0xFFFFFFFFA4001550ULL);
+    constexpr std::array<std::uint32_t, 8> kIpl2Start = {0x3C0DBFC0, 0x8DA807FC, 0x25AD07C0, 0x31080080,
+                                                         0x5500FFFC, 0x3C0DBFC0, 0x8DA80024, 0x3C0BB000};
+    for (std::uint32_t i = 0; i < kIpl2Start.size(); ++i) bus.write32(0x04001000 + i * 4, kIpl2Start[i]);
 
     Cop0& cop0 = cpu.cop0();
     cop0.raw(Cop0::kStatus) = 0x34000000;  // CU1, CU0, FR; kernel mode, BEV and ERL clear

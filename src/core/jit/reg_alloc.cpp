@@ -7,10 +7,11 @@ namespace ezy::jit {
 
 namespace {
 
-// The exit a jump op leaves through, or kNever.
+// The exit a jump op leaves through, or kNever. (An AccessCheck::filled exit can only read the
+// operands of its own store.)
 std::uint32_t jump_target(const Inst& inst) {
     switch (inst.op) {
-        case Op::ExitIf: case Op::Exit: return static_cast<std::uint32_t>(inst.imm);
+        case Op::GuardRam: case Op::LoadChecked: case Op::StoreChecked: case Op::ExitIf: case Op::Exit: return static_cast<std::uint32_t>(inst.imm);
         case Op::Barrier: return static_cast<std::uint32_t>(inst.imm >> Inst::kBarrierExitShift);
         default: return kNever;
     }

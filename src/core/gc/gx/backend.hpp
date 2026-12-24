@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <compare>
 #include <cstddef>
@@ -9,14 +10,20 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "gc/gx/pixel_key.hpp"
+#include "gc/gx/profile.hpp"
 
 namespace ezy::gc::gx {
 
 // The embedded frame buffer (EFB) the GX draws into: 640x528 pixels (Dolphin's EFB_WIDTH and
 // EFB_HEIGHT).
 inline constexpr int kEfbWidth = 640, kEfbHeight = 528;
+
+struct TextureCopy;                    // efb_encode.hpp
+enum class EfbCopyFormat : std::uint8_t;
+enum class TextureFormat : std::uint8_t;
 
 // A failure of the graphics device (device creation, a resource, a shader, a readback). It is
 // not a BusError: it is the PC's GPU that failed, not a guest access, so it reaches the runner
@@ -46,6 +53,17 @@ struct ClipVertex {
     float tex[8][3];
 };
 
+// The same without the texture coordinates a draw does not read: only the first `coords`, at
+// most 8. A backend's vertex buffer holds them like this.
+constexpr std::size_t packed_stride(unsigned coords) {
+    return offsetof(ClipVertex, tex) + std::min(coords, 8u) * sizeof(ClipVertex::tex[0]);
+}
+void pack_vertices(std::span<const ClipVertex> vertices, unsigned coords, std::uint8_t* out);
+inline void pack_vertices(std::span<const ClipVertex> vertices, unsigned coords, std::vector<std::uint8_t>& out) {
+    out.resize(vertices.size() * packed_stride(coords));
+    pack_vertices(vertices, coords, out.data());
+}
+
 struct TextureKey {
     std::uint32_t address = 0, image = 0, palette = 0;
     std::uint64_t content = 0;
@@ -73,11 +91,13 @@ enum class EfbFormat : std::uint8_t { RGB8_Z24, RGBA6_Z24, RGB565_Z16, Z24, Y8, 
 struct DrawViewport {
     float x = 0, y = 0, width = static_cast<float>(kEfbWidth), height = static_cast<float>(kEfbHeight);
     float min_depth = 0, max_depth = 1;
+    bool operator==(const DrawViewport&) const = default;
 };
 struct DepthState {
     bool enable = false;
     CompareFunc func = CompareFunc::Always;
     bool update = false;
+    bool operator==(const DepthState&) const = default;
 };
 // The host blend from BP 0x41/0x42/0x43/0xF3, as Dolphin's BlendingState::Generate (see
 // draw_state.hpp): blending with separate colour and alpha factors (subtract: dst - src), or a
@@ -102,11 +122,28 @@ struct TextureSampler {
     auto operator<=>(const TextureSampler&) const = default;
 };
 
+// How wide lines and points are (BP 0x22, and the texture coordinates BP 0x30 + 2n changes
+// across them). The GPU gets them as triangles (gx::widen).
+struct LineStyle {
+    struct Size {
+        float pixels = 0;            // the side of a point, or the width of a line
+        float texture = 0;           // what the coordinate grows from one side to the other
+        std::uint8_t coordinates = 0;  // which texture coordinates do
+        bool operator==(const Size&) const = default;
+    } line, point;
+    float width = 1, height = 1;  // the viewport
+    bool operator==(const LineStyle&) const = default;
+};
+
 // Everything a draw needs besides its vertices. The defaults draw colour 0 unblended,
 // untextured and without depth into the whole EFB. `textures` and `samplers` are by texture map
 // (the stages' texmap); a stage that samples needs its texture bound.
 struct DrawState {
     DrawViewport viewport;
+    // If the depth range is wider than the buffer's, the viewport's is all of it and the
+    // vertices are moved instead (gx::stretch_depth): z' = scale * z + offset * w.
+    float depth_scale = 1, depth_offset = 0;
+    LineStyle lines;
     Rect scissor{0, 0, kEfbWidth, kEfbHeight};
     DepthState depth;
     BlendState blend;
@@ -115,6 +152,15 @@ struct DrawState {
     PixelShaderKey pixel;
     PixelConstants constants;
     EfbFormat efb_format = EfbFormat::RGB8_Z24;
+    bool operator==(const DrawState&) const = default;
+};
+
+// A picture on the GPU: an R8G8B8A8 texture with a keyed mutex (key 0) behind a DXGI shared
+// handle. The handle stays valid, for the same texture, until a picture of another size.
+struct SharedPicture {
+    void* handle = nullptr;
+    int width = 0, height = 0;
+    std::uint64_t id = 0;  // differs between copies
 };
 
 // The graphics device behind the GX (design, "Piezas": interfaz GxBackend). The core
@@ -122,10 +168,37 @@ struct DrawState {
 // throws BackendError.
 class Backend {
 public:
+    Profile profile;
+    // The producer owns these buffers. EFB reads always complete before the
+    // next copy, so sized spans may reuse the largest allocation seen.
+    std::vector<std::uint32_t> readback_pixels, filtered_texels;
     virtual ~Backend();
+
+    // With a drawing thread, only it calls draw(), and everything else comes from the producer.
+    // `post` runs work on the drawing thread after all that was queued before, and gives its
+    // number; `wait` returns when that number, or 0 for everything so far, is done. A backend
+    // that does not use them for every call says so: the caller then waits before each.
+    using Work = std::function<void()>;
+    struct Queue {
+        std::function<std::uint64_t(Work)> post;
+        std::function<void(std::uint64_t)> wait;
+    };
+    void set_queue(Queue queue) { queue_ = std::move(queue); }
+    [[nodiscard]] virtual bool queues_calls() const { return false; }
 
     // Draws a list of triangles (3 vertices each) into the EFB.
     virtual void draw(const DrawState& state, std::span<const ClipVertex> triangles) = 0;
+    // The same triangles as indices of `vertices`.
+    virtual void draw_indexed(const DrawState& state, std::span<const ClipVertex> vertices,
+                              std::span<const std::uint32_t> indices) {
+        std::vector<ClipVertex> triangles;
+        triangles.reserve(indices.size());
+        for (const auto i : indices) triangles.push_back(vertices[i]);
+        draw(state, triangles);
+    }
+    // The same with packed vertices, of the state's number of coordinates (pixel.texgens).
+    virtual void draw_packed(const DrawState& state, std::span<const std::uint8_t> vertices,
+                             std::span<const std::uint32_t> indices);
     // Clears the pixels of `rect` only: the colour's RGB if `color`, its alpha if `alpha`, the
     // depth if `depth`. `rgba` is 0xAABBGGRR, `z` 24 bits.
     virtual void clear(Rect rect, std::uint32_t rgba, std::uint32_t z, bool color, bool alpha, bool depth) = 0;
@@ -133,10 +206,61 @@ public:
     // exactly width * height values and the rectangle lies inside the EFB.
     virtual void read_color(Rect rect, std::span<std::uint32_t> rgba) = 0;
     virtual void read_depth(Rect rect, std::span<std::uint32_t> z24) = 0;
+    // A texture sampler may borrow a contiguous snapshot until the next backend
+    // operation. Otherwise fill the caller's exact-size scratch buffer as usual.
+    virtual std::span<const std::uint32_t> read_texture_pixels(Rect rect, bool depth,
+                                                             std::span<std::uint32_t> scratch) {
+        if (depth) read_depth(rect, scratch);
+        else read_color(rect, scratch);
+        return scratch;
+    }
+    // Optional packed EFB read. On success writes Y0 U Y1 V per pixel pair to
+    // the start of each output row. False leaves the destination untouched.
+    virtual bool read_xfb(Rect, std::span<std::uint8_t>, std::uint32_t, float, float, std::uint32_t) {
+        return false;
+    }
+    // Optional EFB copies that stay on the GPU (deferred_copies.hpp). begin_* captures the EFB as
+    // it is now and returns a ticket without waiting, or 0 if unsupported. The image holds one
+    // 32-bit value per element: for the XFB, Y0 U Y1 V per pixel pair of each source row
+    // (src.width / 2 x src.height); for a texture, the texels of sample_texture_copy.
+    virtual std::uint32_t begin_xfb_copy(Rect, float /*gamma*/, std::uint32_t /*filter_sum*/) { return 0; }
+    virtual std::uint32_t begin_texture_copy(const TextureCopy&, Rect) { return 0; }
+    // The image will be read, though not yet: fetch it without making anybody wait here.
+    virtual void prefetch_copy(std::uint32_t /*ticket*/) {}
+    // Whether read_copy() would not wait. A backend that cannot tell says no.
+    [[nodiscard]] virtual bool copy_fetched(std::uint32_t /*ticket*/) const { return false; }
+    // Waits for the image, rows top first and tightly packed.
+    virtual void read_copy(std::uint32_t /*ticket*/, std::span<std::uint32_t>) {
+        throw BackendError("this backend has no deferred copies");
+    }
+    // The texture that decoding the encoded copy as `format` gives, both of the same texel size.
+    // The ticket owns it: do not pass it to release_texture.
+    virtual TextureHandle copy_texture(std::uint32_t /*ticket*/, EfbCopyFormat, TextureFormat /*format*/, int /*w*/,
+                                       int /*h*/) {
+        return {};
+    }
+    // Decodes the first `height` rows of an XFB copy to RGB, as Vi::xfb_image does, in a texture
+    // another device of this process can open. An empty picture if that is not supported.
+    virtual SharedPicture show_copy(std::uint32_t /*ticket*/, int /*height*/) { return {}; }
+    // No queued draw may still use the ticket's texture.
+    virtual void release_copy(std::uint32_t /*ticket*/) noexcept {}
     // Creates a texture from key.levels tightly packed mip levels, starting at w x h.
     // Each level is in row order with 0xAABBGGRR texels.
     virtual TextureHandle texture(const TextureKey& key, int w, int h, std::span<const std::uint32_t> rgba8) = 0;
     virtual void release_texture(TextureHandle) noexcept {}
+
+protected:
+    std::uint64_t post(Work work) {
+        if (queue_.post) return queue_.post(std::move(work));
+        work();
+        return 0;
+    }
+    void wait(std::uint64_t number = 0) const {
+        if (queue_.wait) queue_.wait(number);
+    }
+
+private:
+    Queue queue_;
 };
 
 // A backend that draws nothing: it counts the draws and triangles, every read gives opaque

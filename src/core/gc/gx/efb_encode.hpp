@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "gc/gx/backend.hpp"
+#include "gc/mem1_writes.hpp"
 #include "gc/gx/texture_decode.hpp"
 
 namespace ezy::gc::gx {
@@ -76,6 +77,10 @@ struct TextureCopySize {
 [[nodiscard]] std::vector<std::uint32_t> sample_texture_copy(const TextureCopy& copy, Rect src, Rect area,
                                                              std::span<const std::uint32_t> pixels);
 
+// As above, writing into a caller-supplied padded image.
+void sample_texture_into(const TextureCopy& copy, Rect src, Rect area,
+                         std::span<const std::uint32_t> pixels, std::span<std::uint32_t> texels);
+
 // Writes `texels` (padded_width x padded_height, 0xAABBGGRR) to MEM1 at `dest` in the tiled
 // layout of `format`'s texture format: blocks left to right, a row of blocks every `stride`
 // bytes, texels row-major in a block. Per texel, as the encoders (WriteC4Encoder, ...):
@@ -88,6 +93,7 @@ struct TextureCopySize {
 // Padded sizes that are not whole blocks, a texel count that does not match, or an area past
 // MEM1 throw GxError (with `dest`) before anything is written.
 void encode_efb_copy(EfbCopyFormat format, std::span<const std::uint32_t> texels, int padded_width,
-                     int padded_height, std::span<std::uint8_t> mem1, std::uint32_t dest, std::uint32_t stride);
+                     int padded_height, std::span<std::uint8_t> mem1, std::uint32_t dest, std::uint32_t stride,
+                     Mem1Writes writes = {});
 
 }  // namespace ezy::gc::gx

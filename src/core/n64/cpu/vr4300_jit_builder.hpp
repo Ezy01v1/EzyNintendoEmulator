@@ -31,7 +31,7 @@ enum ExitKind : std::uint32_t { kExitNormal, kExitBefore, kExitAfter };
 // real state.
 class BlockBuilder {
 public:
-    // `vaddr`: the kseg0 address of the block's first instruction; `ram_size`: Context::ram_size.
+    // `vaddr`: the virtual address of the block's first instruction; `ram_size`: Context::ram_size.
     BlockBuilder(jit::IrBuilder& ir, const GuestOffsets& offsets, std::uint64_t vaddr, bool allow_64bit,
                  std::uint32_t ram_size)
         : ir_(ir), offsets_(offsets), vaddr_(vaddr), allow_64bit_(allow_64bit), ram_size_(ram_size) {
@@ -50,7 +50,7 @@ public:
     void set_lo(jit::Value value) { set_reg(kLo, value); }
     jit::Value i64(std::uint64_t value) { return ir_.constant(jit::Type::I64, value); }
     jit::Value i32(std::uint32_t value) { return ir_.constant(jit::Type::I32, value); }
-    // The current instruction's (virtual, kseg0) address.
+    // The current instruction's virtual address.
     [[nodiscard]] std::uint64_t address() const { return vaddr_; }
     // Vr4300::idle_candidate_ (I64), stored right away: it is not part of the lazy state.
     jit::Value idle_candidate();

@@ -1,8 +1,11 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+
+#include "jit/context.hpp"
 
 namespace ezy::gc {
 
@@ -44,6 +47,14 @@ class WriteGatherPipe {
 public:
     virtual ~WriteGatherPipe() = default;
     virtual void write(std::span<const std::uint8_t> bytes) = 0;
+    // The same with the low `bytes` (1, 2, 4 or 8) of a value.
+    virtual void store(std::uint64_t value, unsigned bytes) {
+        std::array<std::uint8_t, 8> data;
+        for (unsigned i = 0; i < bytes; ++i) data[i] = static_cast<std::uint8_t>(value >> 8 * (bytes - 1 - i));
+        write(std::span(data).first(bytes));
+    }
+    // The bytes of the burst in progress, if others may add to them.
+    virtual jit::GatherBuffer* buffer() noexcept { return nullptr; }
 };
 
 }  // namespace ezy::gc

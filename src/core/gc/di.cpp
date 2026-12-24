@@ -35,7 +35,7 @@ std::string hex32(std::uint32_t value) {
 [[noreturn]] void unmodeled(const char* what, std::uint32_t offset) {
     char b[16];
     std::snprintf(b, sizeof b, "%X", offset);
-    throw BusError(std::string(what) + " of the unmodeled DVD interface register at offset 0x" + b, kBase + offset);
+    throw UnmodeledRegister(std::string(what) + " of the unmodeled DVD interface register at offset 0x" + b, kBase + offset);
 }
 
 [[noreturn]] void command_error(const std::string& what, std::uint32_t cmd0) {
@@ -123,6 +123,7 @@ void Di::start_command(std::uint32_t dicr) {
 
 void Di::on_event() {
     if (!pending_.empty()) {  // a DMA command: its data lands now
+        writes_.note(dma_address_, pending_.size());
         std::copy(pending_.begin(), pending_.end(), mem1_.begin() + dma_address_);
         dimar_ = dma_address_ + static_cast<std::uint32_t>(pending_.size());
         dilength_ -= static_cast<std::uint32_t>(pending_.size());

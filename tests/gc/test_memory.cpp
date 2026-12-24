@@ -1,20 +1,19 @@
 #include <doctest/doctest.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "gc/gekko/gekko.hpp"
+#include "gc/guest_ram.hpp"
+#include "gc/gx/host_access.hpp"
 #include "gc/memory.hpp"
 #include "gc/mmio.hpp"
 #include "ppc_asm.hpp"
 
-using ezy::gc::BusError;
-using ezy::gc::Gekko;
-using ezy::gc::Memory;
-using ezy::gc::MmioBlock;
-using ezy::gc::MmioHandler;
-using ezy::gc::WriteGatherPipe;
+using namespace ezy::gc;
 
 namespace {
 
@@ -113,6 +112,31 @@ TEST_CASE("MMIO accesses go to the handler registered for their block, by offset
     }
     memory.map_mmio(MmioBlock::Vi, nullptr);
     CHECK_THROWS_AS(memory.read32(0x0C00202C), BusError);
+}
+
+TEST_CASE("with omissions, what is not modeled reads 0 and is listed") {
+    struct Device final : MmioHandler {
+        std::uint16_t read16(std::uint32_t) override { throw UnmodeledRegister("a register", 0); }
+        std::uint32_t read32(std::uint32_t) override { throw BusError("something worse", 0); }
+        void write16(std::uint32_t, std::uint16_t) override { throw UnmodeledRegister("a register", 0); }
+        void write32(std::uint32_t, std::uint32_t) override {}
+    } device;
+    Memory memory;
+    memory.map_mmio(MmioBlock::Vi, &device);
+    CHECK_THROWS_AS(memory.read16(0x0C002000), UnmodeledRegister);
+    CHECK_THROWS_AS(memory.read32(0x08001000), BusError);  // the EFB
+    Omissions omissions;
+    memory.set_omissions(&omissions);
+    CHECK(memory.read16(0x0C002000) == 0);
+    memory.write16(0x0C002000, 1);
+    CHECK(memory.read32(0x08001000) == 0);
+    memory.write32(0x08001000, 1);
+    CHECK_THROWS_AS(memory.read32(0x0C002000), BusError);  // not a missing register
+    CHECK_THROWS_AS(memory.read32(0x02000000), BusError);
+    const auto list = omissions.list();
+    REQUIRE(list.size() == 2);
+    CHECK(list[0] == std::pair{std::string("a register"), std::uint64_t{2}});
+    CHECK(list[1].second == 2);
 }
 
 TEST_CASE("the write-gather pipe takes writes of every size in big-endian order") {
@@ -318,4 +342,65 @@ TEST_CASE("a bus error from executing code reports that instruction's pc") {
         CHECK_FALSE(e.pc_known);
         CHECK(std::string(e.what()).find("pc unknown") != std::string::npos);
     }
+}
+
+TEST_CASE("guest RAM has the same bytes in both views") {
+    GuestRam ram(0x10000);
+    CHECK(ram.bytes().size() == 0x10000);
+    CHECK(std::ranges::all_of(ram.bytes(), [](auto byte) { return byte == 0; }));
+    if (ram.alias().empty()) return;
+    ram.bytes()[0x1234] = 0x56;
+    CHECK(ram.alias()[0x1234] == 0x56);
+    ram.alias()[0xFFFF] = 0x78;
+    CHECK(ram.bytes()[0xFFFF] == 0x78);
+}
+
+TEST_CASE("the memory moves the emulator uses are decoded and done by hand") {
+    struct Case {
+        std::vector<std::uint8_t> code;
+        unsigned bytes;
+        bool store;
+        std::uint64_t rax, memory;  // after
+    };
+    constexpr std::uint64_t kRax = 0x0011223344556677, kMemory = 0x8899AABBCCDDEEFF;  // little-endian
+    const std::vector<Case> cases{
+        {{0x8B, 0x00}, 4, false, 0xCCDDEEFF, kMemory},                                      // mov eax,[rax]
+        {{0x49, 0x8B, 0x44, 0x35, 0x10}, 8, false, kMemory, kMemory},                      // mov rax,[r13+rsi+10h]
+        {{0x66, 0x8B, 0x05, 1, 2, 3, 4}, 2, false, 0x001122334455EEFF, kMemory},           // mov ax,[rip+..]
+        {{0x8A, 0x04, 0x25, 1, 2, 3, 4}, 1, false, 0x00112233445566FF, kMemory},           // mov al,[disp32]
+        {{0x41, 0x0F, 0xB6, 0x84, 0x35, 1, 2, 3, 4}, 1, false, 0xFF, kMemory},             // movzx eax,byte [r13+rsi+..]
+        {{0x0F, 0xB7, 0x45, 0x08}, 2, false, 0xEEFF, kMemory},                              // movzx eax,word [rbp+8]
+        {{0x41, 0x0F, 0x38, 0xF0, 0x44, 0x35, 0x00}, 4, false, 0xFFEEDDCC, kMemory},        // movbe eax,[r13+rsi]
+        {{0x49, 0x0F, 0x38, 0xF0, 0x44, 0x35, 0x00}, 8, false, 0xFFEEDDCCBBAA9988, kMemory},  // movbe rax,..
+        {{0x66, 0x41, 0x0F, 0x38, 0xF1, 0x44, 0x35, 0x00}, 2, true, kRax, 0x8899AABBCCDD7766},  // movbe [..],ax
+        {{0x41, 0x0F, 0x38, 0xF1, 0x44, 0x35, 0x00}, 4, true, kRax, 0x8899AABB77665544},    // movbe [..],eax
+        {{0x89, 0x03}, 4, true, kRax, 0x8899AABB44556677},                                  // mov [rbx],eax
+        {{0x88, 0x43, 0x7F}, 1, true, kRax, 0x8899AABBCCDDEE77},                            // mov [rbx+7Fh],al
+        {{0x48, 0x89, 0x80, 1, 2, 3, 4}, 8, true, kRax, kRax},                              // mov [rax+..],rax
+    };
+    for (const auto& c : cases) {
+        auto code = c.code;
+        code.resize(16, 0x90);
+        const auto access = gx::decode_host_access(code.data());
+        CAPTURE(c.code.size());
+        CHECK(access.bytes == c.bytes);
+        CHECK(access.length == c.code.size());
+        CHECK(access.store == c.store);
+        CHECK(access.reg == 0);
+        std::array<std::uint64_t, 16> registers{};
+        registers.fill(5);
+        registers[0] = kRax;
+        std::array<std::uint64_t, 1> memory{kMemory};
+        gx::run_host_access(access, reinterpret_cast<std::uint8_t*>(memory.data()), registers.data());
+        CHECK(registers[0] == c.rax);
+        CHECK(memory[0] == c.memory);
+        CHECK(std::ranges::count(registers, 5u) == 15);
+    }
+    // r13d, and the ones left alone: movups, vmovdqu, rep movsb, mov ah,[rax] and a register move.
+    CHECK(gx::decode_host_access(std::array<std::uint8_t, 4>{0x45, 0x8B, 0x28, 0}.data()).reg == 13);
+    CHECK(gx::decode_host_access(std::array<std::uint8_t, 4>{0x0F, 0x10, 0x00, 0}.data()).bytes == 0);
+    CHECK(gx::decode_host_access(std::array<std::uint8_t, 5>{0xC5, 0xFE, 0x6F, 0x00, 0}.data()).bytes == 0);
+    CHECK(gx::decode_host_access(std::array<std::uint8_t, 4>{0xF3, 0xA4, 0x00, 0}.data()).bytes == 0);
+    CHECK(gx::decode_host_access(std::array<std::uint8_t, 4>{0x8A, 0x20, 0x00, 0}.data()).length == 0);
+    CHECK(gx::decode_host_access(std::array<std::uint8_t, 4>{0x8B, 0xC0, 0x00, 0}.data()).bytes == 0);
 }

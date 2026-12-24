@@ -1,17 +1,24 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 
 #include "gc/gx/backend.hpp"
+#include "gc/mem1_writes.hpp"
 
 namespace ezy::gc::gx {
 
 class State;
+class DeferredCopies;
 
 // The rows an XFB copy of a `src_height`-row rectangle writes: Dolphin's num_xfb_lines,
 // 1 + (height - 1) * y_scale in float, truncated (BPStructs.cpp, BPMEM_TRIGGER_EFB_COPY).
 [[nodiscard]] std::uint32_t xfb_copy_rows(int src_height, float y_scale);
+
+// Exact copy filter and gamma lookup shared by the CPU and packed GPU encoder.
+std::array<std::uint32_t, 256> xfb_levels(float gamma, std::uint32_t filter_sum);
+int xfb_source_row(std::uint32_t row, float y_scale, int height);
 
 // Writes the EFB pixels `rgba` (src.width x src.height, 0xAABBGGRR, rows top first) to the XFB
 // in MEM1 at `dest`, a row every `stride_bytes`, as YUV 4:2:2: four bytes Y0 U Y1 V per pair of
@@ -81,7 +88,9 @@ void write_xfb_copy(std::span<std::uint8_t> mem1, std::uint32_t dest, std::uint3
 //   (z16 << 8 | z16 >> 8): Dolphin's RGBA8ToRGBA6ToRGBA8, RGBA8ToRGB565ToRGBA8 and
 //   Z24ToZ16ToZ24 (VideoCommon/VideoCommon.h, master; BPFunctions.cpp's ClearScreen calls
 //   them).
+// With `deferred`, a copy the backend can keep on the GPU reaches MEM1 when something reads or
+// writes its pages (deferred_copies.hpp). Every reader sees the same bytes as without it.
 void efb_copy(const State& state, Backend& backend, std::span<std::uint8_t> mem1, std::uint32_t copy,
-              std::uint32_t at);
+              std::uint32_t at, Mem1Writes writes = {}, DeferredCopies* deferred = nullptr);
 
 }  // namespace ezy::gc::gx

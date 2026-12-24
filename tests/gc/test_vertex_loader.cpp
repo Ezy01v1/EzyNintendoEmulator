@@ -1,8 +1,12 @@
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "gc/gekko/gekko.hpp"
@@ -264,6 +268,34 @@ TEST_CASE("each position, normal, color and texcoord format decodes with its fra
     }
 }
 
+TEST_CASE("indexed GX floats read unaligned XYZ and ST up to the last byte of MEM1") {
+    std::vector<std::uint8_t> ram(21);
+    State s(ram);
+    s.load_cp(0xA0, 1);
+    s.load_cp(0xA4, 13);
+    put(ram, 1, Bytes{}.f32(-0.0f).f32(1.25f).f32(-3.0f).f32(0.75f).f32(-4.0f));
+    for (auto format : {kF32, 5u, 6u, 7u}) {
+        Vat vat{pos_fmt(true, format, 7)};
+        vat.tex(0, true, format, 11);
+        set_format(s, pos(kIndex16), tex(0, kIndex8), vat);
+        const auto data = Bytes{}.u16(0).u8(0);
+        const auto v = one(s, data, ram);
+        CHECK(std::bit_cast<std::uint32_t>(v.pos[0]) == 0x80000000u);
+        CHECK(v.pos[1] == 1.25f);
+        CHECK(v.pos[2] == -3.0f);
+        CHECK(v.tex[0][0] == 0.75f);
+        CHECK(v.tex[0][1] == -4.0f);
+        CHECK_THROWS_AS(gx::load_vertices(s, 0, data.b, 1, std::span(ram).first(12)), gx::GxError);
+        try {
+            gx::load_vertices(s, 0, data.b, 1, std::span(ram).first(20));
+            FAIL("The ST pair extends one byte past MEM1");
+        } catch (const gx::GxError& error) {
+            CHECK(error.word_or_address == 13);
+            CHECK(error.detail.find("texture coordinate") != std::string::npos);
+        }
+    }
+}
+
 TEST_CASE("indexed attributes read base + index × stride") {
     std::vector<std::uint8_t> ram(kMem1, 0);
     State s(ram);
@@ -376,4 +408,84 @@ TEST_CASE("the loader reads exactly the bytes gx_vertex sizes") {
     CHECK_THROWS_AS(gx::load_vertices(s, 0, std::vector<std::uint8_t>(23), 2, {}), gx::GxError);
     CHECK(gx::load_vertices(s, 0, std::vector<std::uint8_t>(24), 2, {}).size() == 2);
     (void)kNone;
+}
+
+TEST_CASE("the loops for 16-bit indices match the general loader, which 8-bit indices use") {
+    // Random bits everywhere: NaNs, denormals and both signs. The arrays end exactly at the end
+    // of MEM1, so an entry past the last one must fail in both.
+    std::uint32_t random = 12345;
+    const auto next = [&] { return random = random * 1664525u + 1013904223u, random >> 16; };
+    std::vector<std::uint8_t> ram(0x4000);
+    for (auto& b : ram) b = static_cast<std::uint8_t>(next());
+    const std::uint32_t strides[5] = {12, 12, 4, 0, 4};
+    for (unsigned shape = 0; shape < 12; ++shape) {
+        const unsigned normal = shape % 3;
+        const bool color = (shape / 3 & 1) != 0, coord = shape / 6 != 0;
+        for (const std::uint32_t matrices : {0u, 1u, 5u, 0x1FFu}) {
+            const auto make = [&](std::uint32_t mode) {
+                State s(ram);
+                Vat v{pos_fmt(true, kF32, 9) | nrm_fmt(false, normal == 1 ? kS16 : kF32) | col_fmt(0, 5)};
+                v.tex(0, true, kS16, 11);
+                set_format(s, matrices | pos(mode) | nrm(normal ? mode : kNone) | col(0, color ? mode : kNone),
+                           tex(0, coord ? mode : kNone), v);
+                for (unsigned a = 0; a < 5; ++a) {
+                    s.load_cp(static_cast<std::uint8_t>(0xA0 | a), static_cast<std::uint32_t>(ram.size()) - 254 * strides[a]);
+                    s.load_cp(static_cast<std::uint8_t>(0xB0 | a), strides[a]);
+                }
+                return s;
+            };
+            const State narrow = make(kIndex8), wide = make(kIndex16);
+            const unsigned attributes = 1u + (normal != 0) + color + coord;
+            // Entries 0-253 exist; a position of all ones is skipped.
+            const auto encode = [&](unsigned count, unsigned bad, Bytes& a, Bytes& b) {
+                for (unsigned i = 0; i < count; ++i) {
+                    for (unsigned m = 0; m < 9; ++m) {
+                        if (!(matrices >> m & 1)) continue;
+                        const auto value = next();
+                        a.u8(value), b.u8(value);
+                    }
+                    for (unsigned n = 0; n < attributes; ++n) {
+                        std::uint32_t index = next() % 254;
+                        const bool skip = n == 0 && next() % 5 == 0;
+                        if (i == count - 1 && n == bad) index = 254;
+                        else if (skip) index = 0xFF;
+                        a.u8(index), b.u16(index == 0xFF ? 0xFFFF : index);
+                    }
+                }
+            };
+            Bytes a, b;
+            encode(40, 99, a, b);
+            const auto expected = gx::load_vertices(narrow, 0, a.b, 40, ram);
+            const auto actual = gx::load_vertices(wide, 0, b.b, 40, ram);
+            CAPTURE(shape);
+            CAPTURE(matrices);
+            REQUIRE(actual.size() == expected.size());
+            CHECK(actual.size() < 40);
+            // Appending keeps what is there.
+            auto twice = actual;
+            gx::append_vertices(twice, wide, 0, b.b, 40, ram);
+            REQUIRE(twice.size() == 2 * actual.size());
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                for (const LoadedVertex* v : std::initializer_list<const LoadedVertex*>{&actual[i], &twice[i], &twice[i + actual.size()]}) {
+                    const auto& e = expected[i];
+                    CHECK(std::memcmp(v->pos, e.pos, offsetof(LoadedVertex, pos_matrix)) == 0);  // every value's bits
+                    CHECK(v->pos_matrix == e.pos_matrix);
+                    CHECK(std::equal(v->tex_matrix, v->tex_matrix + 8, e.tex_matrix));
+                    CHECK(v->has_normal == e.has_normal);
+                    CHECK(v->color_count == e.color_count);
+                    CHECK(v->tex_count == e.tex_count);
+                    CHECK(v->color_mask == e.color_mask);
+                }
+            }
+            for (unsigned bad = 0; bad < attributes; ++bad) {
+                Bytes c, d;
+                encode(1, bad, c, d);
+                std::string general, fast;
+                try { (void)gx::load_vertices(narrow, 0, c.b, 1, ram); } catch (const gx::GxError& e) { general = e.what(); }
+                try { (void)gx::load_vertices(wide, 0, d.b, 1, ram); } catch (const gx::GxError& e) { fast = e.what(); }
+                // Entry 254 of the attribute named is the first past the end, unless the vertex is skipped.
+                CHECK(general == fast);
+            }
+        }
+    }
 }

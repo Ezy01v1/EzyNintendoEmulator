@@ -46,6 +46,7 @@ struct AudioRig {
                 case EventType::AiDmaStart: dsp.on_ai_dma_start(); break;
                 case EventType::AiDmaBlock: dsp.on_ai_dma_block(due.when); break;
                 case EventType::AiSample: ai.on_event(); break;
+                case EventType::DspMail: dsp.on_mail_due(); break;
                 default: break;
             }
         });
@@ -447,8 +448,12 @@ constexpr std::uint32_t kDspSync = 0xDCD10004, kDspFrameEnd = 0xDCD10005;
 
 // MKDD's microcode, booted and greeted (DSP_INIT and the handshake read and acknowledged).
 struct ZeldaRig : AudioRig {
-    ZeldaRig() {
-        boot_microcode(*this, kMkddMicrocodeCrc);
+    explicit ZeldaRig(std::uint32_t crc = kMkddMicrocodeCrc, bool light = false) {
+        boot_microcode(*this, crc);
+        if (light) {
+            CHECK(take() == 0x88881111u);
+            return;
+        }
         CHECK(take() == 0xDCD10000u);
         CHECK(take() == 0xF3551111u);
     }
@@ -545,7 +550,7 @@ TEST_CASE("MKDD's microcode renders frames as the CPU syncs the voices, then end
     // A command sent while rendering waits for the rendering to finish.
     rig.command({0x00000000});
     CHECK(rig.take() == 0);
-    rig.sync(3, 0x0000);  // skip flags do not matter here: no voice is mixed
+    rig.sync(3, 0x0000);  // the skip flags do not hold the frame
     CHECK(rig.take() == kDspSync);
     CHECK(rig.take() == 0xF355FF01u);  // frame 1 done
     CHECK(rig.take() == kDspFrameEnd);  // DONE_RENDERING, with the DSP interrupt
@@ -558,6 +563,64 @@ TEST_CASE("MKDD's microcode renders frames as the CPU syncs the voices, then end
     CHECK(rig.take() == 0);
     // A sync mail with no rendering in progress halts the real microcode: a stop here.
     CHECK_THROWS_AS(rig.sync(0, 0xFFFF), BusError);
+}
+
+TEST_CASE("Sunshine's microcode renders a frame after two pairs of sync mails") {
+    ZeldaRig rig(0x56D36052);
+    rig.command({0x01000040, 0x80340000, 0x80341000, 0x80342000, 0x80343000});
+    CHECK(rig.take() == kDspSync);
+    CHECK(rig.take() == 0xF3550100u);
+    rig.command({0x02028000, 0x80350000, 0x80351000});
+    for (std::uint32_t frame = 0; frame < 2; ++frame) {
+        CHECK(rig.take() == 0);
+        rig.dsp.write32(kMailToDsp, 0x00000000);
+        rig.dsp.write32(kMailToDsp, 0xFFFF0000);  // flags, whatever they look like
+        CHECK(rig.take() == 0);
+        rig.dsp.write32(kMailToDsp, 0x00000003);
+        CHECK(rig.take() == kDspSync);
+        CHECK(rig.take() == (0xF355FF00u | frame));
+    }
+    CHECK(rig.take() == kDspFrameEnd);
+    CHECK(rig.take() == 0);
+}
+
+TEST_CASE("Twilight Princess's render command has two words more") {
+    ZeldaRig rig(0x6CA33A6D);
+    rig.command({0x01000010, 0x80340000, 0x80341000, 0x80342000, 0x80343000});
+    CHECK(rig.take() == kDspSync);
+    CHECK(rig.take() == 0xF3550100u);
+    rig.command({0x02018000, 0x80350000, 0x80351000, 1, 2});
+    rig.sync(0, 0xFFFF);
+    CHECK(rig.take() == kDspSync);
+    CHECK(rig.take() == 0xF355FF00u);
+    CHECK(rig.take() == kDspFrameEnd);
+}
+
+TEST_CASE("the light microcode takes commands without counts and answers without interrupts") {
+    ZeldaRig rig(0x42F64AC4, true);
+    CHECK_FALSE(rig.interrupted);
+    const auto send = [&](std::initializer_list<std::uint32_t> mails) {
+        for (const std::uint32_t mail : mails) rig.dsp.write32(kMailToDsp, mail);
+    };
+    send({0x81000040, 0x80340000, 0x80341000, 0x80342000});
+    CHECK(rig.take() == 0);
+    send({0x80343000});
+    CHECK(rig.take() == 0x80000064u);
+    CHECK_FALSE(rig.interrupted);
+    send({0x83000000});  // no answer
+    CHECK(rig.take() == 0);
+    send({0x8C000000, 1, 2});
+    CHECK(rig.take() == 0x8000007Au);
+    send({0x82028000, 0x80350000, 0x80351000});
+    CHECK(rig.take() == 0x80000062u);
+    for (int frame = 0; frame < 2; ++frame) {
+        CHECK((rig.control() & kDspInt) == 0);
+        send({0});
+        CHECK((rig.control() & kDspInt) != 0);
+        CHECK(rig.take() == 0);  // acknowledges it
+    }
+    send({0x80000000});
+    CHECK(rig.take() == 0x80000062u);
 }
 
 TEST_CASE("the machine maps the DSP, AI, SI and EXI and routes their events") {

@@ -69,12 +69,6 @@ void finish_logic(Gekko& cpu, u32 w, u32 value) {
 }
 
 u32 rotl(u32 value, int amount) { return std::rotl(value, amount); }
-// The rotate mask from MB to ME (bit 0 = MSB), wrapping around when MB > ME.
-u32 rotate_mask(int mb_, int me_) {
-    const u32 from_mb = 0xFFFFFFFFu >> mb_;
-    const u32 to_me = 0xFFFFFFFFu << (31 - me_);
-    return mb_ <= me_ ? (from_mb & to_me) : (from_mb | to_me);
-}
 
 // ---- Arithmetic --------------------------------------------------------------------------
 
@@ -484,6 +478,7 @@ void zero_block(Gekko& cpu, u32 ea) {
 void op_dcbz(Gekko& cpu, u32 w) {
     const u32 ea = ea_x(cpu, w);
     if ((cpu.state().hid0 & Gekko::kHid0Dce) == 0) GekkoOps::raise_alignment(cpu, ea, w);
+    cpu.keep_fetched_line(ea);
     zero_block(cpu, ea);
 }
 // dcbz_l: allocates a zeroed line in the locked cache, which the memory map places at the
@@ -495,14 +490,19 @@ void op_dcbz_l(Gekko& cpu, u32 w) {
     if ((cpu.state().hid0 & Gekko::kHid0Dce) == 0) GekkoOps::raise_alignment(cpu, ea, w);
     zero_block(cpu, ea);
 }
-// No caches, store buffers or TLB are modeled: memory is always coherent, so these change
+// No caches or store buffers are modeled (but see keep_fetched_line): memory is always coherent, so these change
 // nothing. (icbi will matter to a JIT: it is where compiled code gets invalidated.)
 void op_cache_no_effect(Gekko&, u32) {}
-void op_supervisor_no_effect(Gekko& cpu, u32) { GekkoOps::require_supervisor(cpu); }  // dcbi, tlbie, tlbsync
+void op_supervisor_no_effect(Gekko& cpu, u32) { GekkoOps::require_supervisor(cpu); }  // dcbi, tlbsync
+void op_tlbie(Gekko& cpu, u32 w) {
+    GekkoOps::require_supervisor(cpu);
+    cpu.invalidate_tlb(reg(cpu, rb(w)));
+}
 
 // ---- System --------------------------------------------------------------------------------------
 
-void op_sc(Gekko& cpu, u32) { GekkoOps::raise(cpu, Gekko::Exception::Syscall); }
+// The syscall is the whole instruction. There is no partial operation to unwind.
+void op_sc(Gekko& cpu, u32) { cpu.enter_exception(Gekko::Exception::Syscall, cpu.pc() + 4); }
 void op_rfi(Gekko& cpu, u32) {
     GekkoOps::require_supervisor(cpu);
     // MSR bits 0, 5-9 and 16-31 come back from SRR1, then POW (bit 13) is cleared: Dolphin's
@@ -679,7 +679,7 @@ void install_integer_ops(GekkoDecodeTables& t) {
     x31[278] = op_cache_no_effect;  // dcbt
     x31[279] = load_op<ea_x, load_half, false>;  // lhzx
     x31[284] = op_eqv;
-    x31[306] = op_supervisor_no_effect;  // tlbie
+    x31[306] = op_tlbie;
     x31[311] = load_op<ea_xu, load_half, true>;  // lhzux
     x31[316] = op_xor;
     x31[339] = op_mfspr;

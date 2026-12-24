@@ -111,6 +111,8 @@ public:
         } else {
             hidden_->clear();
         }
+        if (version >= 15) ar(next_end_);
+        else next_end_ = 0;
         if (version >= 13) ar(pending_sync_full_);
         else pending_sync_full_ = false;
         if constexpr (Ar::kLoading) {
@@ -141,6 +143,7 @@ private:
     void update_counters(std::uint64_t when);
     void schedule_word(Scheduler& scheduler, std::uint64_t when);
     std::uint32_t start_ = 0, end_ = 0, current_ = 0, status_ = 0x80;
+    std::uint32_t next_end_ = 0;  // DPC_END of the list that waits for this one to end (kEndValid)
     std::uint32_t words_to_skip_ = 0;
     std::uint64_t clock_origin_ = 0, last_update_ = 0;
     std::uint32_t command_cycles_ = 0, pipe_cycles_ = 0;

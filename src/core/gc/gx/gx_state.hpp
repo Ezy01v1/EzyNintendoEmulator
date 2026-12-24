@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
@@ -107,6 +108,26 @@ public:
     // Guest memory for indexed XF loads and texture reads.
     explicit State(std::span<const std::uint8_t> mem1 = {});
     [[nodiscard]] std::span<const std::uint8_t> mem1() const { return mem1_; }
+    void set_mem1(std::span<const std::uint8_t> mem1) { mem1_ = mem1; }
+    // What load_batch() and transform() need, for other threads. No TLUT or MEM1 span.
+    void copy_vertex_state_from(const State& source) {
+        vertex_ = source.vertex_;
+        array_base_ = source.array_base_;
+        array_stride_ = source.array_stride_;
+        // Skip the reserved holes. These are the only writable windows in is_xf_address.
+        const auto copy = [&](unsigned first, unsigned end) {
+            std::copy(source.xf_.begin() + first, source.xf_.begin() + end, xf_.begin() + first);
+        };
+        copy(0, 0x100);
+        copy(0x400, 0x460);
+        copy(0x500, 0x680);
+        copy(0x1000, kXfSize);
+        last_normal_ = source.last_normal_;
+    }
+
+    // Differs whenever a register or XF memory does, also after a palette load: draws with the
+    // same version have the same state. Not the last normal, nor MEM1.
+    [[nodiscard]] std::uint64_t version() const { return version_; }
 
     void load_cp(std::uint8_t reg, std::uint32_t value);
     void load_xf(std::uint16_t addr, std::span<const std::uint32_t> values);
@@ -120,9 +141,15 @@ public:
     [[nodiscard]] std::uint32_t cp_matrix_index_a() const { return cp_matrix_index_[0]; }
     [[nodiscard]] std::uint32_t cp_matrix_index_b() const { return cp_matrix_index_[1]; }
 
+    // Raw normal from the vertex stream, retained across draws for XF lighting.
+    void set_last_normal(std::array<float, 3> normal) { last_normal_ = normal; }
+    [[nodiscard]] const std::array<float, 3>& last_normal() const { return last_normal_; }
+
     // XF: any address below kXfSize, raw or as a float.
     [[nodiscard]] std::uint32_t xf(std::uint16_t addr) const { return addr < kXfSize ? xf_[addr] : 0; }
     [[nodiscard]] float xf_float(std::uint16_t addr) const;
+    // All of it, kXfSize words.
+    [[nodiscard]] const std::uint32_t* xf_words() const { return xf_.data(); }
     // A 3x4 position/texture matrix (rows of 4 words from index * 4), a 3x3 normal matrix
     // (from 0x400 + index * 3) and a 3x4 post matrix (from 0x500 + index * 4), row-major. The
     // index is the XF/vertex matrix index (6 bits; 5 for normals, as Dolphin's & 31).
@@ -170,11 +197,19 @@ public:
     [[nodiscard]] static bool is_xf_address(std::uint32_t addr);
 
 private:
+    // For every stored register.
+    void set(std::uint32_t& to, std::uint32_t value) {
+        version_ += to != value;
+        to = value;
+    }
+
+    std::uint64_t version_ = 1;
     std::span<const std::uint8_t> mem1_;
     std::vector<std::uint16_t> tmem_;
     VertexFormat vertex_;
     std::array<std::uint32_t, 2> cp_matrix_index_{};
     std::array<std::uint32_t, array::kCount> array_base_{}, array_stride_{};
+    std::array<float, 3> last_normal_{};
     std::array<std::uint32_t, kXfSize> xf_{};
     std::array<std::uint32_t, 256> bp_{};
     TevRegisters tev_colors_{}, tev_konst_{};

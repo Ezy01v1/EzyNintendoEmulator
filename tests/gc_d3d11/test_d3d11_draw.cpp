@@ -95,6 +95,28 @@ constexpr gx::Rect kAll{0, 0, kEfbWidth, kEfbHeight};
 constexpr std::uint32_t kRed = 0xFF0000FF, kGreen = 0xFF00FF00, kBlue = 0xFFFF0000, kGrey = 0xFF808080;
 }  // namespace
 
+TEST_CASE("WARP: adjacent draws batch in order until state changes, readback or clear") {
+    auto backend = gx::make_d3d11_backend(true);
+    // RGB8 leaves destination alpha untouched.
+    backend->clear(kAll, kGrey, 0, true, true, true);
+    auto& profile = backend->profile;
+    profile.enabled = true;
+    auto s = setup();
+    quad(*backend, s, -0.5f, kRed);
+    quad(*backend, s, -0.5f, kGreen);
+    CHECK(profile.submit.calls == 0);
+    bp(s, 0x21, (342u + 319u) << 12 | (342u + 527u));
+    quad(*backend, s, -0.5f, kBlue);
+    CHECK(profile.submit.calls == 1);
+    CHECK(pixel(*backend, 100, 100) == kBlue);
+    CHECK(pixel(*backend, 500, 100) == kGreen);
+    CHECK(profile.submit.calls == 2);
+    quad(*backend, s, -0.5f, kRed);
+    backend->clear(kAll, kGrey, 0, true, true, true);
+    CHECK(pixel(*backend, 100, 100) == kGrey);
+    CHECK(profile.submit.calls == 3);
+}
+
 TEST_CASE("WARP: depth test keeps the nearer triangle") {
     auto backend = gx::make_d3d11_backend(true);
     backend->clear(kAll, kGrey, 0xFFFFFF, true, true, true);

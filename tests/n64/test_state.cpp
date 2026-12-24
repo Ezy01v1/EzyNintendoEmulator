@@ -2509,3 +2509,130 @@ TEST_CASE("N64 with the CPU JIT loads a state and continues exactly like the int
     const auto jit_state = run(CpuMode::Jit);
     CHECK(jit_state == interpreter_state);
 }
+
+namespace {
+
+// Runs a list of RDP commands on a fresh machine, after `prepare` filled RDRAM.
+template <class Prepare>
+std::unique_ptr<N64> run_rdp(std::initializer_list<std::uint64_t> commands, Prepare&& prepare) {
+    auto n64 = N64::create(counting_rom("RDP LIST"));
+    REQUIRE(n64);
+    auto& bus = n64->bus();
+    prepare(bus);
+    std::uint32_t at = 0x1000;
+    for (const std::uint64_t command : commands) bus.write64(at, command), at += 8;
+    bus.write32(kDpcStart, 0x1000);
+    bus.write32(kDpcEnd, at);
+    for (unsigned i = 0; i < 200; ++i) n64->step();
+    REQUIRE(bus.read32(kDpcCurrent) == at);
+    return n64;
+}
+
+}  // namespace
+
+TEST_CASE("RDP draws 32-bit textures, plain and flipped") {
+    constexpr std::uint32_t source = 0x2000, framebuffer = 0x4000;
+    constexpr auto texel = set_combine({15, 15, 31, 1, 7, 7, 7, 1}, {15, 15, 31, 1, 7, 7, 7, 1});
+    for (const bool flip : {false, true}) {
+        CAPTURE(flip);
+        const auto n64 = run_rdp(
+            {
+                0x3F18000100000000ULL | framebuffer,
+                rdp_rectangle(0x2D, 0, 0, 2, 2),
+                kPointMode | (2U << 8),  // full stored coverage
+                texel,
+                0x3D18000100000000ULL | source,
+                rdp_tile(0, 3, 7, 1, 0),
+                rdp_rectangle(0x34, 0, 0, 1, 1) | (7ULL << 24),
+                rdp_tile(0, 3, 2, 1, 0),
+                rdp_rectangle(0x32, 0, 0, 1, 1) | (2ULL << 24),
+                rdp_rectangle(flip ? 0x25 : 0x24, 2, 2, 0, 0) | (2ULL << 24),
+                rdp_texture_coords(0, 0, 1024, 1024),
+            },
+            [](Bus& bus) {
+                bus.write64(source, 0x1122334455667788ULL);
+                bus.write64(source + 8, 0x99AABBCCDDEEFF10ULL);
+            });
+        auto& bus = n64->bus();
+        CHECK(bus.read32(framebuffer) == 0x112233E0);
+        CHECK(bus.read32(framebuffer + 4) == (flip ? 0x99AABBE0U : 0x556677E0U));
+        CHECK(bus.read32(framebuffer + 8) == (flip ? 0x556677E0U : 0x99AABBE0U));
+        CHECK(bus.read32(framebuffer + 12) == 0xDDEEFFE0);
+    }
+}
+
+TEST_CASE("RDP color on coverage leaves the memory color where coverage does not fill the pixel") {
+    constexpr std::uint32_t framebuffer = 0x4000;
+    // Force blend of an opaque primitive, image read, coverage wrapped (as translucent surfaces do).
+    constexpr std::uint64_t blend = kOneCycle | (1U << 14) | (1U << 7) | (1U << 6) | (1U << 3) | (1U << 8) | (1U << 22);
+    const auto n64 = run_rdp(
+        {
+            0x3F18000300000000ULL | framebuffer,
+            rdp_rectangle(0x2D, 0, 0, 4, 1),
+            blend,
+            kPrimRgba,
+            0x3A000000804020FFULL,
+            rdp_fill_quarters(0, 0, 6, 4),  // pixel 0 whole, pixel 1 half
+        },
+        [](Bus& bus) {
+            for (std::uint32_t i = 0; i < 4; ++i) bus.write32(framebuffer + i * 4, 0x01020300);
+        });
+    auto& bus = n64->bus();
+    CHECK((bus.read32(framebuffer) >> 8) != 0x010203);
+    CHECK(bus.read32(framebuffer + 4) == 0x01020380);  // the color stays, its coverage grows
+}
+
+TEST_CASE("RDP draws into 8-bit color images, and rectangles with depth modes") {
+    constexpr std::uint32_t framebuffer = 0x4000, depth = 0x6000;
+    const auto n64 = run_rdp(
+        {
+            0x3F88000700000000ULL | framebuffer,  // I8, 8 pixels wide
+            0x3E00000000000000ULL | depth,
+            rdp_rectangle(0x2D, 0, 0, 8, 1),
+            kOneCycle | (1U << 4) | (1U << 5) | (1U << 2) | (1U << 14),  // compare, update, primitive Z; blend
+            kPrimRgba,
+            0x3A0000005A0000FFULL,
+            0x2E00000010000000ULL,  // Z in front of pixels 0-3, behind 4-7
+            rdp_rectangle(0x36, 8, 1, 0, 0),
+        },
+        [](Bus& bus) {
+            bus.write64(depth, 0xFFFCFFFCFFFCFFFCULL);
+            bus.write64(depth + 8, 0);
+        });
+    auto& bus = n64->bus();
+    CHECK(bus.read32(framebuffer) != 0);
+    CHECK((bus.read32(framebuffer) & 0xFF) == (bus.read32(framebuffer) >> 24));
+    CHECK(bus.read32(framebuffer + 4) == 0);
+    CHECK(bus.read16(depth) != 0xFFFC);
+    CHECK(bus.read16(depth + 8) == 0);
+}
+
+TEST_CASE("RDP finishes the list it is reading before it starts the next one") {
+    const auto n64 = N64::create(counting_rom("RDP TWO LISTS"));
+    REQUIRE(n64);
+    auto& bus = n64->bus();
+    constexpr std::uint32_t framebuffer = 0x4000, first = 0x1800, second = 0x1000;  // a FIFO that wrapped around
+    const std::array<std::uint64_t, 4> setup{0x3F18000300000000ULL | framebuffer, rdp_rectangle(0x2D, 0, 0, 4, 1), kFillMode,
+                                             0x3700000012345678ULL};
+    for (std::uint32_t i = 0; i < setup.size(); ++i) bus.write64(first + i * 8, setup[i]);
+    bus.write64(second, rdp_rectangle(0x36, 3, 0, 0, 0));
+    bus.write32(kDpcStart, first);
+    bus.write32(kDpcEnd, first + 32);
+    bus.write32(kDpcStart, second);
+    bus.write32(kDpcEnd, second + 8);
+    CHECK((bus.read32(kDpcStatus) & 0x600) == 0x600);  // START and END wait
+    CHECK(bus.read32(kDpcCurrent) == first);
+    const auto state = n64->save_state();
+    for (const bool resumed : {false, true}) {
+        CAPTURE(resumed);
+        if (resumed) {
+            REQUIRE(n64->load_state(state));
+            bus.write64(framebuffer, 0);
+        }
+        for (unsigned i = 0; i < 60; ++i) n64->step();
+        CHECK((bus.read32(kDpcStatus) & 0x600) == 0);
+        CHECK(bus.read32(kDpcCurrent) == second + 8);
+        CHECK(bus.read32(framebuffer) == 0x12345678);
+        CHECK(bus.read32(framebuffer + 12) == 0x12345678);
+    }
+}

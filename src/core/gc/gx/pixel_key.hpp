@@ -87,6 +87,7 @@ struct PixelShaderKey {
     // BP 0xF1 bits 21-23 (0 off, 2 linear, 4-7 exponential) and bit 20 (orthographic).
     std::uint8_t fog = 0;
     bool fog_orthographic = false;
+    bool fog_range = false;  // BP 0xE8 bit 10: the fog's depth grows towards the sides of the screen
     // BP 0x41 logic op (bit 1, not with blending, and not NoOp, which only masks writes): the
     // shader writes integers for the output merger's logic op.
     bool logic_op = false;
@@ -106,6 +107,11 @@ struct PixelShaderKey {
 //   fog_color: BP 0xF2 r, g, b. fog_float: x = A (BP 0xEE), y = C (BP 0xF1), as Dolphin's
 //     FogParams::GetA/GetC (11-bit mantissa floats, the NaN case resolved). fog_int: y = B's
 //     magnitude (BP 0xEF), w = its shift (BP 0xF0).
+//   fog_range: with range adjustment, [0..10] = how much the eye distance grows 0, 32, ..., 320
+//     pixels away from the centre column (1, then BP 0xE9-0xED's ten 4.8 values, which libogc's
+//     GX_InitFogAdjTable computes as the distance to a point of the screen over its depth) and
+//     [11] = that column (BP 0xE8 bits 0-9, less the usual 342). fog_float.w = the EFB's pixels
+//     per drawn pixel, which the backend sets.
 //   ind_scale: {ss0, ts0, ss1, ts1} of BP 0x25 (indirect stages 0, 1) and 0x26 (2, 3).
 //   ind_matrix: rows 2k = {ma, mc, me, 17 - scale} and 2k + 1 = {mb, md, mf, 17 - scale} of
 //     indirect matrix k (BP 0x06 + 3k, columns A, B, C; signed 11-bit entries; scale = bits
@@ -121,6 +127,7 @@ struct PixelConstants {
     std::array<std::int32_t, 4> fog_int{0, 1, 0, 1};
     std::array<std::array<std::int32_t, 4>, 2> ind_scale{};
     std::array<std::array<std::int32_t, 4>, 6> ind_matrix{};
+    std::array<float, 12> fog_range{};
     bool operator==(const PixelConstants&) const = default;
 };
 
@@ -128,8 +135,7 @@ struct PixelConstants {
 // or invalid: an indirect command (BP 0x10 + n, stage in use) with a matrix id but no matrix,
 // matrix id 3 on an existing indirect stage, or a dynamic S/T matrix on an existing indirect
 // stage whose TEV coordinate is not below numtexgens (Dolphin's ASSERTs in WriteStage), the invalid
-// raster channels 2-4, z freeze (BP 0x00 bit 19), fog range adjustment
-// (BP 0xE8 bit 10), and EFB pixel formats other than RGB8_Z24, RGBA6_Z24 and RGB565_Z16 (BP 0x43;
+// raster channels 2-4, z freeze (BP 0x00 bit 19), and EFB pixel formats other than RGB8_Z24, RGBA6_Z24 and RGB565_Z16 (BP 0x43;
 // RGB565 draws as RGB8, as in Dolphin: its 5/6-bit rounding happens in the EFB copy).
 [[nodiscard]] PixelShaderKey make_pixel_key(const State& state);
 [[nodiscard]] PixelConstants pixel_constants(const State& state);

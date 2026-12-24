@@ -6,7 +6,9 @@
 #include <vector>
 
 #include "gc/gekko/cpu_bus.hpp"
+#include "gc/guest_ram.hpp"
 #include "gc/mmio.hpp"
+#include "gc/omissions.hpp"
 
 namespace ezy::gc {
 
@@ -18,7 +20,8 @@ namespace ezy::gc {
 //   0x0C008000-0x0C008FFF  the write-gather pipe (writes only)
 //   0xE0000000-0xE0003FFF  the locked cache, 16 KiB, only while HID2[LCE] is set
 // Anything else throws BusError with the address (as does an MMIO block nobody registered),
-// so an access the emulator does not model stops it instead of reading 0. Not mapped yet:
+// so an access the emulator does not model stops it instead of reading 0 (with Omissions, the
+// registers and the EFB read 0 and ignore writes). Not mapped yet:
 // the EFB (0x08000000) and the IPL ROM (0xFFF00000), which the HLE boot does not need.
 //
 // The locked cache follows HID2[LCE] (design: "cuando HID2 la activa"): the Gekko reports
@@ -39,6 +42,8 @@ public:
 
     // Registers (or with nullptr, removes) the handler of a register block. Not owned.
     void map_mmio(MmioBlock block, MmioHandler* handler) { mmio_[static_cast<std::size_t>(block)] = handler; }
+    // Not owned; nullptr (the default): an access that is not modeled throws.
+    void set_omissions(Omissions* omissions) { omissions_ = omissions; }
     // The write-gather pipe's consumer (or nullptr). Not owned.
     void set_write_gather_pipe(WriteGatherPipe* pipe) { pipe_ = pipe; }
     [[nodiscard]] static constexpr std::uint32_t mmio_block_base(MmioBlock block) {
@@ -49,18 +54,23 @@ public:
     }
 
     // MEM1 as bytes in guest (big-endian) order, for bulk copies (the HLE boot, DMA).
-    [[nodiscard]] std::span<std::uint8_t> mem1() { return mem1_; }
-    [[nodiscard]] std::span<const std::uint8_t> mem1() const { return mem1_; }
+    [[nodiscard]] std::span<std::uint8_t> mem1() { return mem1_.bytes(); }
+    [[nodiscard]] std::span<const std::uint8_t> mem1() const { return mem1_.bytes(); }
+    // The same bytes, past any page protection (GuestRam); empty if there is no such view.
+    [[nodiscard]] std::span<std::uint8_t> mem1_alias() { return mem1_.alias(); }
 
     std::uint8_t read8(std::uint32_t paddr) override;
     std::uint16_t read16(std::uint32_t paddr) override;
     std::uint32_t read32(std::uint32_t paddr) override;
     std::uint64_t read64(std::uint32_t paddr) override;
+    jit::GatherBuffer* gather_buffer() noexcept override { return pipe_ ? pipe_->buffer() : nullptr; }
+    void store_gathered(std::uint64_t value, unsigned bytes) override { pipe_->store(value, bytes); }
     void write8(std::uint32_t paddr, std::uint8_t value) override;
     void write16(std::uint32_t paddr, std::uint16_t value) override;
     void write32(std::uint32_t paddr, std::uint32_t value) override;
     void write64(std::uint32_t paddr, std::uint64_t value) override;
     void set_locked_cache_enabled(bool enabled) override { locked_cache_enabled_ = enabled; }
+    std::uint8_t* locked_cache() noexcept override { return locked_cache_enabled_ ? locked_cache_.data() : nullptr; }
     [[nodiscard]] bool locked_cache_enabled() const { return locked_cache_enabled_; }
 
 private:
@@ -72,11 +82,14 @@ private:
     // Everything that is not RAM: MMIO, the pipe, or a BusError.
     std::uint64_t read_io(std::uint32_t paddr, int bytes);
     void write_io(std::uint32_t paddr, std::uint64_t value, int bytes);
+    std::uint64_t read_device(std::uint32_t paddr, int bytes);
+    void write_device(std::uint32_t paddr, std::uint64_t value, int bytes);
 
-    std::vector<std::uint8_t> mem1_;
+    GuestRam mem1_{kMem1Size};
     std::vector<std::uint8_t> locked_cache_;
     std::array<MmioHandler*, kMmioBlockCount> mmio_{};
     WriteGatherPipe* pipe_ = nullptr;
+    Omissions* omissions_ = nullptr;
     bool locked_cache_enabled_ = false;  // HID2[LCE], as the Gekko last reported it
 };
 

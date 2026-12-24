@@ -20,6 +20,9 @@ enum class EventType : std::uint8_t {
     AiDmaStart,  // the AI DMA latched its buffer, 200 cycles after it was enabled (AID)
     AiDmaBlock,  // the AI DMA consumed one 32-byte block
     AiSample,    // the AI sample counter reaches AIIT (AIINT)
+    DspMail,     // the DSP answers a command list
+    CardDone,    // the memory card erased or programmed
+    CardDma,     // a DMA with the memory card finishes
     Count,
 };
 
@@ -52,12 +55,17 @@ public:
     // Earliest pending event time, or nullopt if nothing is scheduled.
     [[nodiscard]] std::optional<std::uint64_t> next_event_time() const;
 
+    // The bound can remain early after cancellation or rescheduling. A false result is exact.
+    [[nodiscard]] bool may_have_due() const { return now_ >= next_; }
+    // A CPU block may run this many cycles before retiring and checking for events.
+    [[nodiscard]] std::uint64_t cycles_until_event() const { return may_have_due() ? 0 : next_ - now_; }
+
     // Removes and returns the earliest event with when <= now(). Ties go to the lower
     // EventType, so the order is deterministic. Handlers should reschedule relative to
-    // Due::when (not now()) so lateness never accumulates. Called after every CPU instruction,
-    // so the common "nothing due" case is a single compare.
+    // Due::when (not now()) so lateness never accumulates. The fast check is a single compare,
+    // even when there are several pending events.
     [[nodiscard]] std::optional<Due> pop_due() {
-        if (now_ < next_) return std::nullopt;
+        if (!may_have_due()) return std::nullopt;
         return pop_due_slow();
     }
 

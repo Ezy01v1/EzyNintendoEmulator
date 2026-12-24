@@ -24,7 +24,8 @@ constexpr std::uint32_t kIsViewerMagic = 0x49533634;  // "IS64"
 }  // namespace
 
 Bus::Bus(Scheduler& scheduler, const Cartridge& cart, RdpMode mode, RspMode rsp_mode)
-    : scheduler_(scheduler), cart_(cart), rsp_(rsp_mode) {
+    : scheduler_(scheduler), cart_(cart), rsp_(rsp_mode), save_type_(detect_save_type(cart)), save_(save_type_) {
+    if (save_type_ == SaveType::Eeprom16k) pif_.set_large_eeprom();
     vi_.set_region(cart.region());
     ai_.set_region(cart.region());
     vi_.start(scheduler_);
@@ -52,6 +53,7 @@ std::uint32_t Bus::read_io(std::uint32_t paddr) {
     if (paddr >= kRi && paddr < kSi) return ri_[(paddr >> 2) & 7];
     if (paddr == kIsViewer) return kIsViewerMagic;
     if (paddr >= kSi && paddr < kSi + 0x100000) return si_.read(paddr - kSi);
+    if (CartSave::contains(paddr)) return save_.read32(paddr);
     if (paddr >= kCartDom1 && paddr < kPifRom) return cart_.read32(paddr - kCartDom1);
     if (paddr >= kPifRam && paddr < kPifRam + 64) {
         const auto ram = pif_.ram();
@@ -86,7 +88,7 @@ void Bus::write_io(std::uint32_t paddr, std::uint32_t value) {
         ai_.write(paddr - kAi, value, mi_, scheduler_, rdram_);
     } else if (paddr >= kPi && paddr < kRi) {
         if (((paddr - kPi) & 0x3F) == 8 || ((paddr - kPi) & 0x3F) == 12) prepare_pi_dma((paddr - kPi) & 0x3F, value);
-        pi_.write(paddr - kPi, value, mi_, scheduler_, rdram_, cart_);
+        pi_.write(paddr - kPi, value, mi_, scheduler_, rdram_, cart_, save_);
     } else if (paddr >= kRi && paddr < kSi) {
         ri_[(paddr >> 2) & 7] = value;
     } else if (paddr >= kSi && paddr < kSi + 0x100000) {
@@ -97,6 +99,8 @@ void Bus::write_io(std::uint32_t paddr, std::uint32_t value) {
             if (to_rdram) note_ram_write(si_.read(0x00), 64);
         }
         si_.write(paddr - kSi, value, mi_, scheduler_, rdram_, pif_);
+    } else if (CartSave::contains(paddr)) {
+        save_.write32(paddr, value);
     } else if (paddr >= kPifRam && paddr < kPifRam + 64) {
         const std::uint32_t o = paddr - kPifRam;
         auto ram = pif_.ram();

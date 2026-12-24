@@ -13,6 +13,7 @@ struct RunState {
     bool step_instruction = false;
     bool step_frame = false;
     bool reset = false;
+    bool full_screen = false;  // only the picture, as large as it fits
 };
 
 // Draws the shared windows (Screen, Controls) plus the console's own debug windows.

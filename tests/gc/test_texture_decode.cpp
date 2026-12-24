@@ -9,6 +9,25 @@
 namespace gx = ezy::gc::gx;
 using gx::TextureFormat;
 
+TEST_CASE("intensity tiles preserve every lane across full tiles and a cropped right edge") {
+    std::array<std::uint8_t, 65> data{};
+    for (unsigned n = 0; n < 64; ++n) data[n + 1] = static_cast<std::uint8_t>(n * 13);
+    const auto bytes = std::span(data).subspan(1);
+    for (const auto format : {TextureFormat::I8, TextureFormat::IA8}) {
+        const int step = format == TextureFormat::I8 ? 1 : 2;
+        const int tile = 8 / step, width = tile + 1;
+        const auto pixels = gx::decode_texture(format, width, 4, bytes);
+        REQUIRE(pixels.size() == static_cast<std::size_t>(width * 4));
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < width; ++x) {
+                const auto at = (x / tile) * 32 + y * 8 + (x % tile) * step;
+                const auto expected = (std::uint32_t{bytes[at]} << 24) | (0x010101u * bytes[at + step - 1]);
+                CHECK(pixels[y * width + x] == expected);
+            }
+        }
+    }
+}
+
 TEST_CASE("GX direct texture formats decode exact colours") {
     std::array<std::uint8_t, 64> tile{};
     tile[0] = 0xA3;
@@ -66,6 +85,36 @@ TEST_CASE("GX tiled images crop the last tile without changing its stride") {
     CHECK_THROWS_AS(gx::decode_texture(TextureFormat::I8, 9, 2, std::span(tile).first(63)), gx::GxError);
 }
 
+TEST_CASE("texture validation follows CP memory epochs and always observes TLUT reloads") {
+    std::array<std::uint8_t, 1024> ram{};
+    gx::State state(ram);
+    gx::NullBackend backend;
+    gx::TextureCache cache(backend);
+    const auto bind = [&](std::uint64_t epoch) {
+        gx::DrawState draw;
+        draw.pixel.stages = 1;
+        draw.pixel.stage[0].texture = true;
+        draw.pixel.stage[0].texmap = 0;
+        cache.bind_draw_textures(state, draw, epoch);
+        return draw.textures[0].id;
+    };
+    state.load_bp(0x88100000);
+    const auto original = bind(1);
+    CHECK(bind(1) == original);
+    ram[0] = 1;
+    CHECK(bind(2) != original);
+    ram[0] = 0;
+    CHECK(bind(3) == original);
+    state.load_bp(0x88800000);
+    state.load_bp(0x64000001);
+    state.load_bp(0x65000400);
+    const auto indexed = bind(4);
+    ram[32] = 0xFF;
+    CHECK(bind(5) == indexed);
+    state.load_bp(0x65000400);
+    CHECK(bind(5) != indexed);
+}
+
 TEST_CASE("a texture rewritten in RAM is decoded again and TLUT loads latch data") {
     std::array<std::uint8_t, 1024> ram{};
     gx::State state(ram);
@@ -96,4 +145,25 @@ TEST_CASE("a texture rewritten in RAM is decoded again and TLUT loads latch data
     CHECK(cache.get(state, 0).id == indexed);
     state.load_bp(0x65000400);
     CHECK(cache.get(state, 0).id != indexed);
+}
+
+TEST_CASE("texture cache reuses a scene of 128 distinct textures and evicts cold entries") {
+    std::array<std::uint8_t, 2048 * 32> ram{};
+    gx::State state(ram);
+    gx::NullBackend backend;
+    gx::TextureCache cache(backend);
+    state.load_bp(0x88100000);
+    const auto first = cache.get(state, 0);
+    for (unsigned i = 1; i < 128; ++i) {
+        state.load_bp(0x94000000 | i);
+        cache.get(state, 0);
+    }
+    state.load_bp(0x94000000);
+    CHECK(cache.get(state, 0) == first);
+    for (unsigned i = 128; i < 2048; ++i) {
+        state.load_bp(0x94000000 | i);
+        cache.get(state, 0);
+    }
+    state.load_bp(0x94000000);
+    CHECK(cache.get(state, 0) != first);
 }

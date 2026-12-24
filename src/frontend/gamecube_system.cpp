@@ -13,6 +13,8 @@
 #include "gc/gx/backend.hpp"
 #include "gc/gx_d3d11/d3d11_backend.hpp"
 #include "gc/pi.hpp"
+#include "gc/gx/deferred_copies.hpp"
+#include "gc/gekko/gekko_jit.hpp"
 
 namespace ezy::frontend {
 
@@ -82,21 +84,34 @@ std::uint8_t stick_byte(std::int16_t pad, bool keys_negative, bool keys_positive
 // The GX's device: Direct3D 11 on the graphics card, or WARP (Direct3D's software rasterizer,
 // always present on Windows 10/11) when the card's device cannot be created. A WARP failure
 // throws gx::BackendError.
-std::unique_ptr<gc::gx::Backend> make_gx_backend() {
+std::unique_ptr<gc::gx::Backend> make_gx_backend(bool anisotropic, const std::filesystem::path& shader_cache, int scale) {
     try {
-        return gc::gx::make_d3d11_backend(false);
+        return gc::gx::make_d3d11_backend(false, anisotropic, shader_cache, scale);
     } catch (const gc::gx::BackendError& e) {
         std::cerr << "Warning: " << e.what() << "; the GameCube GX falls back to WARP (software).\n";
-        return gc::gx::make_d3d11_backend(true);
+        return gc::gx::make_d3d11_backend(true, anisotropic, shader_cache, 1);
     }
 }
 
 }  // namespace
 
-std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::path& disc) {
+std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::path& disc, bool cpu_jit,
+                                                       bool idle_skip, bool threaded_gx, bool anisotropic,
+                                                       bool async_copies, const std::filesystem::path& shader_cache, int scale,
+                                                       const std::filesystem::path& card) {
+    // On by default: where one is missing, the game still runs, slower.
+    if (cpu_jit && !gc::GekkoJit::available()) {
+        std::cerr << "Warning: the GameCube CPU JIT is unavailable in this build; interpreting.\n";
+        cpu_jit = false;
+    }
+    if (async_copies && !gc::gx::DeferredCopies::available()) {
+        std::cerr << "Warning: asynchronous GameCube EFB copies are unavailable on this system; drawing at 1x.\n";
+        async_copies = false;
+        scale = 1;
+    }
     std::unique_ptr<gc::GameCube> machine;
     try {
-        machine = gc::GameCube::create(disc, make_gx_backend());
+        machine = gc::GameCube::create(disc, make_gx_backend(anisotropic, shader_cache, scale));
     } catch (const gc::gx::BackendError& e) {
         std::cerr << "The GameCube GX device (Direct3D 11, hardware and WARP) could not be created: " << e.what() << '\n';
         return nullptr;
@@ -105,7 +120,13 @@ std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::pa
         return nullptr;
     }
     if (!machine) return nullptr;
-    return std::unique_ptr<GameCubeSystem>(new GameCubeSystem(disc, std::move(machine)));
+    machine->set_cpu_jit(cpu_jit);
+    machine->set_tolerant(true);
+    machine->set_idle_skip(idle_skip);
+    machine->set_threaded_gx(threaded_gx);
+    machine->set_deferred_copies(async_copies);
+    return std::unique_ptr<GameCubeSystem>(new GameCubeSystem(disc, std::move(machine), cpu_jit, idle_skip, threaded_gx, anisotropic,
+                                                                    async_copies, shader_cache, scale, card));
 }
 
 template <typename F>
@@ -121,6 +142,33 @@ void GameCubeSystem::guarded(F&& body) {
 
 void GameCubeSystem::run_frame() {
     guarded([this] { gc_->run_field(); });
+    if (card_ && gc_->exi().card()) card_->update(*gc_->exi().card());
+    collect_audio();
+}
+
+GameCubeSystem::~GameCubeSystem() {
+    if (card_ && gc_->exi().card()) card_->update(*gc_->exi().card(), true);
+}
+
+void GameCubeSystem::insert_card() {
+    if (!card_) return;
+    if (auto image = card_->load(gc_->disc())) gc_->exi().insert_card(std::move(*image));
+}
+
+void GameCubeSystem::collect_audio() {
+    gc::Dsp& dsp = gc_->dsp();
+    const auto in = dsp.samples();
+    const double step = static_cast<double>(gc_->ai().dma_sample_rate()) / kAudioRate;
+    for (std::size_t i = 0; i < in.size(); i += 2) {
+        const std::array<float, 2> next = {static_cast<float>(in[i]) / 32768.0f, static_cast<float>(in[i + 1]) / 32768.0f};
+        for (; audio_phase_ < 1.0; audio_phase_ += step) {
+            for (std::size_t side = 0; side < 2; ++side)
+                audio_.push_back(last_sample_[side] + static_cast<float>(audio_phase_) * (next[side] - last_sample_[side]));
+        }
+        audio_phase_ -= 1.0;
+        last_sample_ = next;
+    }
+    dsp.clear_samples();
 }
 
 void GameCubeSystem::step_instruction() {
@@ -128,9 +176,20 @@ void GameCubeSystem::step_instruction() {
 }
 
 void GameCubeSystem::reset() {
+    if (card_ && gc_->exi().card()) card_->update(*gc_->exi().card(), true);
     try {
-        if (auto machine = gc::GameCube::create(disc_, make_gx_backend())) {
+        if (auto machine = gc::GameCube::create(disc_, make_gx_backend(anisotropic_, shader_cache_, scale_))) {
+            machine->set_tolerant(true);
+            machine->set_cpu_jit(cpu_jit_);
+            machine->set_idle_skip(idle_skip_);
+            machine->set_threaded_gx(threaded_gx_);
+            machine->set_deferred_copies(async_copies_);
             gc_ = std::move(machine);
+            if (card_) {
+                card_.emplace(card_->path());  // the new card counts its writes from 0
+                insert_card();
+            }
+            gc_->dsp().collect_samples(true);
             stop_reason_.clear();
         }
     } catch (const gc::gx::BackendError& e) {
@@ -156,6 +215,14 @@ void GameCubeSystem::update_pad() {
     if (key_l_ || pad_l_ >= kTriggerClick) pad.buttons |= kL;
     if (key_r_ || pad_r_ >= kTriggerClick) pad.buttons |= kR;
     gc_->set_pad(pad);
+}
+
+void GameCubeSystem::release_input() {
+    key_buttons_ = pad_buttons_ = 0;
+    stick_keys_ = c_keys_ = 0;
+    key_l_ = key_r_ = false;
+    pad_x_ = pad_y_ = pad_cx_ = pad_cy_ = pad_l_ = pad_r_ = 0;
+    update_pad();
 }
 
 void GameCubeSystem::handle_key(SDL_Scancode scancode, bool pressed) {
@@ -203,10 +270,16 @@ void GameCubeSystem::render(std::span<std::uint32_t> argb_pixels) const {
         std::fill(argb_pixels.begin(), argb_pixels.end(), 0xFF000000);
         return;
     }
+    if (img.width == kScreenWidth && img.height == kScreenHeight) {
+        std::copy(img.argb.begin(), img.argb.end(), argb_pixels.begin());
+        return;
+    }
+    std::array<int, kScreenWidth> source_x{};
+    for (int x = 0; x < kScreenWidth; ++x) source_x[x] = x * img.width / kScreenWidth;
     for (int y = 0; y < kScreenHeight; ++y) {
         const int sy = y * img.height / kScreenHeight;
         for (int x = 0; x < kScreenWidth; ++x) {
-            const int sx = x * img.width / kScreenWidth;
+            const int sx = source_x[x];
             argb_pixels[static_cast<std::size_t>(y * kScreenWidth + x)] =
                 img.argb[static_cast<std::size_t>(sy * img.width + sx)];
         }

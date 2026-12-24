@@ -45,6 +45,7 @@ inline void print_stats(std::ostream& out, const gc::Stats& s) {
     for (std::size_t i = 0; i < gc::kGxCommandCount; ++i) out << ' ' << kCommands[i] << '=' << s.gx_commands_last_field[i];
     out << " | primitives " << s.gx_primitives_last_field << " vertices " << s.gx_vertices_last_field << " | DSP mails "
         << s.dsp_mails << '\n';
+    out.flush();  // so that whoever reads it can time it
 }
 
 // Goal 1's criterion over consecutive fields: the longest run in which every field had FIFO
@@ -79,7 +80,8 @@ struct RunReport {
 // pc, the word or address, and the PCs gc.recent_pcs() holds, then returns exit code 1.
 // `on_field`, if set, is called after every finished field with its number (from 1).
 inline RunReport run_fields(gc::GameCube& gc, int fields, std::ostream& out, int print_every = 60,
-                            const std::function<void(int)>& on_field = {}) {
+                            const std::function<void(int)>& on_field = {},
+                            gc::InstructionProfile* profile = nullptr, int profile_from = 1) {
     RunReport report;
     auto summary = [&] {
         out << "fields with FIFO data: " << report.fields_with_fifo_data << " of " << report.fields_run
@@ -94,7 +96,8 @@ inline RunReport run_fields(gc::GameCube& gc, int fields, std::ostream& out, int
     try {
         for (int i = 0; i < fields; ++i) {
             const std::uint64_t vi_before = gc.stats().interrupts[gc::Pi::kVi];
-            gc.run_field();
+            if (profile && i + 1 >= profile_from) gc.run_profiled_field(*profile);
+            else gc.run_field();
             ++report.fields_run;
             const gc::Stats s = gc.stats();
             if (s.fifo_bytes_last_field > 0) ++report.fields_with_fifo_data;

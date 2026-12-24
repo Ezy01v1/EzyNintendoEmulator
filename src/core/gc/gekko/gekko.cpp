@@ -1,8 +1,12 @@
 #include "gc/gekko/gekko.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <cstdio>
+#include <cstring>
 
 #include "gc/gekko/gekko_ops.hpp"
+#include "gc/memory.hpp"
 
 namespace ezy::gc {
 
@@ -19,6 +23,10 @@ std::string hex32(std::uint32_t value) {
 }
 
 enum class BatResult { Hit, Miss, Protection };
+
+// Segment registers (PEM 7.5.1): T, Ks, Kp, N, and the VSID in the low 24 bits.
+constexpr std::uint32_t kSegmentDirect = 0x80000000, kSegmentSupervisorKey = 0x40000000, kSegmentUserKey = 0x20000000,
+                        kSegmentNoExecute = 0x10000000;
 
 // The 4 BAT pairs of one side (PEM 7.4). BATU: BEPI (bits 0-14), BL (19-29: block size mask
 // in 128 KiB units), Vs (30), Vp (31). BATL: BRPN (0-14), WIMG (25-28), PP (30-31).
@@ -38,13 +46,24 @@ BatResult bat_lookup(const std::array<std::uint32_t, 8>& bats, bool user, std::u
     return BatResult::Miss;
 }
 
+// The virtual page of `ea`, as the TLB keeps it.
+constexpr std::uint64_t page_tag(std::uint32_t segment, std::uint32_t ea) {
+    return std::uint64_t{1} << 63 | std::uint64_t{segment & 0xFFFFFFu} << 16 | ((ea >> 12) & 0xFFFFu);
+}
+
 [[noreturn]] void op_unimplemented(Gekko& cpu, std::uint32_t word) { cpu.unimplemented(word); }
 
-void op_table4(Gekko& cpu, std::uint32_t word) { gekko_decode_tables().op4[ppc_fields::xo10(word)](cpu, word); }
-void op_table19(Gekko& cpu, std::uint32_t word) { gekko_decode_tables().op19[ppc_fields::xo10(word)](cpu, word); }
-void op_table31(Gekko& cpu, std::uint32_t word) { gekko_decode_tables().op31[ppc_fields::xo10(word)](cpu, word); }
-void op_table59(Gekko& cpu, std::uint32_t word) { gekko_decode_tables().op59[ppc_fields::xo10(word)](cpu, word); }
-void op_table63(Gekko& cpu, std::uint32_t word) { gekko_decode_tables().op63[ppc_fields::xo10(word)](cpu, word); }
+void op_zeros(Gekko& cpu, std::uint32_t word) {
+    const std::uint32_t kept = word ? 0 : cpu.kept_instruction();
+    if (!(kept >> 26)) cpu.unimplemented(word);
+    GekkoOps::tables(cpu).primary[kept >> 26](cpu, kept);
+}
+
+void op_table4(Gekko& cpu, std::uint32_t word) { GekkoOps::tables(cpu).op4[ppc_fields::xo10(word)](cpu, word); }
+void op_table19(Gekko& cpu, std::uint32_t word) { GekkoOps::tables(cpu).op19[ppc_fields::xo10(word)](cpu, word); }
+void op_table31(Gekko& cpu, std::uint32_t word) { GekkoOps::tables(cpu).op31[ppc_fields::xo10(word)](cpu, word); }
+void op_table59(Gekko& cpu, std::uint32_t word) { GekkoOps::tables(cpu).op59[ppc_fields::xo10(word)](cpu, word); }
+void op_table63(Gekko& cpu, std::uint32_t word) { GekkoOps::tables(cpu).op63[ppc_fields::xo10(word)](cpu, word); }
 
 GekkoDecodeTables build_tables() {
     GekkoDecodeTables t;
@@ -54,6 +73,7 @@ GekkoDecodeTables build_tables() {
     t.op31.fill(op_unimplemented);
     t.op59.fill(op_unimplemented);
     t.op63.fill(op_unimplemented);
+    t.primary[0] = op_zeros;
     t.primary[4] = op_table4;
     t.primary[19] = op_table19;
     t.primary[31] = op_table31;
@@ -84,10 +104,19 @@ const GekkoDecodeTables& gekko_decode_tables() {
     return tables;
 }
 
-Gekko::Gekko(CpuBus& bus) : bus_(bus), tables_(&gekko_decode_tables()) { reset(); }
+Gekko::Gekko(CpuBus& bus, std::span<const std::uint8_t> instruction_ram)
+    : bus_(bus), instruction_ram_(instruction_ram), tables_(&gekko_decode_tables()) {
+    reset();
+}
+
+void Gekko::set_fastmem(std::span<std::uint8_t> ram) {
+    data_ram_ = ram.first(std::min<std::size_t>(ram.size(), kFullRamSize));
+}
 
 void Gekko::reset() {
     s_ = GekkoState{};
+    tlb_ = {};
+    kept_lines_ = {};
     s_.msr = kMsrIp;  // 750 manual, "Reset settings": MSR = 0x00000040
     // HID0 = HID2 = 0 here, as at power-on: the caches are off (dcbz and dcbz_l raise
     // alignment) and psq_l/psq_st are illegal. The IPL enables them before starting a game,
@@ -114,12 +143,19 @@ int Gekko::step() {
 
     std::uint32_t paddr = s_.pc;
     if ((s_.msr & kMsrIr) != 0) {
-        switch (bat_lookup(s_.ibat, (s_.msr & kMsrPr) != 0, s_.pc, false, paddr)) {
+        if (fast_ram_address(s_.ibat, s_.pc)) {
+            paddr = s_.pc & 0x0FFFFFFFu;
+        } else switch (bat_lookup(s_.ibat, (s_.msr & kMsrPr) != 0, s_.pc, false, paddr)) {
         case BatResult::Hit:
             break;
-        case BatResult::Miss:
-            enter_exception(Exception::Isi, s_.pc, 0x40000000);  // SRR1[1]: no translation
+        case BatResult::Miss: {
+            const PageResult page = page_lookup(s_.pc, true, false, paddr);
+            if (page == PageResult::Hit) break;
+            // SRR1[1]: no translation; [3]: a no-execute or direct-store segment; [4]: protection.
+            enter_exception(Exception::Isi, s_.pc,
+                            page == PageResult::Miss ? 0x40000000 : page == PageResult::Protection ? 0x08000000 : 0x10000000);
             return 1;
+        }
         case BatResult::Protection:
             enter_exception(Exception::Isi, s_.pc, 0x08000000);  // SRR1[4]: protection
             return 1;
@@ -129,7 +165,16 @@ int Gekko::step() {
     // whose fetch or access failed. The emulation stops there (the instruction may have
     // half-run: a split access, an lmw); nothing is undone. No cost unless something throws.
     try {
-        const std::uint32_t word = bus_.read32(paddr);
+        std::uint32_t word;
+        // Translation above still runs for every fetch. Use live MEM1 bytes so writes are
+        // immediately visible, and keep the bus path for addresses outside that span.
+        if (static_cast<std::uint64_t>(paddr) + sizeof(word) <= instruction_ram_.size()) {
+            std::memcpy(&word, instruction_ram_.data() + paddr, sizeof(word));
+            if constexpr (std::endian::native == std::endian::little)
+                word = (word >> 24) | ((word >> 8) & 0xFF00u) | ((word << 8) & 0xFF0000u) | (word << 24);
+        } else {
+            word = bus_.read32(paddr);
+        }
         s_.npc = s_.pc + 4;
         try {
             tables_->primary[word >> 26](*this, word);
@@ -154,18 +199,115 @@ void Gekko::advance_timebase(std::uint64_t ticks) {
 std::optional<std::uint32_t> Gekko::translate(std::uint32_t ea, bool instruction, bool write) const {
     if ((s_.msr & (instruction ? kMsrIr : kMsrDr)) == 0) return ea;
     std::uint32_t paddr = 0;
+    const BatResult block = bat_lookup(instruction ? s_.ibat : s_.dbat, (s_.msr & kMsrPr) != 0, ea, write, paddr);
+    if (block == BatResult::Hit) return paddr;
+    if (block == BatResult::Protection) return std::nullopt;
+    const std::uint32_t segment = s_.sr[ea >> 28];
+    if ((segment & kSegmentDirect) || (instruction && (segment & kSegmentNoExecute))) return std::nullopt;
+    TlbEntry entry;
+    if (!find_page(page_tag(segment, ea), entry) || check_page(segment, entry.page, write) != PageResult::Hit)
+        return std::nullopt;
+    return (entry.page & 0xFFFFF000u) | (ea & 0xFFFu);
+}
+
+std::optional<std::uint32_t> Gekko::translate_block(std::uint32_t ea, bool instruction, bool write) const {
+    if ((s_.msr & (instruction ? kMsrIr : kMsrDr)) == 0) return ea;
+    std::uint32_t paddr = 0;
     if (bat_lookup(instruction ? s_.ibat : s_.dbat, (s_.msr & kMsrPr) != 0, ea, write, paddr) != BatResult::Hit)
         return std::nullopt;
     return paddr;
 }
 
+// The page table (PEM 7.6.1): groups of 8 entries of two words, at SDR1's origin plus a hash
+// of the VSID and the page index; what does not fit in its group goes to the one at the
+// complement of the hash, marked with H.
+bool Gekko::find_page(std::uint64_t tag, TlbEntry& entry) const {
+    const auto vsid = static_cast<std::uint32_t>(tag >> 16) & 0xFFFFFFu;
+    const auto index = static_cast<std::uint32_t>(tag & 0xFFFFu);
+    const std::uint32_t origin = s_.sdr1 & 0xFFFF0000u, mask = ((s_.sdr1 & 0x1FFu) << 16) | 0xFFC0u;
+    std::uint32_t hash = (vsid & 0x7FFFFu) ^ index;
+    for (std::uint32_t secondary = 0; secondary < 2; ++secondary, hash = ~hash) {
+        const std::uint32_t wanted = 0x80000000u | (vsid << 7) | (secondary << 6) | (index >> 10);
+        const std::uint32_t group = origin | ((hash << 6) & mask);
+        for (std::uint32_t at = group; at < group + 64; at += 8) {
+            if (bus_.read32(at) != wanted) continue;
+            entry = {tag, bus_.read32(at + 4), at + 4};
+            return true;
+        }
+    }
+    return false;
+}
+
+// PP with the segment's key for this privilege level (PEM table 7-10).
+Gekko::PageResult Gekko::check_page(std::uint32_t segment, std::uint32_t page, bool write) const {
+    const bool key = (segment & ((s_.msr & kMsrPr) != 0 ? kSegmentUserKey : kSegmentSupervisorKey)) != 0;
+    const std::uint32_t pp = page & 3;
+    const bool allowed = pp == 2 || (write ? !key && pp < 2 : !key || pp != 0);
+    return allowed ? PageResult::Hit : PageResult::Protection;
+}
+
+Gekko::PageResult Gekko::page_lookup(std::uint32_t ea, bool instruction, bool write, std::uint32_t& paddr) {
+    const std::uint32_t segment = s_.sr[ea >> 28];
+    if (segment & kSegmentDirect) return PageResult::DirectStore;
+    if (instruction && (segment & kSegmentNoExecute)) return PageResult::NoExecute;
+    const std::uint64_t tag = page_tag(segment, ea);
+    TlbSet& set = tlb_[instruction][(ea >> 12) & 63];
+    std::size_t way = 0;
+    while (way < 2 && set.ways[way].tag != tag) ++way;
+    if (way == 2) {
+        TlbEntry found;
+        ++page_walks_;
+        if (!find_page(tag, found)) return PageResult::Miss;
+        way = set.oldest;
+        set.ways[way] = found;
+    }
+    TlbEntry& entry = set.ways[way];
+    set.oldest = static_cast<std::uint8_t>(way ^ 1);
+    const PageResult result = check_page(segment, entry.page, write);
+    if (result != PageResult::Hit) return result;
+    // Only an allowed store sets C. The entry is read again: software may have changed it.
+    const std::uint32_t used = kPteReferenced | (write ? kPteChanged : 0);
+    if ((entry.page & used) != used) {
+        entry.page |= used;
+        bus_.write32(entry.at, bus_.read32(entry.at) | used);
+    }
+    paddr = (entry.page & 0xFFFFF000u) | (ea & 0xFFFu);
+    return PageResult::Hit;
+}
+
+void Gekko::invalidate_tlb(std::uint32_t ea) {
+    for (auto& side : tlb_) side[(ea >> 12) & 63] = {};
+}
+
+std::optional<std::uint32_t> Gekko::try_data_address(std::uint32_t ea, bool write) noexcept {
+    if ((s_.msr & kMsrDr) == 0) return ea;
+    std::uint32_t paddr = 0;
+    const BatResult block = bat_lookup(s_.dbat, (s_.msr & kMsrPr) != 0, ea, write, paddr);
+    if (block == BatResult::Hit) return paddr;
+    if (block == BatResult::Protection) return std::nullopt;
+    try {
+        if (page_lookup(ea, false, write, paddr) == PageResult::Hit) return paddr;
+    } catch (const BusError&) {  // a table outside the memory
+    }
+    return std::nullopt;
+}
+
 std::uint32_t Gekko::data_address(std::uint32_t ea, bool write) {
     if ((s_.msr & kMsrDr) == 0) return ea;
+    if (fast_ram_address(s_.dbat, ea)) return ea & 0x0FFFFFFFu;
+    // DBAT0 covers cached RAM, DBAT1 the uncached SDK alias including the GX pipe.
+    if ((ea >> 28) == 0xC && maps_fast_ram(s_.dbat) && s_.dbat[2] == 0xC0001FFFu && s_.dbat[3] == 0x2Au)
+        return ea & 0x0FFFFFFFu;
     std::uint32_t paddr = 0;
     const BatResult result = bat_lookup(s_.dbat, (s_.msr & kMsrPr) != 0, ea, write, paddr);
     if (result == BatResult::Hit) return paddr;
+    const PageResult page = result == BatResult::Miss ? page_lookup(ea, false, write, paddr) : PageResult::Protection;
+    if (page == PageResult::Hit) return paddr;
     s_.dar = ea;
-    s_.dsisr = (result == BatResult::Miss ? kDsisrNoTranslation : kDsisrProtection) | (write ? kDsisrStore : 0);
+    s_.dsisr = (page == PageResult::Miss         ? kDsisrNoTranslation
+                : page == PageResult::Protection ? kDsisrProtection
+                                                 : kDsisrDirectStore) |
+               (write ? kDsisrStore : 0);
     raise(Exception::Dsi);
 }
 
@@ -266,6 +408,32 @@ void Gekko::raise_alignment(std::uint32_t ea, std::uint32_t word) {
     raise(Exception::Alignment);
 }
 
+void Gekko::keep_fetched_line(std::uint32_t ea) {
+    if (!(s_.hid0 & kHid0Ice)) return;
+    const auto data = translate(ea, false, true), code = translate(s_.pc, true, false);
+    if (!data || !code) return;
+    KeptLine line{.at = *data & ~31u};
+    if (line.at + kNearCode < (*code & ~31u) || line.at > *code + kNearCode) return;
+    if (std::uint64_t{line.at} + 32 > Memory::kMem1Size) return;
+    for (std::uint32_t i = 0; i < line.words.size(); ++i) line.words[i] = bus_.read32(line.at + i * 4);
+    // Cleared again: what was kept is still what the cache has.
+    if (std::ranges::all_of(line.words, [](std::uint32_t word) { return word == 0; })) return;
+    const auto old = std::ranges::find(kept_lines_, line.at, &KeptLine::at);
+    if (old != kept_lines_.end()) {
+        *old = line;
+        return;
+    }
+    kept_lines_[next_kept_] = line;
+    next_kept_ = (next_kept_ + 1) % kept_lines_.size();
+}
+
+std::uint32_t Gekko::kept_instruction() const {
+    const auto code = translate(s_.pc, true, false);
+    if (!code || !(s_.hid0 & kHid0Ice)) return 0;
+    const auto line = std::ranges::find(kept_lines_, *code & ~31u, &KeptLine::at);
+    return line == kept_lines_.end() ? 0 : line->words[(*code & 31u) / 4];
+}
+
 void Gekko::unimplemented(std::uint32_t word) const {
     throw GekkoError("unimplemented instruction " + hex32(word), s_.pc, word);
 }
@@ -279,6 +447,7 @@ bool Gekko::try_read_spr(int number, std::uint32_t& value) const {
     case spr::kDsisr: value = s_.dsisr; return true;
     case spr::kDar: value = s_.dar; return true;
     case spr::kDec: value = s_.dec; return true;
+    case spr::kSdr1: value = s_.sdr1; return true;
     case spr::kSrr0: value = s_.srr0; return true;
     case spr::kSrr1: value = s_.srr1; return true;
     case spr::kTbl:
@@ -322,6 +491,7 @@ bool Gekko::try_write_spr(int number, std::uint32_t value) {
         if ((s_.dec & 0x80000000) == 0 && (value & 0x80000000) != 0) s_.decrementer_pending = true;
         s_.dec = value;
         return true;
+    case spr::kSdr1: s_.sdr1 = value; return true;
     case spr::kSrr0: s_.srr0 = value; return true;
     case spr::kSrr1: s_.srr1 = value; return true;
     case spr::kTblWrite: s_.tb = (s_.tb & 0xFFFFFFFF00000000ULL) | value; return true;

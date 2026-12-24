@@ -19,6 +19,7 @@ roms/*
 *.gcm
 *.rvz
 *.wbfs
+*.card.raw*
 
 # Dear ImGui layout
 imgui.ini

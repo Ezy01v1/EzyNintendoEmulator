@@ -182,13 +182,13 @@ unsigned dither_channel(unsigned channel, unsigned threshold) {
 void RdpRasterizer::execute_packet(const RdpPacket& packet, std::span<std::uint8_t> rdram) {
     if (packet.count == 0) return;
     const auto op = opcode(packet.words[0]);
-    if ((op >= 0x08 && op <= 0x0F) || op == 0x24 || op == 0x36) {
+    if ((op >= 0x08 && op <= 0x0F) || op == 0x24 || op == 0x25 || op == 0x36) {
         ++primitive_serial_;
         reseed_noise(0xFFFFFFFFU);
     }
-    if ((op >= 0x08 && op <= 0x0F) || op == 0x24) {
+    if ((op >= 0x08 && op <= 0x0F) || op == 0x24 || op == 0x25) {
         raster_command_ = packet.words;
-        if (op != 0x24) draw_triangle(rdram);
+        if (op < 0x24) draw_triangle(rdram);
         else if (cycle_type_ == 2) copy_rectangle(rdram);
         else draw_textured_rectangle(rdram);
     } else {
@@ -259,8 +259,7 @@ void RdpRasterizer::draw_flat_rectangle(std::uint64_t word, std::span<std::uint8
     // In one- and two-cycle modes, Fill Rectangle goes through the combiner and blender like a
     // rectangle with no texture or shade, excluding its lower-right edge. Depth, if enabled,
     // can only come from the primitive depth.
-    const bool prim_depth = (solid_.modes & (1U << 2)) != 0;
-    if (!can_write_opaque(prim_depth)) return;
+    if (!can_write_opaque()) return;
     const unsigned left = std::max(coordinate(word, 12), coordinate(scissor_, 44));
     const unsigned top = std::max(coordinate(word, 0), coordinate(scissor_, 32));
     const unsigned right = std::min(coordinate(word, 44), coordinate(scissor_, 12));
@@ -268,8 +267,8 @@ void RdpRasterizer::draw_flat_rectangle(std::uint64_t word, std::span<std::uint8
     if (left >= right || top >= bottom) return;
     const bool antialias = (solid_.modes & (1U << 3)) != 0;
     const bool use_depth = (solid_.modes & ((1U << 4) | (1U << 5))) != 0;
-    const std::uint32_t z = ((prim_depth_ >> 16) & 0x7FFF) << 3;
-    const unsigned dz = highest_power_of_two(prim_depth_ & 0xFFFF);
+    const std::uint32_t z = rectangle_depth();
+    const unsigned dz = rectangle_dz();
     const auto covers_x = [left, right](unsigned sample) { return left <= sample && sample < right; };
     const Rgba color = combine(Rgba{}, Rgba{}, Rgba{});
     if (try_constant_rectangle(left, top, right, bottom, color, rdram)) return;
@@ -297,7 +296,7 @@ bool RdpRasterizer::try_constant_rectangle(unsigned left, unsigned top, unsigned
     // Aligned bounds give every pixel coverage 8. Without framebuffer/depth reads,
     // RGB dither or random alpha compare, the existing writer gives the same result
     // everywhere. Evaluate it once, preserving all blend/alpha/coverage arithmetic.
-    if (((left | top | right | bottom) & 3) != 0 ||
+    if (pixel_size_ == 1 || ((left | top | right | bottom) & 3) != 0 ||
         (solid_.modes & ((1U << 4) | (1U << 5) | (1U << 6))) != 0 ||
         ((solid_.modes >> 38) & 3) != 3 || (solid_.modes & 3) == 3) return false;
     EZY_RDP_COUNT(constant_rectangle, 0);
@@ -338,11 +337,9 @@ void RdpRasterizer::draw_triangle(std::span<std::uint8_t> rdram) const {
     const std::uint64_t header = raster_command_[0];
     const unsigned op = opcode(header);
     const bool textured = (op & 2) != 0, shaded = (op & 4) != 0;
-    // Primitive depth also lets triangles without Z coefficients use the depth buffer.
-    const bool depth = (op & 1) != 0 || (solid_.modes & (1U << 2));
     const unsigned base_tile = static_cast<unsigned>(header >> 48) & 7;
     const bool fill = !textured && can_fill();
-    if (!fill && !can_write_opaque(depth)) return;
+    if (!fill && !can_write_opaque()) return;
     // Without texture coefficients, S and T stay at zero. TEXEL1 comes from the next tile.
     const unsigned texels = fill ? 0 : texels_read();
     const bool sample = texels != 0;
@@ -578,12 +575,18 @@ void RdpRasterizer::fill_span(unsigned y, unsigned left, unsigned right, std::sp
     }
 }
 
-bool RdpRasterizer::can_write_opaque(bool depth) const {
-    // Depth is only modeled for primitives that carry one.
-    const bool depth_modes = (solid_.modes & ((1U << 4) | (1U << 5))) != 0;
-    if (depth_modes && !depth) return false;
-    return cycle_type_ <= 1 && color_width_ != 0 && solid_.format == 0 && (pixel_size_ == 2 || pixel_size_ == 3) &&
-           ((solid_.modes >> 38) & 3) != 2;
+bool RdpRasterizer::can_write_opaque() const {
+    return cycle_type_ <= 1 && color_width_ != 0 && pixel_size_ != 0;
+}
+
+// Rectangles have no Z of their own: it is the primitive's or, if the modes ask for the
+// pixel's, 0 (the nearest).
+std::uint32_t RdpRasterizer::rectangle_depth() const {
+    return (solid_.modes & (1U << 2)) ? ((prim_depth_ >> 16) & 0x7FFF) << 3 : 0;
+}
+
+unsigned RdpRasterizer::rectangle_dz() const {
+    return (solid_.modes & (1U << 2)) ? highest_power_of_two(prim_depth_ & 0xFFFF) : 0;
 }
 
 namespace {
@@ -760,11 +763,12 @@ RdpRasterizer::Rgba RdpRasterizer::combine(const Rgba& texel0, const Rgba& texel
 unsigned RdpRasterizer::memory_coverage(unsigned x, unsigned y, std::span<const std::uint8_t> rdram) const {
     // Without image reads, memory coverage reads as full (7). RGBA5551 keeps the top coverage
     // bit in bit 0 and the two low bits in the halfword's hidden bits.
-    if (!(solid_.modes & (1U << 6))) return 7;
+    if (!(solid_.modes & (1U << 6)) || pixel_size_ == 1) return 7;
     const unsigned bytes = pixel_size_ == 2 ? 2 : 4;
     const std::size_t address = (color_address_ & ~(bytes - 1)) +
         (static_cast<std::size_t>(y) * color_width_ + x) * bytes;
     if (address + bytes > rdram.size()) return 7;
+    if (bytes == 2 && solid_.format != 0) return rdram[address + 1] >> 5;
     if (bytes == 2) return ((rdram[address + 1] & 1U) << 2) | hidden_bits(address);
     return rdram[address + 3] >> 5;
 }
@@ -841,7 +845,8 @@ bool RdpRasterizer::write_opaque_pixel(unsigned x, unsigned y, const Rgba& combi
     EZY_RDP_COUNT(pixel_size, pixel_size_);
     EZY_RDP_COUNT(pixel_exit, 0);
     EZY_RDP_OBSERVE(false, coverage);
-    const unsigned bytes = pixel_size_ == 2 ? 2 : 4;
+    const unsigned bytes = pixel_size_ == 3 ? 4 : pixel_size_;
+    const bool intensity = bytes == 2 && solid_.format != 0;  // 16 bits, but not RGBA5551: red and coverage
     const std::size_t address = (color_address_ & ~(bytes - 1)) +
         (static_cast<std::size_t>(y) * color_width_ + x) * bytes;
     if (address + bytes > rdram.size()) return false;
@@ -870,7 +875,12 @@ bool RdpRasterizer::write_opaque_pixel(unsigned x, unsigned y, const Rgba& combi
     std::array<unsigned, 3> memory{};
     unsigned memory_coverage = 7;
     if (solid_.modes & (1U << 6)) {
-        if (bytes == 2) {
+        if (bytes == 1) {
+            memory.fill(rdram[address]);
+        } else if (intensity) {
+            memory.fill(rdram[address]);
+            memory_coverage = rdram[address + 1] >> 5;
+        } else if (bytes == 2) {
             const unsigned value = (unsigned{rdram[address]} << 8) | rdram[address + 1];
             memory = {((value >> 11) & 31) << 3, ((value >> 6) & 31) << 3, ((value >> 1) & 31) << 3};
             memory_coverage = ((value & 1) << 2) | hidden_bits(address);
@@ -885,6 +895,9 @@ bool RdpRasterizer::write_opaque_pixel(unsigned x, unsigned y, const Rgba& combi
     // result to cycle 1 as its pixel input. In the final cycle, without force blend,
     // only pixels whose coverage does not overflow memory coverage (edges) are blended.
     const bool overflow = coverage + memory_coverage >= 8;
+    // Color on coverage: a pixel that does not fill up the memory coverage (the edge between two
+    // translucent triangles) only adds its coverage and leaves the memory input's color.
+    const bool keep_memory = (solid_.modes & (1U << 7)) != 0 && !overflow;
     const bool force_blend = (solid_.modes & (1U << 14)) != 0;
     const auto constant = [](std::uint32_t rgba) {
         return std::array<unsigned, 3>{rgba >> 24, (rgba >> 16) & 255, (rgba >> 8) & 255};
@@ -914,6 +927,7 @@ bool RdpRasterizer::write_opaque_pixel(unsigned x, unsigned y, const Rgba& combi
             }
         }();
         const auto second = input(m_shift);
+        if (final && keep_memory) return second;
         // Both factors keep five bits; 1 - A is the complement, so the weights sum to 32.
         const unsigned a = factor >> 3;
         const unsigned m = [&] {
@@ -962,7 +976,12 @@ bool RdpRasterizer::write_opaque_pixel(unsigned x, unsigned y, const Rgba& combi
             default: return memory_coverage;
         }
     }();
-    if (bytes == 2) {
+    if (bytes == 1) {
+        rdram[address] = static_cast<std::uint8_t>(r);
+    } else if (intensity) {
+        rdram[address] = static_cast<std::uint8_t>(r);
+        rdram[address + 1] = static_cast<std::uint8_t>(stored << 5);
+    } else if (bytes == 2) {
         // RGBA5551 stores the coverage's top bit in bit 0 and its two low bits in the hidden bits.
         const unsigned packed = ((r & 0xF8) << 8) | ((g & 0xF8) << 3) | ((b & 0xF8) >> 2) | (stored >> 2);
         rdram[address] = static_cast<std::uint8_t>(packed >> 8);

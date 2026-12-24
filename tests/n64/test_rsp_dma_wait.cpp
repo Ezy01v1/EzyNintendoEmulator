@@ -101,3 +101,23 @@ TEST_CASE("RSP run skips DMA wait loops with the same state and timing as steppi
         }
     }
 }
+
+// Donkey Kong 64 and Ocarina of Time did not start: the CIC 6105's IPL3 waits on the RSP for the
+// CPU to clear the semaphore, two million reads at most, while the CPU loads 1 MB of the game.
+TEST_CASE("a semaphore read takes the RSP long enough for the CIC 6105's boot code") {
+    const std::vector<std::uint32_t> words{
+        mips::mfc0(3, 7),  // the first read takes it
+        mips::mfc0(1, 7), mips::addiu(2, 2, 1), mips::sw(2, 0, 0), mips::bne(1, 0, -4), mips::nop(),  // SW of the count
+    };
+    for (const bool use_run : {false, true}) {
+        CAPTURE(use_run);
+        World world;
+        world.load(words);
+        constexpr std::uint64_t kCycles = 12'000;
+        for (std::uint64_t at = 100; at <= kCycles; at += 100) world.advance(at, 0, use_run);
+        const auto reads = static_cast<std::uint64_t>((world.rsp.read_memory8(2) << 8) | world.rsp.read_memory8(3));
+        CHECK(reads > 500);
+        // 2M reads must outlast the 18M CPU cycles of the transfer: more than 9 cycles each.
+        CHECK(kCycles / reads > 9);
+    }
+}

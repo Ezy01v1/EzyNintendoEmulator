@@ -1,5 +1,8 @@
 #include "n64/pi.hpp"
 
+#include <algorithm>
+#include <vector>
+
 namespace ezy::n64 {
 
 namespace {
@@ -7,7 +10,7 @@ namespace {
 constexpr std::uint32_t kStatusDmaBusy = 1, kStatusIoBusy = 2, kStatusError = 4, kStatusInterrupt = 8;
 
 // Domain 1 address 2 is the cartridge ROM; domain 2 (0x05000000-0x0FFFFFFF) is SRAM,
-// FlashRAM and the 64DD, not emulated in this subproject (reads as 0).
+// FlashRAM (CartSave) and the 64DD, which is not emulated (reads as 0).
 constexpr std::uint32_t kRomBase = 0x10000000;
 
 bool is_domain2(std::uint32_t cart) { return cart >= 0x05000000 && cart < 0x10000000 && !(cart >= 0x06000000 && cart < 0x08000000); }
@@ -43,7 +46,7 @@ std::uint64_t Pi::dma_cycles(std::uint32_t cart_addr, std::uint32_t length) cons
 }
 
 void Pi::write(std::uint32_t offset, std::uint32_t value, Mi& mi, Scheduler& scheduler, std::span<std::uint8_t> rdram,
-               const Cartridge& cart) {
+               const Cartridge& cart, CartSave& save) {
     switch (offset & 0x3F) {
         case 0x00: dram_addr_ = value & 0x00FFFFFE; return;
         case 0x04: cart_addr_ = value & 0xFFFFFFFE; return;
@@ -58,15 +61,16 @@ void Pi::write(std::uint32_t offset, std::uint32_t value, Mi& mi, Scheduler& sch
                 mi.clear(MiInterrupt::Pi);
             }
             return;
-        case 0x08:    // PI_RD_LEN: RDRAM -> cartridge (only SRAM/Flash would take it)
+        case 0x08:    // PI_RD_LEN: RDRAM -> cartridge (only SRAM/FlashRAM take it)
         case 0x0C: {  // PI_WR_LEN: cartridge -> RDRAM
             const bool to_rdram = (offset & 0x3F) == 0x0C;
             const std::uint32_t length = (value & 0x00FFFFFF) + 1;
             const std::uint32_t cart_start = cart_addr_;
             if (to_rdram) {
-                copy_to_rdram(length, rdram, cart);
+                copy_to_rdram(length, rdram, cart, save);
             } else {
-                // Only SRAM/FlashRAM would take the data; the addresses still move on.
+                copy_from_rdram(length, rdram, save);
+                // Whoever takes the data, the addresses move on.
                 dram_addr_ = (dram_addr_ + length + 7) & 0x00FFFFF8;
                 cart_addr_ = (cart_addr_ + length + 1) & 0xFFFFFFFE;
             }
@@ -90,7 +94,8 @@ void Pi::write(std::uint32_t offset, std::uint32_t value, Mi& mi, Scheduler& sch
 // The cartridge side is read in 16-bit units. Each block ends RDRAM-side on an 8-byte
 // boundary; the first block, when PI_DRAM_ADDR isn't 8-aligned, loses as many bytes as
 // the misalignment (from its even-rounded length).
-void Pi::copy_to_rdram(std::uint32_t length, std::span<std::uint8_t> rdram, const Cartridge& cart) {
+void Pi::copy_to_rdram(std::uint32_t length, std::span<std::uint8_t> rdram, const Cartridge& cart, const CartSave& save) {
+    const std::uint32_t cart_start = cart_addr_;
     std::array<std::uint8_t, 128> block{};
     bool first = true;
     std::int64_t remaining = length;
@@ -103,7 +108,9 @@ void Pi::copy_to_rdram(std::uint32_t length, std::span<std::uint8_t> rdram, cons
         const std::int64_t cart_len = (cur + 1) & ~std::int64_t{1};
         for (std::int64_t i = 0; i < cart_len; ++i) {
             const std::uint32_t c = cart_addr_ + static_cast<std::uint32_t>(i);
-            block[static_cast<std::size_t>(i)] = c >= kRomBase && c - kRomBase < cart.rom().size() ? cart.rom()[c - kRomBase] : 0;
+            std::uint8_t& byte = block[static_cast<std::size_t>(i)];
+            if (CartSave::contains(cart_start)) byte = save.dma_read(cart_start, c - cart_start);
+            else byte = c >= kRomBase && c - kRomBase < cart.rom().size() ? cart.rom()[c - kRomBase] : 0;
         }
         cart_addr_ += static_cast<std::uint32_t>(cart_len);
         if (first) {
@@ -117,6 +124,13 @@ void Pi::copy_to_rdram(std::uint32_t length, std::span<std::uint8_t> rdram, cons
         dram_addr_ = (dram_addr_ + 7) & 0x00FFFFF8;
         first = false;
     }
+}
+
+void Pi::copy_from_rdram(std::uint32_t length, std::span<const std::uint8_t> rdram, CartSave& save) {
+    if (!CartSave::contains(cart_addr_)) return;
+    std::vector<std::uint8_t> bytes(std::min<std::size_t>(length, CartSave::kFlashBytes));
+    for (std::size_t i = 0; i < bytes.size(); ++i) bytes[i] = dram_addr_ + i < rdram.size() ? rdram[dram_addr_ + i] : 0;
+    save.dma_write(cart_addr_, bytes);
 }
 
 void Pi::finish_dma(Mi& mi) {

@@ -89,6 +89,23 @@ TEST_CASE("BlockCache invalidate drops every block of the touched pages and clea
     CHECK(cache.stats().invalidations == 1);
 }
 
+TEST_CASE("BlockCache can keep the blocks of a page written elsewhere") {
+    BlockCache cache(kRam, 1 << 16);
+    cache.keep_untouched(true);
+    put(cache, 0x1100, 1, 4);
+    CHECK_FALSE(cache.invalidate(0x10F0, 0x1100));
+    CHECK_FALSE(cache.invalidate(0x1110, 0x1114));
+    CHECK(cache.find(0x1100, 1) != nullptr);
+    CHECK(cache.pages().table()[1] != 0);  // still watched
+    CHECK(cache.invalidate(0x110F, 0x1110));  // its last byte
+    CHECK(cache.find(0x1100, 1) == nullptr);
+    CHECK(cache.pages().table()[1] == 0);
+    put(cache, 0x1100, 1, 4);
+    CHECK(cache.invalidate(0x1100, 0x1101));  // its first
+    put(cache, 0x1100, 1, 4);
+    CHECK(cache.invalidate(0, kRam));
+}
+
 TEST_CASE("BlockCache invalidate spans several pages") {
     BlockCache cache(kRam, 1 << 16);
     put(cache, 0x1000, 1);

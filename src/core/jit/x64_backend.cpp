@@ -2,11 +2,15 @@
 // x86::Assembler. (AsmJit's x86::Compiler and its allocator made compiling expensive.)
 #include "jit/x64_backend.hpp"
 
+#include "common/float_bits.hpp"
+#include <cstring>
+
 #if EZY_JIT_AVAILABLE
 #include <asmjit/x86.h>
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <stdexcept>
 #include <vector>
@@ -33,15 +37,12 @@ struct Errors final : ErrorHandler {
 // order (the callee-saved first; r10/r11 are volatile). Scratch, never allocated: rax, rcx,
 // rdx, r8 and r9 (shift counts, mul/imul, call arguments and results).
 constexpr x86::Gp kCtx = x86::r15;
-constexpr x86::Gp kGuest = x86::r14;
-constexpr x86::Gp kRam = x86::r13;
 constexpr unsigned kAllocatable = 7;
 constexpr std::uint32_t kVolatileMask = 0b110'0000U;
 
 constexpr std::array<x86::Gp, kAllocatable> kRegisters{x86::rbx, x86::rsi, x86::rdi, x86::rbp,
                                                        x86::r12, x86::r10, x86::r11};
 
-x86::Gp host(unsigned index) { return kRegisters[index]; }
 
 x86::Gp sized(const x86::Gp& reg, Type type) { return type == Type::I64 ? reg.r64() : reg.r32(); }
 
@@ -64,15 +65,28 @@ constexpr std::int32_t field(std::size_t offset) { return static_cast<std::int32
 constexpr std::int32_t kShadowSpace = 32;
 constexpr std::int32_t kPage = 4096;
 
+// CVTPS2PD quiets signalling NaNs: with any NaN, both lanes are rebuilt from bits.
+void widen_exact(std::uint8_t* dst, std::uint64_t packed) noexcept {
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto bits = static_cast<std::uint32_t>(packed >> (i * 32));
+        const auto value = ezy::single_to_double(bits);
+        std::memcpy(dst + 8 * i, &value, sizeof(value));
+    }
+}
+
 // Code layout, by section order: the prologue (.text, emitted last, when the registers and
 // slots are known), the body ending in its own exit, the shared epilogue right after it,
 // then one copy of an exit's ops per jump site.
 class Emitter {
 public:
-    Emitter(CodeHolder& code, x86::Assembler& a, const IrBlock& block)
-        : code_(code), a_(a), block_(block), uses_(block), alloc_(kAllocatable, kVolatileMask, uses_) {}
+    Emitter(CodeHolder& code, x86::Assembler& a, const IrBlock& block, const BlockAbi& abi)
+        : code_(code), a_(a), block_(block), uses_(block),
+          cached_word_(abi.leave ? abi.cached_word : ~0u), abi_(abi),
+          alloc_(has_cache() ? kAllocatable - 1 : kAllocatable,
+                 has_cache() ? kVolatileMask >> 1 : kVolatileMask, uses_) {}
 
     bool emit() {
+        if (abi_.leave) ctx_ = true;
         for (std::size_t id = 0; id < block_.value_count(); ++id) {
             const auto type = block_.type_of(static_cast<std::uint32_t>(id));
             if (type != Type::I32 && type != Type::I64) return false;
@@ -83,38 +97,102 @@ public:
         Section* body = nullptr;
         Section* tail = nullptr;
         Section* sites = nullptr;
+        Section* links = nullptr;
         constexpr auto flags = SectionFlags::kExecutable | SectionFlags::kReadOnly;
         if (code_.new_section(Out(body), ".body", SIZE_MAX, flags, 1, 1) != Error::kOk ||
+            code_.new_section(Out(links), ".links", SIZE_MAX, flags, 1, 1) != Error::kOk ||
             code_.new_section(Out(tail), ".tail", SIZE_MAX, flags, 1, 2) != Error::kOk ||
             code_.new_section(Out(sites), ".sites", SIZE_MAX, flags, 1, 3) != Error::kOk) {
             return false;
         }
+        cold_ = sites;
+        first_cold_ = abi_.leave ? tail : sites;  // linked blocks seldom leave at the epilogue
         epilogue_ = a_.new_label();
 
         a_.section(body);
         const auto& ops = block_.body();
+        immediates_.resize(block_.value_count());
         for (std::uint32_t p = 0; p < ops.size(); ++p) {
+            const auto& inst = ops[p];
+            if (inst.op == Op::Const && fold_constant(inst, p)) {
+                immediates_[inst.result] = &inst;
+                continue;
+            }
+            // Branches on a condition-register bit use (x & mask) == mask
+            // or (x & mask) == 0. TEST supplies both conditions without
+            // materializing either the masked value or the boolean.
+            if (inst.op == Op::And && inst.type == Type::I32 && immediates_[inst.b] &&
+                p + 3 < ops.size() && masked_branch(ops, p)) {
+                p += 3;
+                alloc_.release_dead(p + 1);
+                continue;
+            }
+            // No intermediate boolean is needed if only the next branch reads it.
+            if (inst.op == Op::Compare && p + 1 < ops.size() && ops[p + 1].op == Op::ExitIf &&
+                ops[p + 1].a == inst.result && uses_.next(inst.result, p + 2) == kNever) {
+                const auto x = sized(use(inst.a, p), block_.type_of(inst.a));
+                if (const auto* c = immediates_[inst.b]) a_.cmp(x, Imm(c->imm));
+                else a_.cmp(x, sized(use(inst.b, p), block_.type_of(inst.b)));
+                const auto taken = a_.new_label();
+                a_.j(condition(static_cast<Cond>(inst.aux)), taken);
+                jump_site(taken, static_cast<ExitId>(ops[p + 1].imm));
+                ++p;
+                alloc_.release_dead(p + 1);
+                continue;
+            }
             if (!op(ops[p], p)) return false;
             if (ops[p].op != Op::Exit) alloc_.release_dead(p + 1);
         }
-        // Op::Exit emitted its exit inline: it falls through into the epilogue.
+        // Op::Exit emitted its exit inline: it falls through into the epilogue, which is
+        // elsewhere in a linked block.
+        if (abi_.leave && !linked(static_cast<ExitId>(ops.back().imm))) a_.jmp(epilogue_);
 
-        a_.section(sites);
         for (const auto& site : sites_) {
+            a_.section(linked(site.exit) ? links : sites);
             a_.bind(site.label);
-            alloc_.restore(site.state);
-            if (!emit_exit(site.exit)) return false;
-            a_.jmp(epilogue_);
+            if (block_.exit_ops(site.exit).empty()) {
+                leave_with_tag(site.exit);
+            } else {
+                alloc_.restore(site.state);
+                if (!emit_exit(site.exit)) return false;
+            }
+            if (!linked(site.exit)) a_.jmp(epilogue_);
+        }
+
+        // Linked blocks share their caller's saved registers and shadow
+        // space. Only spills need extra stack space, rounded for helper calls.
+        if (abi_.leave) {
+            const auto extra = spill_bytes();
+            a_.section(tail);
+            a_.bind(epilogue_);
+            if (extra) a_.add(x86::rsp, extra);
+            a_.jmp(Imm(abi_.leave));
+            const auto unable = a_.new_label();
+            a_.section(sites);
+            a_.bind(unable);
+            a_.mov(x86::eax, Imm(abi_.pc));
+            a_.jmp(Imm(abi_.table.miss));
+            a_.section(code_.text_section());
+            a_.cmp(x86::dword_ptr(kCtx, abi_.table.left), Imm(abi_.words));
+            a_.jl(unable);
+            if (abi_.needs) {
+                a_.test(x86::dword_ptr(kCtx, abi_.table.blocked), Imm(abi_.needs));
+                a_.jnz(unable);
+            }
+            for (std::int32_t probe = kPage; probe < extra; probe += kPage)
+                a_.mov(x86::ecx, x86::dword_ptr(x86::rsp, -probe));
+            if (extra) a_.sub(x86::rsp, extra);
+            return true;
         }
 
         // Callee-saved registers the block touched, and the frame.
         std::vector<x86::Gp> saved;
         for (unsigned r = 0; r < kAllocatable; ++r) {
             const auto bit = 1U << r;
-            if ((alloc_.used_registers() & bit) != 0 && (kVolatileMask & bit) == 0) saved.push_back(host(r));
+            if ((alloc_.used_registers() & bit) != 0 && (volatile_mask() & bit) == 0) saved.push_back(host(r));
         }
-        if (ram_) saved.push_back(kRam);
-        if (guest_) saved.push_back(kGuest);
+        if (ctx_ && ram_) saved.push_back(ram_base());
+        if (ctx_ && guest_) saved.push_back(guest_base());
         if (ctx_) saved.push_back(kCtx);
         std::int32_t frame = 0;
         if (calls_ || alloc_.slot_count() != 0) {
@@ -136,14 +214,30 @@ public:
             a_.mov(x86::eax, x86::dword_ptr(x86::rsp, -probe));
         }
         if (frame != 0) a_.sub(x86::rsp, frame);
-        if (ram_) a_.mov(kRam, x86::qword_ptr(x86::rcx, field(offsetof(Context, ram))));
-        if (guest_) a_.mov(kGuest, x86::qword_ptr(x86::rcx, field(offsetof(Context, guest))));
+        if (ram_) a_.mov(ram_base(), x86::qword_ptr(x86::rcx, field(offsetof(Context, ram))));
+        if (guest_) a_.mov(guest_base(), x86::qword_ptr(x86::rcx, field(offsetof(Context, guest))));
         if (ctx_) a_.mov(kCtx, x86::rcx);
         // Falls through into .body.
         return true;
     }
 
+    [[nodiscard]] const Section& first_cold() const { return *first_cold_; }
+
 private:
+    // Leaf blocks without a context operation never use the barrier or call
+    // scratch registers. Keep both base pointers volatile and allocate r10/11
+    // first so small guest blocks do not need to touch the stack.
+    x86::Gp guest_base() const { return ctx_ ? x86::r14 : x86::r8; }
+    x86::Gp ram_base() const { return ctx_ ? x86::r13 : x86::r9; }
+    std::uint32_t volatile_mask() const { return ctx_ ? kVolatileMask : 3u; }
+    bool has_cache() const { return cached_word_ != ~0u; }
+    x86::Gp host(unsigned index) const {
+        // R12 holds the cached guest word. With that slot removed the two
+        // volatile registers shift down by one in the allocator's mask.
+        if (has_cache() && index >= 4) ++index;
+        return kRegisters[ctx_ ? index : (index + 5) % kAllocatable];
+    }
+
     struct Site {
         Label label;
         ExitId exit;
@@ -153,9 +247,14 @@ private:
     void scan(const std::vector<Inst>& ops) {
         for (const auto& inst : ops) {
             switch (inst.op) {
-                case Op::LoadGuest: case Op::StoreGuest: guest_ = true; break;
-                case Op::LoadRam: case Op::StoreRam: ram_ = true; break;
+                case Op::WidenSingles: guest_ = calls_ = true; break;
+                case Op::PackSingles: case Op::LoadGuest: case Op::StoreGuest: guest_ = true; break;
+                case Op::LoadRam: ram_ = true; break;
+                case Op::StoreRam: ram_ = true; ctx_ |= abi_.marks.generations != 0; break;
+                case Op::LoadChecked: ram_ = ctx_ = true; calls_ |= block_.access_check(inst).far; break;
+                case Op::StoreChecked: ram_ = ctx_ = calls_ = true; break;
                 case Op::LoadContext: case Op::StoreContext: case Op::Barrier: ctx_ = true; break;
+                case Op::FloatMath: case Op::FloatOrder: guest_ = ctx_ = calls_ = true; break;
                 case Op::NoteRamWrite: case Op::Call: ctx_ = calls_ = true; break;
                 default: break;
             }
@@ -195,8 +294,63 @@ private:
         return sized(host(r), inst.type);
     }
 
+    // Materialize a constant at its only user. Exit operands are also counted
+    // by UsePositions, so a folded constant cannot be needed by a side exit.
+    bool fold_constant(const Inst& inst, std::uint32_t p) const {
+        const auto pos = uses_.next(inst.result, p + 1);
+        if (pos >= block_.body().size() || uses_.next(inst.result, pos + 1) != kNever) return false;
+        const auto& user = block_.body()[pos];
+        if (user.op == Op::Call) return true;
+        if (inst.type != Type::I32 || user.b != inst.result || user.a == inst.result) return false;
+        switch (user.op) {
+            case Op::Compare: case Op::OrderBits: case Op::And: case Op::Or: case Op::Xor:
+            case Op::Shl: case Op::Shr: case Op::Sar: case Op::Rol: case Op::Mul: case Op::Add: case Op::Sub: return true;
+            default: return false;
+        }
+    }
+
+    bool masked_branch(const std::vector<Inst>& ops, std::uint32_t p) {
+        const auto& mask_op = ops[p];
+        const auto& expected = ops[p + 1];
+        const auto& cmp = ops[p + 2];
+        const auto& branch = ops[p + 3];
+        if (expected.op != Op::Const || cmp.op != Op::Compare ||
+            static_cast<Cond>(cmp.aux) != Cond::Eq || cmp.a != mask_op.result || cmp.b != expected.result ||
+            (branch.op != Op::ExitIf && branch.op != Op::Select) || branch.a != cmp.result)
+            return false;
+        const auto mask = immediates_[mask_op.b]->imm;
+        if (expected.imm && (expected.imm != mask || !std::has_single_bit(mask))) return false;
+        // An exit's operands are also live at the branch. A Select can
+        // itself use the comparison result as either alternative.
+        if (uses_.next(mask_op.result, p + 3) != kNever || uses_.next(expected.result, p + 3) != kNever ||
+            uses_.next(cmp.result, p + 4) != kNever || branch.b == cmp.result || branch.c == cmp.result)
+            return false;
+        const auto x = use(mask_op.a, p).r32();
+        const auto cc = expected.imm ? x86::CondCode::kNE : x86::CondCode::kE;
+        if (branch.op == Op::ExitIf) {
+            const auto taken = a_.new_label();
+            a_.test(x, Imm(mask));
+            a_.j(cc, taken);
+            jump_site(taken, static_cast<ExitId>(branch.imm));
+        } else {
+            const auto yes = sized(use(branch.b, p + 3), branch.type);
+            const auto no = sized(use(branch.c, p + 3), branch.type);
+            const auto d = def(branch, p + 3);
+            a_.mov(d, no);
+            a_.test(x, Imm(mask));
+            a_.cmov(cc, d, yes);
+        }
+        return true;
+    }
+
     // A call argument or a copy, from wherever the value is.
     bool load(const x86::Gp& to, std::uint32_t value) {
+        if (const auto* c = immediates_[value]) {
+            if (c->imm == 0) a_.xor_(to.r32(), to.r32());
+            else if (c->imm <= 0xFFFFFFFFu) a_.mov(to.r32(), Imm(c->imm));
+            else a_.mov(to, Imm(c->imm));
+            return true;
+        }
         const auto at = alloc_.where(value);
         if (at.kind == Location::Kind::Register) a_.mov(to, host(at.index));
         else if (at.kind == Location::Kind::Slot) a_.mov(to, slot(at.index));
@@ -204,9 +358,12 @@ private:
         return true;
     }
 
-    void jump_site(const Label& label, ExitId exit) { sites_.push_back({label, exit, alloc_.snapshot()}); }
+    void jump_site(const Label& label, ExitId exit) {
+        // A tag-only exit never reads a register or spill slot.
+        sites_.push_back({label, exit, block_.exit_ops(exit).empty() ? RegAlloc::Snapshot{} : alloc_.snapshot()});
+    }
 
-    // An exit's ops from the allocator's current state, then its id in eax.
+    // An exit's ops from the allocator's current state, then its tag in eax.
     bool emit_exit(ExitId exit) {
         const auto begin = uses_.exit_begin(exit);
         alloc_.set_region_end(uses_.exit_end(exit));
@@ -216,17 +373,57 @@ private:
             if (!op(ops[j], begin + j)) return false;
             alloc_.release_dead(begin + j + 1);
         }
-        a_.mov(x86::eax, Imm(exit));
+        leave_with_tag(exit);
         return true;
+    }
+
+    // Linked blocks: the stack the spills use, rounded for helper calls.
+    std::int32_t spill_bytes() const { return (8 * static_cast<std::int32_t>(alloc_.slot_count()) + 15) & ~15; }
+
+    bool linked(ExitId exit) const {
+        return abi_.leave && exit < abi_.links.size() && block_.exit_ops(exit).empty() &&
+               abi_.links[exit].kind != ExitLink::Kind::None;
+    }
+
+    // Leaves through a link, or puts the exit's tag in eax for the epilogue. The body is
+    // complete and linked exits have no ops, so the spill slots are final.
+    void leave_with_tag(ExitId exit) {
+        using Kind = ExitLink::Kind;
+        const auto& t = abi_.table;
+        const auto word = [](std::int32_t at) { return x86::dword_ptr(kCtx, at); };
+        if (!linked(exit)) {
+            if (abi_.leave) a_.mov(word(t.current), Imm(abi_.number));
+            a_.mov(x86::eax, Imm(block_.exit_tag(exit)));
+            return;
+        }
+        const auto* to = &abi_.links[exit];
+        if (const auto extra = spill_bytes()) a_.add(x86::rsp, extra);
+        a_.sub(word(t.left), Imm(to->count));
+        a_.mov(word(t.last), Imm(to->last));
+        if (to->kind == Kind::Static) {
+            a_.mov(x86::eax, Imm(to->pc));
+            a_.jmp(x86::qword_ptr(kCtx, t.targets + 8 * static_cast<std::int32_t>(to->target)));
+            return;
+        }
+        const auto outside = a_.new_label();
+        a_.mov(x86::eax, x86::dword_ptr(guest_base(), static_cast<std::int32_t>(t.guest_pc)));
+        a_.mov(x86::ecx, x86::eax);
+        a_.sub(x86::ecx, Imm(t.base));
+        a_.cmp(x86::ecx, Imm(t.limit));
+        a_.jae(outside);
+        a_.mov(x86::ecx, x86::dword_ptr(kCtx, x86::rcx, 0, t.index));  // one u32 per aligned word
+        a_.jmp(x86::qword_ptr(kCtx, x86::rcx, 3, t.targets));
+        a_.bind(outside);
+        a_.jmp(Imm(t.miss));
     }
 
     x86::Mem guest(const Inst& inst, unsigned bytes) const {
         const auto offset = static_cast<std::int32_t>(inst.imm);
         switch (bytes) {
-            case 1: return x86::byte_ptr(kGuest, offset);
-            case 2: return x86::word_ptr(kGuest, offset);
-            case 4: return x86::dword_ptr(kGuest, offset);
-            default: return x86::qword_ptr(kGuest, offset);
+            case 1: return x86::byte_ptr(guest_base(), offset);
+            case 2: return x86::word_ptr(guest_base(), offset);
+            case 4: return x86::dword_ptr(guest_base(), offset);
+            default: return x86::qword_ptr(guest_base(), offset);
         }
     }
 
@@ -241,11 +438,16 @@ private:
             }
             case Op::LoadGuest: {
                 const auto d = def(inst, p);
-                a_.mov(d, guest(inst, inst.type == Type::I64 ? 8 : 4));
+                if (inst.imm == cached_word_) a_.mov(d.r32(), x86::r12d);
+                else a_.mov(d, guest(inst, inst.type == Type::I64 ? 8 : 4));
                 return true;
             }
             case Op::StoreGuest: {
                 const auto v = use(inst.a, p);
+                if (inst.imm == cached_word_) {
+                    a_.mov(x86::r12d, v.r32());
+                    return true;
+                }
                 switch (inst.aux) {
                     case 1: a_.mov(guest(inst, 1), v.r8()); break;
                     case 2: a_.mov(guest(inst, 2), v.r16()); break;
@@ -265,20 +467,41 @@ private:
                 return true;
             }
             case Op::Add: case Op::Sub: case Op::And: case Op::Or: case Op::Xor: case Op::Nor:
-            case Op::Shl: case Op::Shr: case Op::Sar: case Op::Mul:
+            case Op::Shl: case Op::Shr: case Op::Sar: case Op::Rol: case Op::Mul:
                 binary(inst, p);
                 return true;
             case Op::MulHiS: case Op::MulHiU: mul_high(inst, p); return true;
             case Op::Sext8: case Op::Sext16: case Op::Sext32: case Op::Zext32: case Op::Trunc:
                 convert(inst, p);
                 return true;
+            case Op::OrderBits: {
+                const auto x = use(inst.a, p).r32();
+                const auto* c = immediates_[inst.b];
+                const auto y = c ? x86::eax : use(inst.b, p).r32();
+                const auto d = def(inst, p).r32();
+                a_.mov(d, 2);
+                a_.mov(x86::eax, 8);
+                a_.mov(x86::edx, 4);
+                if (c) a_.cmp(x, Imm(c->imm));
+                else a_.cmp(x, y);
+                if (inst.aux) {
+                    a_.cmovb(d, x86::eax);
+                    a_.cmova(d, x86::edx);
+                } else {
+                    a_.cmovl(d, x86::eax);
+                    a_.cmovg(d, x86::edx);
+                }
+                return true;
+            }
             case Op::Compare: {
                 const auto type = block_.type_of(inst.a);
                 const auto x = use(inst.a, p);
-                const auto y = use(inst.b, p);
+                const auto* c = immediates_[inst.b];
+                const auto y = c ? x86::eax : use(inst.b, p);
                 const auto d = def(inst, p);
                 a_.xor_(d, d);
-                a_.cmp(sized(x, type), sized(y, type));
+                if (c) a_.cmp(sized(x, type), Imm(c->imm));
+                else a_.cmp(sized(x, type), sized(y, type));
                 a_.set(condition(static_cast<Cond>(inst.aux)), d.r8());
                 return true;
             }
@@ -293,10 +516,29 @@ private:
                 return true;
             }
             case Op::OverflowAdd: case Op::OverflowSub: case Op::CarryAdd: flag(inst, p); return true;
+            case Op::AddOffset: {
+                const auto base = use(inst.a, p);
+                const auto result = def(inst, p);
+                a_.lea(result.r32(), x86::ptr(base.r64(), static_cast<std::int32_t>(inst.imm)));
+                return true;
+            }
+            case Op::GuardRam: {
+                const auto addr = use(inst.a, p).r32();
+                const auto slow = a_.new_label();
+                guard(addr, inst.aux, static_cast<std::uint32_t>(inst.imm >> 32), slow);
+                jump_site(slow, static_cast<ExitId>(inst.imm));
+                return true;
+            }
             case Op::LoadRam: load_ram(inst, p); return true;
+            case Op::LoadChecked: load_checked(inst, p); return true;
             case Op::StoreRam: store_ram(inst, p); return true;
+            case Op::StoreChecked: store_checked(inst, p); return true;
             case Op::Barrier: barrier(inst, p); return true;
             case Op::NoteRamWrite: note_ram_write(inst, p); return true;
+            case Op::WidenSingles: widen_singles(inst, p); return true;
+            case Op::PackSingles: pack_singles(inst, p); return true;
+            case Op::FloatMath: float_math(block_.float_op(inst)); return true;
+            case Op::FloatOrder: float_order(inst, p); return true;
             case Op::Call: return call(inst, p);
             case Op::ExitIf: {
                 const auto cond = use(inst.a, p);
@@ -313,14 +555,33 @@ private:
 
     void binary(const Inst& inst, std::uint32_t p) {
         const auto x = sized(use(inst.a, p), inst.type);
+        if (const auto* c = immediates_[inst.b]) {
+            const auto d = def(inst, p);
+            a_.mov(d, x);
+            switch (inst.op) {
+                case Op::Rol: a_.rol(d, Imm(c->imm & 31)); break;
+                case Op::Mul: a_.imul(d, d, Imm(c->imm)); break;
+                case Op::Add: a_.add(d, Imm(c->imm)); break;
+                case Op::Sub: a_.sub(d, Imm(c->imm)); break;
+                case Op::And: a_.and_(d, Imm(c->imm)); break;
+                case Op::Or: a_.or_(d, Imm(c->imm)); break;
+                case Op::Xor: a_.xor_(d, Imm(c->imm)); break;
+                case Op::Shl: a_.shl(d, Imm(c->imm & 31)); break;
+                case Op::Shr: a_.shr(d, Imm(c->imm & 31)); break;
+                case Op::Sar: a_.sar(d, Imm(c->imm & 31)); break;
+                default: break;
+            }
+            return;
+        }
         const auto y = sized(use(inst.b, p), inst.type);
         const auto d = def(inst, p);
-        if (inst.op == Op::Shl || inst.op == Op::Shr || inst.op == Op::Sar) {
+        if (inst.op == Op::Shl || inst.op == Op::Shr || inst.op == Op::Sar || inst.op == Op::Rol) {
             // x86 masks a CL count by 31 or 63: the IR's width-1 mask.
             a_.mov(x86::ecx, y.r32());
             a_.mov(d, x);
             if (inst.op == Op::Shl) a_.shl(d, x86::cl);
             else if (inst.op == Op::Shr) a_.shr(d, x86::cl);
+            else if (inst.op == Op::Rol) a_.rol(d, x86::cl);
             else a_.sar(d, x86::cl);
             return;
         }
@@ -389,22 +650,218 @@ private:
         else a_.seto(d.r8());
     }
 
+    // To `slow` unless addr is aligned and below `end`, itself a multiple of the alignment.
+    void guard(const x86::Gp& addr, unsigned alignment, std::uint32_t end, const Label& slow) {
+        if (std::has_single_bit(end)) {
+            // One test covers both high address bits and low alignment bits.
+            a_.test(addr, Imm((0u - end) | (alignment - 1u)));
+            a_.jnz(slow);
+        } else if (alignment > 1) {
+            // Rotate any unaligned bits above every possible aligned index.
+            const auto shift = std::countr_zero(alignment);
+            a_.mov(x86::eax, addr);
+            a_.ror(x86::eax, shift);
+            a_.cmp(x86::eax, Imm(end >> shift));
+            a_.jae(slow);
+        } else {
+            a_.cmp(addr, Imm(end));
+            a_.jae(slow);
+        }
+    }
+
+    void store_checked(const Inst& inst, std::uint32_t p) {
+        using namespace x86;
+        const auto& check = block_.access_check(inst);
+        const std::uint32_t bytes = inst.aux, tail = bytes - check.alignment;
+        const auto at = use(inst.a, p);
+        const auto v = use(inst.b, p);
+        const auto miss = a_.new_label(), full = a_.new_label(), leave = a_.new_label(), done = a_.new_label();
+        const auto far = check.far ? a_.new_label() : leave;
+        const auto other = check.scratchpad_size ? a_.new_label() : far, filled = a_.new_label();
+        guard(at.r32(), check.alignment, (check.limit - tail) & ~(check.alignment - 1), miss);
+        if (const auto lines = abi_.marks.code_lines) {
+            // Only a pair can reach a second line.
+            for (std::uint32_t last = 0; last <= tail; last += check.alignment) {
+                if (last) a_.lea(edx, ptr(at.r64(), static_cast<std::int32_t>(last)));
+                else a_.mov(edx, at.r32());
+                a_.shr(edx, 5);
+                a_.cmp(byte_ptr(kCtx, rdx, 0, lines), 0);
+                a_.jne(leave);
+            }
+        }
+        store_ram(inst, p);
+        a_.bind(done);
+
+        auto* current = a_.current_section();
+        a_.section(cold_);
+        a_.bind(miss);
+        a_.lea(edx, ptr(at.r64(), static_cast<std::int32_t>(0u - check.gather)));
+        a_.cmp(edx, Imm(kPage - static_cast<std::int32_t>(bytes)));
+        a_.ja(other);
+        a_.mov(rax, qword_ptr(kCtx, field(offsetof(Context, gather))));
+        a_.test(rax, rax);
+        a_.jz(leave);
+        a_.mov(ecx, dword_ptr(rax, field(offsetof(GatherBuffer, count))));
+        a_.lea(edx, ptr(rcx, static_cast<std::int32_t>(bytes)));
+        a_.cmp(edx, Imm(GatherBuffer::kSize));
+        a_.jae(full);
+        a_.mov(dword_ptr(rax, field(offsetof(GatherBuffer, count))), edx);
+        a_.lea(rcx, ptr(rax, rcx, 0, field(offsetof(GatherBuffer, data))));
+        store_value(ptr(rcx), v, bytes);
+        a_.inc(qword_ptr(kCtx, field(offsetof(Context, gathered))));
+        a_.jmp(done);
+        a_.bind(full);
+        if (check.filled == kNoExit) {
+            a_.mov(dword_ptr(kCtx, field(offsetof(Context, gather_full))), 1);
+            a_.jmp(leave);
+        } else {
+            begin_call();
+            a_.mov(rdx, v);
+            a_.mov(rcx, kCtx);
+            a_.mov(r8d, bytes);
+            a_.call(qword_ptr(kCtx, field(offsetof(Context, fill_gather))));
+            end_call();
+            static_assert(Context::kFilled == 0 && Context::kNotFilled == 1);
+            a_.cmp(eax, Imm(Context::kNotFilled));
+            a_.jb(done);
+            a_.je(leave);
+            a_.jmp(filled);
+        }
+        if (check.scratchpad_size) {
+            a_.bind(other);
+            reach_scratchpad(at, bytes, check, far);
+            a_.add(rdx, rax);
+            store_value(ptr(rdx), v, bytes);
+            a_.jmp(done);
+        }
+        if (check.far) {
+            a_.bind(far);
+            reach_far(at, bytes, true, leave);
+            a_.mov(rdx, rax);
+            store_value(ptr(rdx), v, bytes);
+            a_.jmp(done);
+        }
+        a_.section(current);
+        jump_site(leave, static_cast<ExitId>(inst.imm));
+        if (check.filled != kNoExit) jump_site(filled, check.filled);
+    }
+
+    // rax = where the access goes.
+    void reach_far(const x86::Gp& at, unsigned bytes, bool store, const Label& leave) {
+        begin_call();
+        a_.mov(x86::edx, at.r32());
+        a_.mov(x86::rcx, kCtx);
+        a_.mov(x86::r8d, bytes);
+        a_.mov(x86::r9d, store ? 1 : 0);
+        a_.call(x86::qword_ptr(kCtx, field(offsetof(Context, far_ram))));
+        end_call();
+        a_.test(x86::rax, x86::rax);
+        a_.jz(leave);
+    }
+
+    // rax = the scratchpad, edx = the offset in it.
+    void reach_scratchpad(const x86::Gp& at, unsigned bytes, const AccessCheck& check, const Label& leave) {
+        a_.lea(x86::edx, x86::ptr(at.r64(), static_cast<std::int32_t>(0u - check.scratchpad)));
+        a_.cmp(x86::edx, Imm(check.scratchpad_size - bytes));
+        a_.ja(leave);
+        if (check.alignment > 1) {
+            a_.test(x86::edx, Imm(check.alignment - 1));
+            a_.jnz(leave);
+        }
+        a_.mov(x86::rax, x86::qword_ptr(kCtx, field(offsetof(Context, scratchpad))));
+        a_.test(x86::rax, x86::rax);
+        a_.jz(leave);
+    }
+
+    void load_checked(const Inst& inst, std::uint32_t p) {
+        const auto& check = block_.access_check(inst);
+        const std::uint32_t bytes = inst.aux, tail = bytes - check.alignment;
+        const auto at = use(inst.a, p);
+        const auto d = def(inst, p);
+        const auto miss = a_.new_label(), done = a_.new_label();
+        guard(at.r32(), check.alignment, (check.limit - tail) & ~(check.alignment - 1), miss);
+        load_value(d, x86::ptr(ram_base(), at), bytes);
+        a_.bind(done);
+        if (!check.scratchpad_size && !check.far) {
+            jump_site(miss, static_cast<ExitId>(inst.imm));
+            return;
+        }
+        const auto leave = a_.new_label(), far = check.far ? a_.new_label() : leave;
+        auto* current = a_.current_section();
+        a_.section(cold_);
+        a_.bind(miss);
+        if (check.scratchpad_size) {
+            reach_scratchpad(at, bytes, check, far);
+            load_value(d, x86::ptr(x86::rax, x86::rdx), bytes);
+            a_.jmp(done);
+        }
+        if (check.far) {
+            a_.bind(far);
+            reach_far(at, bytes, false, leave);
+            load_value(d, x86::ptr(x86::rax), bytes);
+            a_.jmp(done);
+        }
+        a_.section(current);
+        jump_site(leave, static_cast<ExitId>(inst.imm));
+    }
+
+    // Big-endian. Uses rax if the host has no movbe.
+    void store_value(x86::Mem to, const x86::Gp& v, unsigned bytes) {
+        to.set_size(bytes);
+        if (movbe_ && bytes >= 2) {
+            if (bytes == 2) a_.movbe(to, v.r16());
+            else if (bytes == 4) a_.movbe(to, v.r32());
+            else a_.movbe(to, v.r64());
+            return;
+        }
+        switch (bytes) {
+            case 1: a_.mov(to, v.r8()); break;
+            case 2:
+                a_.mov(x86::eax, v.r32());
+                a_.ror(x86::ax, 8);
+                a_.mov(to, x86::ax);
+                break;
+            case 4:
+                a_.mov(x86::eax, v.r32());
+                a_.bswap(x86::eax);
+                a_.mov(to, x86::eax);
+                break;
+            default:
+                a_.mov(x86::rax, v.r64());
+                a_.bswap(x86::rax);
+                a_.mov(to, x86::rax);
+                break;
+        }
+    }
+
+    // All I32 definitions write a 32-bit register and spills preserve the
+    // zero high half, so RAM accesses can use the physical address directly.
     void load_ram(const Inst& inst, std::uint32_t p) {
         const auto at = use(inst.a, p);
         const auto d = def(inst, p);
-        a_.mov(x86::ecx, at.r32());  // zero-extended physical address
-        switch (inst.aux) {
-            case 1: a_.movzx(d.r32(), x86::byte_ptr(kRam, x86::rcx)); break;
+        load_value(d, x86::ptr(ram_base(), at), inst.aux);
+    }
+
+    // Big-endian, zero-extended.
+    void load_value(const x86::Gp& d, x86::Mem from, unsigned bytes) {
+        from.set_size(bytes);
+        if (movbe_ && bytes >= 4) {
+            if (bytes == 4) a_.movbe(d.r32(), from);
+            else a_.movbe(d.r64(), from);
+            return;
+        }
+        switch (bytes) {
+            case 1: a_.movzx(d.r32(), from); break;
             case 2:
-                a_.movzx(d.r32(), x86::word_ptr(kRam, x86::rcx));
+                a_.movzx(d.r32(), from);
                 a_.ror(d.r16(), 8);
                 break;
             case 4:
-                a_.mov(d.r32(), x86::dword_ptr(kRam, x86::rcx));
+                a_.mov(d.r32(), from);
                 a_.bswap(d.r32());
                 break;
             default:
-                a_.mov(d.r64(), x86::qword_ptr(kRam, x86::rcx));
+                a_.mov(d.r64(), from);
                 a_.bswap(d.r64());
                 break;
         }
@@ -413,25 +870,23 @@ private:
     void store_ram(const Inst& inst, std::uint32_t p) {
         const auto at = use(inst.a, p);
         const auto v = use(inst.b, p);
-        a_.mov(x86::ecx, at.r32());
-        switch (inst.aux) {
-            case 1: a_.mov(x86::byte_ptr(kRam, x86::rcx), v.r8()); break;
-            case 2:
-                a_.mov(x86::eax, v.r32());
-                a_.ror(x86::ax, 8);
-                a_.mov(x86::word_ptr(kRam, x86::rcx), x86::ax);
-                break;
-            case 4:
-                a_.mov(x86::eax, v.r32());
-                a_.bswap(x86::eax);
-                a_.mov(x86::dword_ptr(kRam, x86::rcx), x86::eax);
-                break;
-            default:
-                a_.mov(x86::rax, v.r64());
-                a_.bswap(x86::rax);
-                a_.mov(x86::qword_ptr(kRam, x86::rcx), x86::rax);
-                break;
+        if (const auto generations = abi_.marks.generations) {
+            // All stores fit in a page except 8-byte pairs aligned to four.
+            a_.mov(x86::ecx, at.r32());
+            a_.shr(x86::ecx, 12);
+            a_.inc(x86::qword_ptr(kCtx, x86::rcx, 3, generations));
+            if (inst.aux == 8) {
+                // As in Mem1Writes::note, increment each touched page once.
+                const auto same = a_.new_label();
+                a_.mov(x86::eax, at.r32());
+                a_.and_(x86::eax, 4095);
+                a_.cmp(x86::eax, 4088);
+                a_.jbe(same);
+                a_.inc(x86::qword_ptr(kCtx, x86::rcx, 3, generations + 8));
+                a_.bind(same);
+            }
         }
+        store_value(x86::ptr(ram_base(), at), v, inst.aux);
     }
 
     // The renderer's memory barrier, with no call: the block leaves through the barrier's
@@ -489,6 +944,299 @@ private:
         a_.mov(d.r32(), x86::eax);
     }
 
+    void pack_singles(const Inst& inst, std::uint32_t p) {
+        const auto format = static_cast<SingleStore>(inst.aux);
+        const auto src = x86::ptr(guest_base(), static_cast<std::int32_t>(inst.imm));
+        const auto dst = def(inst, p);
+        if (format == SingleStore::Pair) {
+            // Integer SIMD truncates without rounding or quieting NaNs. Put ps1
+            // in the low word before the big-endian RAM store. The top two
+            // bits come from the high dword, the remaining 30 from bits 29..58.
+            alignas(16) static constexpr std::uint32_t masks[][4] = {
+                {0x7FF00000, 0x7FF00000, 0x7FF00000, 0x7FF00000},
+                {896 << 20, 896 << 20, 896 << 20, 896 << 20},
+                {0x3FFFFFFF, 0x3FFFFFFF, 0x3FFFFFFF, 0x3FFFFFFF},
+                {0xC0000000, 0xC0000000, 0xC0000000, 0xC0000000},
+            };
+            a_.mov(x86::rax, Imm(reinterpret_cast<std::uintptr_t>(masks)));
+            a_.movdqu(x86::xmm0, src);
+            a_.pshufd(x86::xmm1, x86::xmm0, 0x77);
+            a_.psrlq(x86::xmm0, 29);
+            a_.pshufd(x86::xmm0, x86::xmm0, 0x22);
+            a_.movdqa(x86::xmm2, x86::xmm1);
+            a_.pand(x86::xmm2, x86::ptr(x86::rax));
+            a_.pcmpgtd(x86::xmm2, x86::ptr(x86::rax, 16));
+            a_.pand(x86::xmm0, x86::ptr(x86::rax, 32));
+            a_.pand(x86::xmm1, x86::ptr(x86::rax, 48));
+            a_.pand(x86::xmm0, x86::xmm2);
+            a_.por(x86::xmm0, x86::xmm1);
+            a_.movq(dst.r64(), x86::xmm0);
+            return;
+        }
+
+        const auto done = a_.new_label();
+        a_.mov(x86::rax, src);
+        a_.mov(x86::rdx, x86::rax);
+        a_.shr(x86::rdx, 32);
+        a_.mov(x86::ecx, x86::edx);
+        a_.shr(x86::ecx, 20);
+        a_.and_(x86::ecx, 0x7FF);
+        a_.mov(dst.r32(), x86::edx);
+        a_.and_(dst.r32(), Imm(0xC0000000u));
+        if (format == SingleStore::First) {
+            // PSQ flushes exponents <= 896 to signed zero (bit 30 already clear).
+            a_.cmp(x86::ecx, 896);
+            a_.jbe(done);
+        } else {
+            // Only stfs denormalizes biased exponents 874..896. Outside
+            // that range it always uses the plain bit selection.
+            const auto tiny = a_.new_label();
+            a_.sub(x86::ecx, 874);
+            a_.cmp(x86::ecx, 22);
+            a_.jbe(tiny);
+            auto* current = a_.current_section();
+            a_.section(cold_);
+            a_.bind(tiny);
+            a_.neg(x86::ecx);
+            a_.add(x86::ecx, 31);
+            a_.shr(x86::rax, 21);
+            a_.or_(x86::eax, Imm(0x80000000u));
+            a_.shr(x86::eax, x86::cl);
+            a_.or_(dst.r32(), x86::eax);
+            a_.jmp(done);
+            a_.section(current);
+        }
+        a_.shr(x86::rax, 29);
+        a_.and_(x86::eax, 0x3FFFFFFF);
+        a_.or_(dst.r32(), x86::eax);
+        a_.bind(done);
+    }
+
+    void widen_singles(const Inst& inst, std::uint32_t p) {
+        const auto raw = use(inst.a, p);
+        const auto offset = static_cast<std::int32_t>(inst.imm);
+        const auto slow = a_.new_label(), done = a_.new_label();
+        a_.movq(x86::xmm0, raw.r64());
+        switch (static_cast<SingleLayout>(inst.aux)) {
+            case SingleLayout::Duplicate: a_.pshufd(x86::xmm0, x86::xmm0, 0); break;
+            case SingleLayout::HighLow: a_.pshufd(x86::xmm0, x86::xmm0, 0xE1); break;
+            case SingleLayout::AppendOne:
+                a_.mov(x86::eax, 0x3F800000);
+                a_.movd(x86::xmm1, x86::eax);
+                a_.punpckldq(x86::xmm0, x86::xmm1);
+                break;
+        }
+        a_.cvtps2pd(x86::xmm1, x86::xmm0);
+        if (static_cast<SingleLayout>(inst.aux) == SingleLayout::HighLow) {
+            a_.ucomisd(x86::xmm1, x86::xmm1);
+            a_.jp(slow);
+            a_.movhlps(x86::xmm2, x86::xmm1);
+            a_.ucomisd(x86::xmm2, x86::xmm2);
+        } else {
+            a_.ucomiss(x86::xmm0, x86::xmm0);  // the other lane is the same, or 1
+        }
+        a_.jp(slow);
+        a_.movupd(x86::ptr(guest_base(), offset), x86::xmm1);
+        a_.bind(done);
+
+        auto* current = a_.current_section();
+        a_.section(cold_);
+        a_.bind(slow);
+        // Only the exact fallback calls out. Protect both volatile base
+        // pointers and both allocatable volatile registers here, keeping the
+        // hot path free of spills. calls_ guarantees 16-byte alignment.
+        a_.push(x86::r8);
+        a_.push(x86::r9);
+        a_.push(x86::r10);
+        a_.push(x86::r11);
+        a_.sub(x86::rsp, kShadowSpace);
+        a_.lea(x86::rcx, x86::ptr(guest_base(), offset));
+        a_.movq(x86::rdx, x86::xmm0);
+        a_.mov(x86::rax, Imm(reinterpret_cast<std::uintptr_t>(&widen_exact)));
+        a_.call(x86::rax);
+        a_.add(x86::rsp, kShadowSpace);
+        a_.pop(x86::r11);
+        a_.pop(x86::r10);
+        a_.pop(x86::r9);
+        a_.pop(x86::r8);
+        a_.jmp(done);
+        a_.section(current);
+    }
+
+    // Around a call from the middle of an operation: no allocated register changes. calls_ keeps
+    // the stack aligned.
+    void begin_call() {
+        for (const auto& reg : {x86::r8, x86::r9, x86::r10, x86::r11}) a_.push(reg);
+        a_.sub(x86::rsp, kShadowSpace);
+    }
+    void end_call() {
+        a_.add(x86::rsp, kShadowSpace);
+        for (const auto& reg : {x86::r11, x86::r10, x86::r9, x86::r8}) a_.pop(reg);
+    }
+
+    // Calls the helper of an operation with an inline fast path.
+    void call_slow(const FloatOp& f) {
+        begin_call();
+        a_.mov(x86::rcx, kCtx);
+        a_.mov(x86::rdx, Imm(f.arg0));
+        a_.mov(x86::r8, Imm(f.arg1));
+        a_.xor_(x86::r9d, x86::r9d);
+        a_.mov(x86::rax, Imm(reinterpret_cast<std::uintptr_t>(f.slow)));
+        a_.call(x86::rax);
+        end_call();
+    }
+
+    void float_math(const FloatOp& f) {
+        using Kind = FloatOp::Kind;
+        using Factor = FloatOp::Factor;
+        using namespace x86;
+        // A result below 2^127 cannot round up to infinity.
+        alignas(16) static constexpr std::uint64_t constants[][2] = {
+            {0x7FFFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFF},
+            {0x3810000000000000, 0x3810000000000000},  // 2^-126
+            {0x47E0000000000000, 0x47E0000000000000},  // 2^127
+            {0x8000000000000000, 0x8000000000000000},
+            {0x000000001FFFFFFF, 0x000000001FFFFFFF},
+            {0xFFFFFFFF10000000, 0xFFFFFFFF10000000},
+        };
+        const auto constant = [](int i) { return ptr(rcx, 16 * i, 16); };
+        const auto reg = [&](std::uint32_t offset) { return static_cast<std::int32_t>(offset); };
+        const auto load = [&](const Vec& to, std::uint32_t offset) {
+            if (f.pair) a_.movupd(to, xmmword_ptr(guest_base(), reg(offset)));
+            else a_.movsd(to, qword_ptr(guest_base(), reg(offset)));
+        };
+        const bool fused = f.kind >= Kind::MulAdd;
+        const auto slow = a_.new_label(), odd = a_.new_label(), good = a_.new_label(), done = a_.new_label();
+        if (f.check_mode) {
+            a_.test(byte_ptr(guest_base(), reg(f.mode)), Imm(3));
+            a_.jnz(slow);
+        }
+        load(xmm0, f.a);
+        if (f.kind >= Kind::Mul) {
+            const auto lane = reg(f.c) + (f.factor == Factor::Second ? 8 : 0);
+            if (f.single) {
+                a_.mov(eax, dword_ptr(guest_base(), lane));
+                if (f.pair && f.factor == Factor::Same) a_.or_(eax, dword_ptr(guest_base(), lane + 8));
+                a_.test(eax, Imm(0x0FFFFFFF));
+                a_.jnz(slow);
+            }
+            if (f.factor == Factor::Same) {
+                load(xmm1, f.c);
+            } else {
+                a_.movsd(xmm1, qword_ptr(guest_base(), lane));
+                a_.unpcklpd(xmm1, xmm1);
+            }
+        }
+        if (f.kind != Kind::Mul) load(xmm2, f.b);
+        if (f.pair) {
+            a_.mov(rcx, Imm(reinterpret_cast<std::uintptr_t>(constants)));
+            switch (f.kind) {
+                case Kind::Add: a_.addpd(xmm0, xmm2); break;
+                case Kind::Sub: a_.subpd(xmm0, xmm2); break;
+                case Kind::Mul: a_.mulpd(xmm0, xmm1); break;
+                case Kind::MulAdd: a_.vfmadd213pd(xmm0, xmm1, xmm2); break;
+                case Kind::MulSub: a_.vfmsub213pd(xmm0, xmm1, xmm2); break;
+            }
+            if (fused) {
+                a_.movapd(xmm3, xmm0);
+                a_.andpd(xmm3, constant(4));
+                a_.pcmpeqd(xmm3, constant(5));  // the high halves never match
+                a_.pmovmskb(eax, xmm3);
+                a_.test(eax, eax);
+                a_.jnz(slow);
+            }
+            a_.movapd(xmm3, xmm0);
+            a_.andpd(xmm3, constant(0));
+            a_.movapd(xmm4, xmm3);
+            a_.cmppd(xmm3, constant(1), Imm(5));  // not below
+            a_.cmppd(xmm4, constant(2), Imm(1));  // below
+            a_.andpd(xmm3, xmm4);
+            a_.movmskpd(eax, xmm3);
+            a_.cmp(eax, 3);
+            a_.jne(odd);
+            a_.bind(good);
+            a_.cvtpd2ps(xmm0, xmm0);
+            a_.cvtps2pd(xmm0, xmm0);
+        } else {
+            switch (f.kind) {
+                case Kind::Add: a_.addsd(xmm0, xmm2); break;
+                case Kind::Sub: a_.subsd(xmm0, xmm2); break;
+                case Kind::Mul: a_.mulsd(xmm0, xmm1); break;
+                case Kind::MulAdd: a_.vfmadd213sd(xmm0, xmm1, xmm2); break;
+                case Kind::MulSub: a_.vfmsub213sd(xmm0, xmm1, xmm2); break;
+            }
+            a_.movq(rax, xmm0);
+            if (fused && f.single) {
+                a_.mov(edx, eax);
+                a_.and_(edx, Imm(0x1FFFFFFF));
+                a_.cmp(edx, Imm(0x10000000));
+                a_.je(slow);
+            }
+            a_.shr(rax, 52);
+            a_.and_(eax, Imm(0x7FF));
+            a_.sub(eax, Imm(f.single ? 897 : 1));
+            a_.cmp(eax, Imm(f.single ? 253 : 2046));
+            a_.jae(odd);
+            a_.bind(good);
+            if (f.single) {
+                a_.cvtsd2ss(xmm0, xmm0);
+                a_.cvtss2sd(xmm0, xmm0);
+            }
+        }
+        if (f.negate) {
+            if (!f.pair) a_.mov(rcx, Imm(reinterpret_cast<std::uintptr_t>(constants)));
+            a_.xorpd(xmm0, constant(3));
+        }
+        a_.movq(xmm1, xmm0);
+        if (f.single && !f.pair) a_.unpcklpd(xmm0, xmm0);
+        if (f.pair || f.single) a_.movupd(xmmword_ptr(guest_base(), reg(f.d)), xmm0);
+        else a_.movsd(qword_ptr(guest_base(), reg(f.d)), xmm0);
+        a_.movups(xmmword_ptr(guest_base(), reg(f.note)), xmm1);
+        a_.bind(done);
+
+        auto* current = a_.current_section();
+        a_.section(cold_);
+        a_.bind(odd);  // still inline if every lane out of range is a zero
+        if (f.pair) {
+            a_.xorpd(xmm4, xmm4);
+            a_.cmppd(xmm4, xmm0, Imm(0));
+            a_.orpd(xmm4, xmm3);
+            a_.movmskpd(eax, xmm4);
+            a_.cmp(eax, 3);
+            a_.je(good);
+        } else {
+            a_.movq(rax, xmm0);
+            a_.add(rax, rax);
+            a_.jz(good);
+        }
+        a_.bind(slow);
+        call_slow(f);
+        a_.jmp(done);
+        a_.section(current);
+    }
+
+    void float_order(const Inst& inst, std::uint32_t p) {
+        const auto& f = block_.float_op(inst);
+        const auto d = def(inst, p).r32();
+        const auto unordered = a_.new_label(), done = a_.new_label();
+        a_.movsd(x86::xmm0, x86::qword_ptr(guest_base(), static_cast<std::int32_t>(f.a)));
+        a_.ucomisd(x86::xmm0, x86::qword_ptr(guest_base(), static_cast<std::int32_t>(f.b)));
+        a_.jp(unordered);
+        a_.mov(d, 2);
+        a_.mov(x86::eax, 8);
+        a_.mov(x86::edx, 4);
+        a_.cmovb(d, x86::eax);
+        a_.cmova(d, x86::edx);
+        a_.bind(done);
+        auto* current = a_.current_section();
+        a_.section(cold_);
+        a_.bind(unordered);
+        call_slow(f);
+        a_.mov(d, 1);
+        a_.jmp(done);
+        a_.section(current);
+    }
+
     bool call(const Inst& inst, std::uint32_t p) {
         if (!load(x86::rdx, inst.a) || !load(x86::r8, inst.b) || !load(x86::r9, inst.c)) return false;
         alloc_.before_call(p, moves_);
@@ -496,6 +1244,7 @@ private:
         a_.mov(x86::rcx, kCtx);
         a_.mov(x86::rax, Imm(inst.imm));
         a_.call(x86::rax);
+        if (uses_.next(inst.result, p + 1) == kNever) return true;
         const auto d = def(inst, p);
         a_.mov(d.r64(), x86::rax);
         return true;
@@ -505,43 +1254,57 @@ private:
     x86::Assembler& a_;
     const IrBlock& block_;
     UsePositions uses_;
+    const std::uint32_t cached_word_;
+    const BlockAbi& abi_;
     RegAlloc alloc_;
     std::vector<Move> moves_;
+    std::vector<const Inst*> immediates_;
     std::vector<Site> sites_;
+    Section* cold_ = nullptr;
+    Section* first_cold_ = nullptr;
     Label epilogue_;
+    const bool movbe_ = CpuInfo::host().features().x86().has_movbe();
     bool ctx_ = false, guest_ = false, ram_ = false, calls_ = false;
 };
 
 }  // namespace
 #endif
 
-Compiled compile(const IrBlock& block, CodeBuffer& buffer) {
+bool host_has_fma() {
+#if EZY_JIT_AVAILABLE
+    const auto& features = asmjit::CpuInfo::host().features().x86();
+    return features.has_avx() && features.has_fma();
+#else
+    return false;
+#endif
+}
+
+Compiled compile(const IrBlock& block, CodeBuffer& buffer, const BlockAbi& abi) {
 #if EZY_JIT_AVAILABLE
     if (!buffer.available()) return {nullptr, CompileError::Unsupported};
     auto& impl = *buffer.impl_;
     asmjit::CodeHolder code;
     Errors errors;
-    if (code.init(impl.runtime.environment(), impl.runtime.cpu_features()) != asmjit::Error::kOk) {
+    if (code.init(asmjit::Environment::host(), asmjit::CpuInfo::host().features()) != asmjit::Error::kOk) {
         return {nullptr, CompileError::Unsupported};
     }
     code.set_error_handler(&errors);
     asmjit::x86::Assembler assembler(&code);
     try {
-        if (!Emitter(code, assembler, block).emit() || errors.failed) return {nullptr, CompileError::Unsupported};
+        Emitter emitter(code, assembler, block, abi);
+        if (!emitter.emit() || errors.failed) return {nullptr, CompileError::Unsupported};
+        void* entry = nullptr;
+        bool fits = false;
+        if (impl.add(code, emitter.first_cold(), entry, fits) != asmjit::Error::kOk) return {nullptr, CompileError::Unsupported};
+        if (!fits) return {nullptr, CompileError::OutOfSpace};
+        return {reinterpret_cast<BlockFn>(entry), CompileError::None};
     } catch (const std::logic_error&) {  // the allocator rejected the block: the caller falls back
         return {nullptr, CompileError::Unsupported};
     }
-    const auto size = code.code_size();
-    if (size > impl.budget - impl.used) return {nullptr, CompileError::OutOfSpace};
-    BlockFn fn = nullptr;
-    const auto added = impl.runtime.add(&fn, &code);
-    if (added == asmjit::Error::kOutOfMemory) return {nullptr, CompileError::OutOfSpace};
-    if (added != asmjit::Error::kOk || fn == nullptr) return {nullptr, CompileError::Unsupported};
-    impl.used += size;
-    return {fn, CompileError::None};
 #else
     (void)block;
     (void)buffer;
+    (void)abi;
     return {nullptr, CompileError::Unsupported};
 #endif
 }

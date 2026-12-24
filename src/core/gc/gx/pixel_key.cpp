@@ -86,7 +86,8 @@ std::size_t PixelShaderKey::hash() const noexcept {
     mix(std::uint64_t{alpha_test} | std::uint64_t{alpha_comp0} << 8 | std::uint64_t{alpha_comp1} << 16 |
         std::uint64_t{alpha_logic} << 24 | std::uint64_t{early_z} << 32 | std::uint64_t{rgba6} << 40 |
         std::uint64_t{dither} << 48 | std::uint64_t{dst_alpha} << 56);
-    mix(std::uint64_t{fog} | std::uint64_t{fog_orthographic} << 8 | std::uint64_t{logic_op} << 16);
+    mix(std::uint64_t{fog} | std::uint64_t{fog_orthographic} << 8 | std::uint64_t{logic_op} << 16 |
+        std::uint64_t{fog_range} << 24);
     return static_cast<std::size_t>(h);
 }
 
@@ -198,9 +199,7 @@ PixelShaderKey make_pixel_key(const State& state) {
         if (key.fog == 1 || key.fog == 3) {
             throw GxError("BP 0xF1: fog type " + std::to_string(key.fog) + " is undefined", kBpFogC);
         }
-        if ((state.bp(kBpFogRange) >> 10 & 1) != 0) {
-            throw GxError("BP 0xE8: fog range adjustment is not implemented", kBpFogRange);
-        }
+        key.fog_range = (state.bp(kBpFogRange) >> 10 & 1) != 0;
         key.fog_orthographic = (fog >> 20 & 1) != 0;
     }
     return key;
@@ -235,6 +234,16 @@ PixelConstants pixel_constants(const State& state) {
     }
     k.fog_int = {0, static_cast<std::int32_t>(state.bp(kBpFogBMagnitude) & 0xFFFFFF), 0,
                  static_cast<std::int32_t>(state.bp(kBpFogBShift) & 0xFFFFFF)};
+    const std::uint32_t range = state.bp(kBpFogRange);
+    if ((range >> 10 & 1) != 0) {
+        k.fog_range[0] = 1.0f;
+        for (unsigned i = 0; i < 5; ++i) {
+            const std::uint32_t pair = state.bp(static_cast<std::uint8_t>(kBpFogRange + 1 + i));
+            k.fog_range[1 + 2 * i] = static_cast<float>(pair & 0xFFF) / 256.0f;
+            k.fog_range[2 + 2 * i] = static_cast<float>(pair >> 12 & 0xFFF) / 256.0f;
+        }
+        k.fog_range[11] = static_cast<float>(static_cast<int>(range & 0x3FF) - 342);
+    }
     for (unsigned i = 0; i < 2; ++i) {
         const std::uint32_t ss = state.bp(static_cast<std::uint8_t>(kBpRas1Ss0 + i));
         k.ind_scale[i] = {static_cast<std::int32_t>(ss & 15), static_cast<std::int32_t>(ss >> 4 & 15),

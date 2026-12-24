@@ -15,6 +15,7 @@ std::string hex32(std::uint32_t value) {
     return text;
 }
 
+constexpr std::uint32_t kEfbBase = 0x08000000, kEfbSize = 0x04000000;
 constexpr const char* kBlockNames[kMmioBlockCount] = {"CP", "PE", "VI", "PI", "MI", "DSP", "DI", "SI", "EXI", "AI"};
 
 std::uint64_t load_be(const std::uint8_t* p, int bytes) {
@@ -32,7 +33,7 @@ void store_be(std::uint8_t* p, std::uint64_t value, int bytes) {
 
 }  // namespace
 
-Memory::Memory() : mem1_(kMem1Size, 0), locked_cache_(kLockedCacheSize, 0) {}
+Memory::Memory() : locked_cache_(kLockedCacheSize, 0) {}
 
 std::uint8_t* Memory::ram(std::uint32_t paddr, std::uint32_t bytes) {
     if (paddr < kMem1Size && kMem1Size - paddr >= bytes) return mem1_.data() + paddr;
@@ -55,6 +56,23 @@ MmioHandler& Memory::mmio(std::uint32_t paddr, std::uint32_t& offset) {
 }
 
 std::uint64_t Memory::read_io(std::uint32_t paddr, int bytes) {
+    try {
+        return read_device(paddr, bytes);
+    } catch (const UnmodeledRegister& e) {
+        if (!omissions_ || !omissions_->add(e.detail)) throw;
+        return 0;
+    }
+}
+
+void Memory::write_io(std::uint32_t paddr, std::uint64_t value, int bytes) {
+    try {
+        write_device(paddr, value, bytes);
+    } catch (const UnmodeledRegister& e) {
+        if (!omissions_ || !omissions_->add(e.detail)) throw;
+    }
+}
+
+std::uint64_t Memory::read_device(std::uint32_t paddr, int bytes) {
     if (paddr >= kMmioBase && paddr < kMmioEnd) {
         if (bytes == 2 || bytes == 4) {
             std::uint32_t offset = 0;
@@ -64,12 +82,13 @@ std::uint64_t Memory::read_io(std::uint32_t paddr, int bytes) {
         throw BusError(std::to_string(bytes * 8) + "-bit read of the hardware register at " + hex32(paddr), paddr);
     }
     if (paddr - kPipeBase < kPipeSize) throw BusError("read of the write-gather pipe at " + hex32(paddr), paddr);
+    if (paddr - kEfbBase < kEfbSize) throw UnmodeledRegister("the CPU's access to the EFB is not modeled", paddr);
     if (!locked_cache_enabled_ && paddr - kLockedCacheBase < kLockedCacheSize)
         throw BusError("access to the locked cache at " + hex32(paddr) + " while HID2[LCE] is clear", paddr);
     throw BusError(std::to_string(bytes * 8) + "-bit read of the unmapped physical address " + hex32(paddr), paddr);
 }
 
-void Memory::write_io(std::uint32_t paddr, std::uint64_t value, int bytes) {
+void Memory::write_device(std::uint32_t paddr, std::uint64_t value, int bytes) {
     if (paddr >= kMmioBase && paddr < kMmioEnd) {
         if (bytes == 2 || bytes == 4) {
             std::uint32_t offset = 0;
@@ -87,6 +106,7 @@ void Memory::write_io(std::uint32_t paddr, std::uint64_t value, int bytes) {
         pipe_->write(std::span<const std::uint8_t>(data, static_cast<std::size_t>(bytes)));
         return;
     }
+    if (paddr - kEfbBase < kEfbSize) throw UnmodeledRegister("the CPU's access to the EFB is not modeled", paddr);
     if (!locked_cache_enabled_ && paddr - kLockedCacheBase < kLockedCacheSize)
         throw BusError("access to the locked cache at " + hex32(paddr) + " while HID2[LCE] is clear", paddr);
     throw BusError(std::to_string(bytes * 8) + "-bit write of the unmapped physical address " + hex32(paddr), paddr);
@@ -109,19 +129,31 @@ std::uint64_t Memory::read64(std::uint32_t paddr) {
     return read_io(paddr, 8);
 }
 void Memory::write8(std::uint32_t paddr, std::uint8_t value) {
-    if (std::uint8_t* p = ram(paddr, 1)) *p = value;
+    if (std::uint8_t* p = ram(paddr, 1)) {
+        if (paddr < kMem1Size) mem1_writes().note(paddr, 1);
+        *p = value;
+    }
     else write_io(paddr, value, 1);
 }
 void Memory::write16(std::uint32_t paddr, std::uint16_t value) {
-    if (std::uint8_t* p = ram(paddr, 2)) store_be(p, value, 2);
+    if (std::uint8_t* p = ram(paddr, 2)) {
+        if (paddr < kMem1Size) mem1_writes().note(paddr, 2);
+        store_be(p, value, 2);
+    }
     else write_io(paddr, value, 2);
 }
 void Memory::write32(std::uint32_t paddr, std::uint32_t value) {
-    if (std::uint8_t* p = ram(paddr, 4)) store_be(p, value, 4);
+    if (std::uint8_t* p = ram(paddr, 4)) {
+        if (paddr < kMem1Size) mem1_writes().note(paddr, 4);
+        store_be(p, value, 4);
+    }
     else write_io(paddr, value, 4);
 }
 void Memory::write64(std::uint32_t paddr, std::uint64_t value) {
-    if (std::uint8_t* p = ram(paddr, 8)) store_be(p, value, 8);
+    if (std::uint8_t* p = ram(paddr, 8)) {
+        if (paddr < kMem1Size) mem1_writes().note(paddr, 8);
+        store_be(p, value, 8);
+    }
     else write_io(paddr, value, 8);
 }
 
