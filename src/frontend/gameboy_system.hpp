@@ -41,6 +41,8 @@ public:
     void reset() override;
 
     void handle_key(SDL_Scancode scancode, bool pressed) override;
+    void handle_gamepad_button(SDL_GamepadButton button, bool pressed) override;
+    void handle_gamepad_axis(SDL_GamepadAxis axis, std::int16_t value) override;
     void render(std::span<std::uint32_t> argb_pixels) const override;
     [[nodiscard]] bool sound_active() const override { return false; }  // uses the APU, not the beeper
     [[nodiscard]] int audio_sample_rate() const override { return gb::Apu::sample_rate(); }
@@ -60,7 +62,7 @@ private:
     // Save states (F2 save, F4 load), one slot next to the .sav: <rom>.ss1.
     void save_state();
     void load_state();
-    // Re-applies the keys held right now (after a reset or loading a state).
+    // Hands what is held right now, on the keyboard or the gamepad, to the console.
     void sync_held_keys();
 
     [[nodiscard]] bool persists_save() const;
@@ -74,6 +76,7 @@ private:
     GameBoySettings settings_;
     int frames_since_flush_ = 0;
     int debug_vram_bank_ = 0;
+    std::uint8_t pad_held_ = 0, stick_held_ = 0;  // one bit per gb::Button: gamepad buttons, left stick
 };
 
 }  // namespace ezy::frontend

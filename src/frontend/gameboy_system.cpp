@@ -72,6 +72,24 @@ constexpr std::array<std::pair<SDL_Scancode, Button>, 8> kKeymap = {{
     {SDL_SCANCODE_RETURN, Button::Start},
 }};
 
+// Gamepad (SDL layout, Xbox names): A = A, B or X = B, View = Select, Menu = Start; the left
+// stick works as the directional pad.
+constexpr std::array<std::pair<SDL_GamepadButton, Button>, 9> kPadMap = {{
+    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, Button::Right},
+    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, Button::Left},
+    {SDL_GAMEPAD_BUTTON_DPAD_UP, Button::Up},
+    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, Button::Down},
+    {SDL_GAMEPAD_BUTTON_SOUTH, Button::A},
+    {SDL_GAMEPAD_BUTTON_EAST, Button::B},
+    {SDL_GAMEPAD_BUTTON_WEST, Button::B},
+    {SDL_GAMEPAD_BUTTON_BACK, Button::Select},
+    {SDL_GAMEPAD_BUTTON_START, Button::Start},
+}};
+
+constexpr int kStickThreshold = 16000;
+
+constexpr std::uint8_t button_bit(Button button) { return static_cast<std::uint8_t>(1U << static_cast<unsigned>(button)); }
+
 void draw_cpu(const gb::GameBoy& gameboy) {
     debug_ui::place_window(800, 130, 470, 230);
     ImGui::Begin("CPU");
@@ -284,7 +302,27 @@ void GameBoySystem::reset() {
 
 void GameBoySystem::sync_held_keys() {
     const bool* keys = SDL_GetKeyboardState(nullptr);
-    for (const auto& [key, button] : kKeymap) gameboy_->set_button(button, keys[key]);
+    for (const auto& [key, button] : kKeymap) {
+        gameboy_->set_button(button, keys[key] || ((pad_held_ | stick_held_) & button_bit(button)) != 0);
+    }
+}
+
+void GameBoySystem::handle_gamepad_button(SDL_GamepadButton pad_button, bool pressed) {
+    for (const auto& [from, button] : kPadMap) {
+        if (from != pad_button) continue;
+        pad_held_ = static_cast<std::uint8_t>(pressed ? pad_held_ | button_bit(button) : pad_held_ & ~button_bit(button));
+    }
+    sync_held_keys();
+}
+
+void GameBoySystem::handle_gamepad_axis(SDL_GamepadAxis axis, std::int16_t value) {
+    const auto set = [&](Button button, bool on) {
+        stick_held_ = static_cast<std::uint8_t>(on ? stick_held_ | button_bit(button) : stick_held_ & ~button_bit(button));
+    };
+    if (axis == SDL_GAMEPAD_AXIS_LEFTX) set(Button::Left, value < -kStickThreshold), set(Button::Right, value > kStickThreshold);
+    else if (axis == SDL_GAMEPAD_AXIS_LEFTY) set(Button::Up, value < -kStickThreshold), set(Button::Down, value > kStickThreshold);
+    else return;
+    sync_held_keys();
 }
 
 void GameBoySystem::save_state() {
