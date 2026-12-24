@@ -151,6 +151,12 @@ and the screen says so.
 - **N64 fast mode** (`--gfx-hle --cpu-jit`) is one more row in Imagen, off by default as it is
   on the command line.
 
+- **Button list**: Stitch shows it in two columns beside a drawing of a pad; the application uses
+  one list, with the console's button on the left and the pad's on the right.
+- **Counting games** in the folder browser is limited to one second per folder; past it the
+  number is left out.
+- Opened from the desktop, the program closes the console window that Windows gives it.
+
 ## Errors
 
 A game that does not open, or that stops, shows a dialog with the reason and returns to the

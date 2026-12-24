@@ -51,13 +51,13 @@ modify `tests/frontend/CMakeLists.txt`.
 `std::vector<Game> scan(const std::filesystem::path& folder)`;
 `std::string to_utf8(const std::filesystem::path&)`, `std::filesystem::path from_utf8(std::string_view)`.
 
-- [ ] Tests: `clean_title("Mario Kart 64 (USA)") == "Mario Kart 64"`;
+- [x] Tests: `clean_title("Mario Kart 64 (USA)") == "Mario Kart 64"`;
   `clean_title("Super Mario Sunshine (USA).nkit") == "Super Mario Sunshine"`;
   `clean_title("Mario Kart - Double Dash!! (USA).nkit") == "Mario Kart: Double Dash!!"`;
   a name made only of tags is kept; `matches("Pokémon Silver", "pokemon s")`; an `.iso` with the
   GameCube magic, one with Wii's, and one with neither; a scan of a temporary tree with a
   `.zip`, an `.eep`, subfolders and `Pokémon.gbc`; a missing folder gives an empty list.
-- [ ] Run, see them fail; implement; run, see them pass; commit.
+- [x] Run, see them fail; implement; run, see them pass; commit.
 
 ### Task 2: Settings
 
@@ -69,10 +69,10 @@ modify `tests/frontend/CMakeLists.txt`.
 `Settings parse_settings(std::string_view)`, `std::string format_settings(const Settings&)`,
 `Settings load_settings(const std::filesystem::path&)`, `bool save_settings(const Settings&, const std::filesystem::path&)`.
 
-- [ ] Tests: format → parse gives the same values with two folders, accents and a record with its own
+- [x] Tests: format → parse gives the same values with two folders, accents and a record with its own
   image settings; unknown keys ignored; `game_volume=900` clamps to 100 and `=abc` keeps 80; two
   games with one title and different paths stay apart; an unreadable file is kept as `.bak`.
-- [ ] Red, green, commit.
+- [x] Red, green, commit.
 
 ### Task 3: Input
 
@@ -85,10 +85,10 @@ modify `tests/frontend/CMakeLists.txt`.
 `class PauseChord { bool button(PadButton, bool down); }` (true once, when View and Menu are both held);
 `std::int16_t apply_dead_zone(std::int16_t value, int percent)`; `void assign(ButtonMap&, PadButton physical, PadButton target)` (swaps).
 
-- [ ] Tests: a held direction repeats after 0.40 s and then every 0.10 s; the stick acts past 0.5 and
+- [x] Tests: a held direction repeats after 0.40 s and then every 0.10 s; the stick acts past 0.5 and
   rearms below 0.3; Accept never repeats; the chord fires once in either order and again only after
   both are released; dead zone 15 % gives 0 at 10 % and full range at 100 %; `assign` keeps a permutation.
-- [ ] Red, green, commit.
+- [x] Red, green, commit.
 
 ### Task 4: Consoles
 
@@ -101,8 +101,8 @@ the `.ss1`. GB and GBA: `handle_gamepad_button/axis` (A→A, B and X→B, View�
 LB/RB→L/R, D-pad and left stick→D-pad) combined with the keyboard. `AudioOut::set_gain(float)`.
 `std::optional<Picture> read_picture(path)`, `bool write_png(path, int w, int h, std::span<const std::uint32_t> argb)`.
 
-- [ ] Tests: a PNG written and read back is identical; a text file named `.png` gives nothing.
-- [ ] Existing suites still pass; commit.
+- [x] Tests: a PNG written and read back is identical; a text file named `.png` gives nothing.
+- [x] Existing suites still pass; commit.
 
 ### Task 5: Running a game
 
@@ -112,7 +112,7 @@ LB/RB→L/R, D-pad and left stick→D-pad) combined with the keyboard. `AudioOut
 `void frame()`, `void draw(ImVec2 from, ImVec2 size, ImU32 tint)`, `void set_paused(bool)`, `void reset()`,
 input forwarding, `bool save_slot(int)`, `bool load_slot(int)`, `SlotInfo slot(int) const`, `Picture capture()`, `int speed_percent()`.
 
-- [ ] Same creation options as `main.cpp` for each console; `set_paused(true)` releases every held
+- [x] Same creation options as `main.cpp` for each console; `set_paused(true)` releases every held
   button and stick; commit.
 
 ### Task 6: Screens
@@ -121,9 +121,9 @@ input forwarding, `bool save_slot(int)`, `bool load_slot(int)`, `SlotInfo slot(i
 
 **Produces:** `int run_app(const AppOptions&)`, `struct AppOptions { std::filesystem::path capture; }`.
 
-- [ ] The 17 screens of the spec, with its texts, colours, controls and animations.
-- [ ] `ezyemu --ui-capture <folder>` writes one PNG per screen with sample data and exits.
-- [ ] Look at the 17 pictures against Stitch and fix what is cut, small or overlapping; commit.
+- [x] The 17 screens of the spec, with its texts, colours, controls and animations.
+- [x] `ezyemu --ui-capture <folder>` writes one PNG per screen with sample data and exits.
+- [x] Look at the 17 pictures against Stitch and fix what is cut, small or overlapping; commit.
 
 ### Task 7: Check the whole
 
