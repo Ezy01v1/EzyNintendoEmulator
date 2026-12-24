@@ -110,6 +110,7 @@ bool GameSession::run() {
             system_->run_frame();
             accumulator_ -= frame;
             ++window_frames_;
+            ++fields_;
             advanced = true;
         }
     } catch (const std::exception& e) {
@@ -117,6 +118,7 @@ bool GameSession::run() {
         std::cerr << to_utf8(game_.path) << " stopped: " << error_ << '\n';
     }
     if (accumulator_ >= frame) accumulator_ = 0;
+    if (tap_) tap_->insert(tap_->end(), system_->audio_samples().begin(), system_->audio_samples().end());
     audio_.push(system_->audio_samples());
     system_->clear_audio_samples();
     if (const double elapsed = seconds_since(window_start_); elapsed >= 1.0) {

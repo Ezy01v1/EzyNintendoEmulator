@@ -64,6 +64,10 @@ public:
     [[nodiscard]] float aspect() const;
 
     [[nodiscard]] const Game& game() const { return game_; }
+    [[nodiscard]] std::uint64_t fields() const { return fields_; }  // run since it was opened
+    [[nodiscard]] double frame_seconds() const { return system_->frame_seconds(); }
+    [[nodiscard]] int sample_rate() const { return system_->audio_sample_rate(); }
+    void set_tap(std::vector<float>* samples) { tap_ = samples; }  // a copy of the sound, for tests
     [[nodiscard]] int speed_percent() const { return speed_percent_; }
     // Why the game stopped, or empty.
     [[nodiscard]] std::string stop_reason() const { return error_.empty() ? std::string(system_->stop_reason()) : error_; }
@@ -85,6 +89,8 @@ private:
     ButtonMap buttons_ = kDefaultButtons;
     int dead_zone_ = 0;
     std::string error_;
+    std::vector<float>* tap_ = nullptr;
+    std::uint64_t fields_ = 0;
     std::uint64_t previous_ = 0, window_start_ = 0;
     double accumulator_ = 0;
     int window_frames_ = 0, speed_percent_ = 0;

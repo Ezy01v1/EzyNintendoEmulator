@@ -198,6 +198,7 @@ void App::run() {
         }
         take_scan();
         take_covers();
+        const bool go = !script_ || script_step();
         for (const Action action : nav_.take(now())) {
             if (!playing()) act(action);
         }
@@ -208,7 +209,7 @@ void App::run() {
         // The loading screen is seen before the game is opened: that takes the thread.
         if (top() == View::Loading && ++loading_frames_ > (settings_.animations ? 18 : 2)) open_session();
 
-        if (playing()) {
+        if (playing() && go) {
             SDL_DelayPrecise(static_cast<std::uint64_t>(session_->wait_seconds() * 1e9));
             session_->run();
             if (const std::string reason = session_->stop_reason(); !reason.empty()) {
@@ -251,6 +252,7 @@ void App::render(bool present) {
     if (session_) session_->lock();
     ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer_);
     if (present) SDL_RenderPresent(renderer_);
+    else SDL_FlushRenderer(renderer_);  // while the game's picture is still ours
     if (session_) session_->unlock();
 }
 
@@ -1357,6 +1359,31 @@ void App::draw_dialog() {
 
 // ---- Capture --------------------------------------------------------------------------------
 
+// What the window would show now, into a PNG.
+bool App::shoot(const std::filesystem::path& file) {
+    int width = 0, height = 0;
+    SDL_GetWindowSize(window_, &width, &height);
+    SDL_Texture* target = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, width, height);
+    if (!target) return false;
+    SDL_SetRenderTarget(renderer_, target);
+    render(false);
+    SDL_Surface* read = SDL_RenderReadPixels(renderer_, nullptr);
+    SDL_Surface* surface = read ? SDL_ConvertSurface(read, SDL_PIXELFORMAT_ARGB8888) : nullptr;
+    SDL_SetRenderTarget(renderer_, nullptr);
+    bool good = false;
+    if (surface) {
+        std::vector<std::uint32_t> pixels(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
+        for (int y = 0; y < height; ++y)
+            SDL_memcpy(pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width),
+                       static_cast<const std::uint8_t*>(surface->pixels) + y * surface->pitch, static_cast<std::size_t>(width) * 4);
+        good = write_png(file, width, height, pixels);
+    }
+    SDL_DestroySurface(surface);
+    SDL_DestroySurface(read);
+    SDL_DestroyTexture(target);
+    return good;
+}
+
 bool App::capture(const std::filesystem::path& folder) {
     sample_ = true;
     std::error_code ec;
@@ -1379,33 +1406,14 @@ bool App::capture(const std::filesystem::path& folder) {
         refresh_games();
     };
     loading_ = games[0];
-    int width = 0, height = 0;
-    SDL_GetWindowSize(window_, &width, &height);
-    SDL_Texture* target = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, width, height);
-    if (!target) return false;
     bool good = true;
     int number = 0;
     const auto shoot = [&](const char* name, std::vector<View> views, const std::function<void()>& prepare = {}) {
         views_ = std::move(views);
         if (prepare) prepare();
-        SDL_SetRenderTarget(renderer_, target);
-        render(false);
-        SDL_Surface* read = SDL_RenderReadPixels(renderer_, nullptr);
-        SDL_Surface* surface = read ? SDL_ConvertSurface(read, SDL_PIXELFORMAT_ARGB8888) : nullptr;
-        SDL_SetRenderTarget(renderer_, nullptr);
         ++number;
         const std::string file = (number < 10 ? "0" : "") + std::to_string(number) + '-' + name + ".png";
-        if (surface) {
-            std::vector<std::uint32_t> pixels(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
-            for (int y = 0; y < height; ++y)
-                SDL_memcpy(pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width),
-                           static_cast<const std::uint8_t*>(surface->pixels) + y * surface->pitch, static_cast<std::size_t>(width) * 4);
-            good = write_png(folder / file, width, height, pixels) && good;
-        } else {
-            good = false;
-        }
-        SDL_DestroySurface(surface);
-        SDL_DestroySurface(read);
+        good = this->shoot(folder / file) && good;
     };
     const auto settings = [&](const char* name, int section) {
         shoot(name, {View::Library, View::Settings}, [&] {
@@ -1455,7 +1463,6 @@ bool App::capture(const std::filesystem::path& folder) {
     shoot("aviso", {View::Library, View::Game, View::Dialog});
     views_ = {View::Boot};
     dialogs_.clear();
-    SDL_DestroyTexture(target);
     return good;
 }
 
@@ -1463,14 +1470,16 @@ bool App::capture(const std::filesystem::path& folder) {
 
 int run_app(const AppOptions& options) {
     const bool capture = !options.capture.empty();
-    if (!capture) leave_console();
+    const bool script = !options.script.empty();
+    if (script) prepare_script();
+    else if (!capture) leave_console();
     if (!SDL_Init(capture ? SDL_INIT_VIDEO : SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
         std::cerr << "SDL_Init failed: " << SDL_GetError() << '\n';
         return 1;
     }
     SDL_Window* window = nullptr;
     SDL_Renderer* renderer = nullptr;
-    const auto flags = SDL_WINDOW_RESIZABLE | (capture ? SDL_WINDOW_HIDDEN : 0);
+    const auto flags = SDL_WINDOW_RESIZABLE | (capture || script ? SDL_WINDOW_HIDDEN : 0);
     if (!SDL_CreateWindowAndRenderer("EzyNintendo", capture ? 1920 : 1280, capture ? 1080 : 720, flags, &window, &renderer)) {
         std::cerr << "SDL_CreateWindowAndRenderer failed: " << SDL_GetError() << '\n';
         SDL_Quit();
@@ -1478,7 +1487,9 @@ int run_app(const AppOptions& options) {
     }
     SDL_SetRenderVSync(renderer, 0);  // the games pace themselves (see main.cpp)
     std::filesystem::path folder;
-    if (char* pref = SDL_GetPrefPath("", "ezyemu")) {
+    if (script) {
+        folder = options.folder;
+    } else if (char* pref = SDL_GetPrefPath("", "ezyemu")) {
         folder = from_utf8(pref);
         SDL_free(pref);
     }
@@ -1492,6 +1503,7 @@ int run_app(const AppOptions& options) {
     bool good = true;
     {
         App app(window, renderer, capture ? std::filesystem::path{} : folder);
+        if (script) app.open_script(options.script);
         if (capture) good = app.capture(options.capture);
         else app.run();
     }
