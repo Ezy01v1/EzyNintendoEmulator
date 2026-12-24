@@ -63,7 +63,7 @@ std::filesystem::path shader_cache_path(const std::string& option) {
 struct Options {
     ezy::frontend::GameBoySettings gb;
     bool n64_gfx_hle = false;
-    std::optional<bool> cpu_jit;  // unless chosen, only for the GameCube
+    std::optional<bool> cpu_jit;  // on unless chosen
     bool gc_idle_skip = true;
     bool threaded_gx = true;
     bool async_copies = true;
@@ -173,7 +173,7 @@ std::unique_ptr<System> create_system(const char* path, std::span<const std::uin
     }
     if (ext == ".z64" || ext == ".v64" || ext == ".n64") {
         return ezy::frontend::N64System::create(rom, std::filesystem::path(path), options.n64_gfx_hle,
-                                                 options.cpu_jit.value_or(false), options.n64_vi_raw);
+                                                 options.cpu_jit.value_or(true), options.n64_vi_raw);
     }
     if (ext == ".gb" || ext == ".gbc") {
         return ezy::frontend::GameBoySystem::create(rom, std::filesystem::path(path).replace_extension(".sav"),
@@ -207,7 +207,7 @@ int main(int argc, char* argv[]) {
                      "  --boot-rom <file>       run a real CGB boot ROM dump (2304 bytes)\n"
                      "  --no-color-correction   show raw CGB colours\n"
                      "  --gfx-hle               N64: run F3DEX 0.95 graphics in C++ (experimental)\n"
-                     "  --[no-]cpu-jit          N64/GameCube: translate the CPU's code (default: GameCube only)\n"
+                     "  --[no-]cpu-jit          N64/GameCube: translate the CPU's code (default on)\n"
                      "  --[no-]gc-anisotropic   GameCube: use 8x anisotropic filtering on linear textures (default on)\n"
                      "  --[no-]gc-async-copies  GameCube: keep EFB copies on the GPU until the game reads them (default on)\n"
                      "  --gc-scale N            GameCube: draw with N times (1 to 4) the console's resolution (default 3);\n"
