@@ -2049,3 +2049,46 @@ Comprobado: Release 255/255, Debug 13/13 y las
   con `_LINK_=/LTCG` (en Git Bash, `-LTCG`): el enlace incremental ha dado binarios malos.
 - Probar la interfaz escribe en los ajustes reales del usuario
   (`%APPDATA%/ezyemu/interface.txt`): dejarlos como estaban.
+
+### Pruebas a mano pendientes (lista del 2026-12-24)
+
+Las hace el usuario con su mando de Xbox, abriendo los juegos **desde la interfaz**.
+Marcar cada una y anotar lo que falle: juego, lugar y porcentaje de velocidad
+(Ajustes > General > Mostrar velocidad).
+
+**En todos los juegos:** abre, se oye bien (sin cortes ni ruidos), responden los
+botones y el stick, y guardar dentro del juego, cerrar y volver a abrir conserva la partida.
+
+**Interfaz**
+- [ ] Recorrer inicio, consolas, buscar y ajustes solo con el mando.
+- [ ] Pausa (View + Menu), seguir jugando y salir a la biblioteca.
+- [ ] Guardar y cargar en un hueco (GB, GBA y N64; GameCube usa su tarjeta).
+- [ ] Desconectar y reconectar el mando durante un juego.
+- [ ] El icono nuevo sale en la barra de tareas.
+
+**Game Boy Color**
+- [ ] Pokémon Silver: con mando, que es nuevo en GB.
+
+**GBA** (hasta ahora solo con pulsaciones automáticas; mando nuevo, L y R también en LT y RT)
+- [ ] The Legend of Zelda: The Minish Cap
+- [ ] Metroid Fusion
+- [ ] Pokémon Emerald
+- [ ] Pokémon Ultra Violet (hack; sin portada en el catálogo)
+
+**N64** (guardado nuevo en todos)
+- [ ] Donkey Kong 64: **lo primero**; comprobar el arreglo de la lista del RDP, menú y juego.
+- [ ] Super Mario 64: castillo y un nivel; puntos de color en los bordes.
+- [ ] Ocarina of Time: guardar partida; puntos de color en el horizonte.
+- [ ] Star Fox 64: Corneria completa.
+- [ ] GoldenEye 007: se sabe que va lento (20-25 %); ver si se cierra o falla la imagen.
+- [ ] Mario Kart 64: una carrera, con y sin «Modo rápido de N64».
+- [ ] Spider-Man: se sabe que se ve oscuro; anotar dónde.
+
+**GameCube** (a 3x)
+- [ ] Luigi's Mansion: linterna y aspiradora (stick derecho y gatillos).
+- [ ] Super Smash Bros. Melee: varios combates; tirones de los primeros 10 s.
+- [ ] Twilight Princess: Ordon y guardar; el brillo del sol falta, ya se sabe.
+- [ ] Mario Kart: Double Dash!!: otros circuitos y una copa entera; F5.
+- [ ] Super Mario Sunshine: anotar la velocidad en Ciudad Delfino (va lento).
+- [ ] Spider-Man 2: velocidad en la ciudad y guardar, que nunca se probó.
+- [ ] Dave Mirra BMX 2: salir al menú, entrar otra vez y guardar.
