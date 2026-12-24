@@ -1,4 +1,6 @@
 #include <doctest/doctest.h>
+#include <chrono>
+#include <algorithm>
 
 #include <cmath>
 #include <cstddef>
@@ -114,4 +116,22 @@ TEST_CASE("Reset forgets the queued input") {
     CHECK(stretcher.pending_frames() > 0);
     stretcher.reset();
     CHECK(stretcher.pending_frames() == 0);  // the leading silence lies behind the read position
+}
+
+TEST_CASE("a silence of tiny numbers costs no more than one of zeros") {
+    const auto run = [](float value) {
+        ezy::frontend::TimeStretcher stretcher;
+        const std::vector<float> input(2 * 44100, value);
+        std::vector<float> out;
+        double best = 1e9;
+        for (int i = 0; i < 3; ++i) {
+            out.clear();
+            const auto start = std::chrono::steady_clock::now();
+            stretcher.process(input, 1.3, out);
+            best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        }
+        CHECK(std::ranges::all_of(out, [](float v) { return v == 0; }));
+        return best;
+    };
+    CHECK(run(1.9e-43F) < 3 * run(0.0F));
 }

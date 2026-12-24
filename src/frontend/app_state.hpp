@@ -28,6 +28,7 @@ namespace ezy::frontend {
 // Opened from the desktop, Windows gives the program a console window of its own: closes it. One
 // shared with a terminal stays.
 void leave_console();
+void prepare_script();
 
 // Short tones for moving, choosing and going back.
 class MenuSounds {
@@ -60,8 +61,11 @@ public:
     void run();
     // Every screen with sample data, for looking at them without a pad or games.
     bool capture(const std::filesystem::path& folder);
+    // Orders for a virtual pad (app_script.cpp).
+    void open_script(const std::filesystem::path& orders);
 
 private:
+    struct Script;
     enum class View { Boot, Library, Options, Search, Loading, Game, Pause, Slots, Settings, Browser, Dialog };
 
     struct Item {  // of the options and pause panels
@@ -102,6 +106,8 @@ private:
     void draw();
     void draw_view(View view);
     void render(bool present);
+    bool shoot(const std::filesystem::path& file);
+    bool script_step();
     [[nodiscard]] View top() const { return views_.back(); }
     [[nodiscard]] bool playing() const { return session_ && top() == View::Game; }
     void push(View view);
@@ -182,6 +188,7 @@ private:
     SDL_Window* window_;
     SDL_Renderer* renderer_;
     std::filesystem::path folder_, settings_path_;
+    std::shared_ptr<Script> script_;
     Settings settings_;
     Ui ui_;
     MenuSounds sounds_;

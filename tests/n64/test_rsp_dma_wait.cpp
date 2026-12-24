@@ -6,7 +6,10 @@
 
 #include "common/state.hpp"
 #include "mips_asm.hpp"
+#include "n64/bus.hpp"
+#include "n64/cartridge.hpp"
 #include "n64/rsp_regs.hpp"
+#include "n64_test_helpers.hpp"
 
 namespace {
 
@@ -117,7 +120,39 @@ TEST_CASE("a semaphore read takes the RSP long enough for the CIC 6105's boot co
         for (std::uint64_t at = 100; at <= kCycles; at += 100) world.advance(at, 0, use_run);
         const auto reads = static_cast<std::uint64_t>((world.rsp.read_memory8(2) << 8) | world.rsp.read_memory8(3));
         CHECK(reads > 500);
-        // 2M reads must outlast the 18M CPU cycles of the transfer: more than 9 cycles each.
+        // 2M reads must outlast the 18.7M CPU cycles of the transfer: more than 9 cycles each.
         CHECK(kCycles / reads > 9);
     }
+}
+
+// Ocarina of Time froze soon after a new file was opened. While the CPU loads the first 1 MB, the
+// CIC 6105's IPL3 counts semaphore reads down from 0x200000 on the RSP; the game's RSP boot code
+// checks that 0x4C000 to 0x4FFFF are left and, if not, writes over random code from then on.
+TEST_CASE("the count that Ocarina of Time checks is the one of a console") {
+    // One turn of that loop: MFC0, ADDI, BNE and its delay slot.
+    World world;
+    world.load({mips::mfc0(3, 7), mips::mfc0(1, 7), mips::addiu(2, 2, 1), mips::bne(1, 0, -3), mips::sw(2, 0, 0)});
+    constexpr std::uint64_t kCycles = 100'000;
+    for (std::uint64_t at = 100; at <= kCycles; at += 100) world.advance(at, 0, true);
+    const auto turns = static_cast<std::uint64_t>((world.rsp.read_memory8(2) << 8) | world.rsp.read_memory8(3));
+    const double cycles = static_cast<double>(kCycles) / static_cast<double>(turns);
+    CHECK(cycles == doctest::Approx(10.5).epsilon(0.001));
+
+    // The transfer, with the timing that a cartridge's header asks for (80 37 12 40).
+    const auto cart = Cartridge::load(n64_test::counting_rom("PI TIMING"));
+    REQUIRE(cart);
+    Scheduler scheduler;
+    Bus bus(scheduler, *cart);
+    bus.write32(0x04600014, 0x40);
+    bus.write32(0x04600018, 0x12);
+    bus.write32(0x0460001C, 0x07);
+    bus.write32(0x04600020, 0x03);
+    bus.write32(0x04600000, 0x1000);
+    bus.write32(0x04600004, 0x10001000);
+    bus.write32(0x0460000C, 0xFFFFF);
+    const std::uint64_t transfer = scheduler.earliest_except(~Scheduler::bit(EventType::PiDma));
+    CHECK(transfer == 18'674'688);
+    const double left = 0x200000 - static_cast<double>(transfer) / cycles;
+    CHECK(left > 0x4C000);
+    CHECK(left < 0x50000);
 }

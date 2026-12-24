@@ -42,7 +42,9 @@ public:
     // Appends input and writes every whole output hop it allows to `out`. `ratio` is output
     // length over input length (1.5 plays 2 s of input in 3 s); used from now on.
     void process(std::span<const float> interleaved, double ratio, std::vector<float>& out) {
-        input_.insert(input_.end(), interleaved.begin(), interleaved.end());
+        // A console's filters fade to numbers so small (denormals) that the processor takes a hundred
+        // times longer with each: scoring a silence of them slowed the whole game down.
+        for (const float sample : interleaved) input_.push_back(std::abs(sample) < 1e-15F ? 0.0F : sample);
         const double advance = static_cast<double>(kHop) / std::max(ratio, 0.01);
         for (;;) {
             const auto center = static_cast<std::ptrdiff_t>(std::llround(position_)) - base_;

@@ -2050,45 +2050,53 @@ Comprobado: Release 255/255, Debug 13/13 y las
 - Probar la interfaz escribe en los ajustes reales del usuario
   (`%APPDATA%/ezyemu/interface.txt`): dejarlos como estaban.
 
-### Pruebas a mano pendientes (lista del 2026-12-24)
+### 2026-12-24 (tarde) — Los 19 juegos probados desde la interfaz
 
-Las hace el usuario con su mando de Xbox, abriendo los juegos **desde la interfaz**.
-Marcar cada una y anotar lo que falle: juego, lugar y porcentaje de velocidad
-(Ajustes > General > Mostrar velocidad).
+Con un mando virtual (`ezyemu --ui-script <órdenes> <carpeta>`, en `app_script.cpp`): pasa por el
+mismo camino que un mando real, con ventana oculta, sin altavoces y con su propia carpeta de
+ajustes. Las órdenes se leen de un archivo que puede ir creciendo (`press A`, `wait 60`, `focus
+Mario`, `shot x.png`, `state`, `unplug`, `quit`…) y el juego espera cuando no quedan. Usar copias
+o enlaces de los juegos, para no tocar las partidas del usuario.
 
-**En todos los juegos:** abre, se oye bien (sin cortes ni ruidos), responden los
-botones y el stick, y guardar dentro del juego, cerrar y volver a abrir conserva la partida.
+**Fallos encontrados y arreglados**
+- **Ocarina of Time se colgaba al abrir una partida recién creada.** Protección del juego: su
+  arranque del RSP lee las vueltas que contó el IPL3 del CIC 6105 mientras se carga 1 MB, y si no
+  son las de una consola escribe sobre su propio código al azar. Faltaban 14 ciclos por página y
+  28 por cada 128 bytes en el DMA del PI, y leer el semáforo son 3 ciclos del RSP, no 9 de CPU.
+- **Spider-Man (N64) oscuro:** imagen entrelazada. Por debajo del 100 % corren dos campos por
+  imagen y solo se tomaba uno, siempre la misma mitad de las líneas.
+- **Silencios de Game Boy:** números minúsculos (denormales) en el estirado del sonido gastaban
+  casi un núcleo entero.
 
-**Interfaz**
-- [ ] Recorrer inicio, consolas, buscar y ajustes solo con el mando.
-- [ ] Pausa (View + Menu), seguir jugando y salir a la biblioteca.
-- [ ] Guardar y cargar en un hueco (GB, GBA y N64; GameCube usa su tarjeta).
-- [ ] Desconectar y reconectar el mando durante un juego.
-- [ ] El icono nuevo sale en la barra de tareas.
+**Resultado** (velocidad en esta PC; el sonido se midió, no se escuchó)
+| Juego | Hasta dónde | Velocidad |
+|---|---|---|
+| Pokémon Silver, Emerald, Ultra Violet | andando; guardar, salir, abrir y continuar | 100 % |
+| Minish Cap, Metroid Fusion | andando; huecos de la interfaz | 100 % |
+| Mario Kart 64 | carrera; guardar y cargar en hueco | 64-90 % |
+| Super Mario 64 | jardín del castillo; hueco | 43-50 % |
+| Star Fox 64 | vuelo de entrada a Corneria | 25-50 % |
+| Ocarina of Time | escena de Navi, sin colgarse | 25-60 % |
+| Donkey Kong 64 | partida nueva y entrada a la isla | 16-65 % |
+| Spider-Man | primer nivel | 30-40 % |
+| GoldenEye 007 | dentro de la primera misión | 7-9 % |
+| Mario Kart: Double Dash!! | carrera | 100 % |
+| Luigi's Mansion, Twilight Princess | jugando / partida creada e intro | 92-100 % |
+| Dave Mirra BMX 2 | parque, terminar y volver a empezar | 75 % en menús, 100 % jugando |
+| Super Mario Sunshine | partida creada, escena de llegada | 89-100 % |
+| Smash Bros. Melee | combate en Mute City | 35-55 %; menús 40-100 % |
+| Spider-Man 2 | ciudad; guardar, salir y continuar | 37-54 % |
 
-**Game Boy Color**
-- [ ] Pokémon Silver: con mando, que es nuevo en GB.
+Interfaz: moverse, buscar, ajustes, pausa, huecos, desconectar y reconectar el mando, salir, e
+icono en la barra. Comprobado: Release 255/255, Debug 13/13.
 
-**GBA** (hasta ahora solo con pulsaciones automáticas; mando nuevo, L y R también en LT y RT)
-- [ ] The Legend of Zelda: The Minish Cap
-- [ ] Metroid Fusion
-- [ ] Pokémon Emerald
-- [ ] Pokémon Ultra Violet (hack; sin portada en el catálogo)
-
-**N64** (guardado nuevo en todos)
-- [ ] Donkey Kong 64: **lo primero**; comprobar el arreglo de la lista del RDP, menú y juego.
-- [ ] Super Mario 64: castillo y un nivel; puntos de color en los bordes.
-- [ ] Ocarina of Time: guardar partida; puntos de color en el horizonte.
-- [ ] Star Fox 64: Corneria completa.
-- [ ] GoldenEye 007: se sabe que va lento (20-25 %); ver si se cierra o falla la imagen.
-- [ ] Mario Kart 64: una carrera, con y sin «Modo rápido de N64».
-- [ ] Spider-Man: se sabe que se ve oscuro; anotar dónde.
-
-**GameCube** (a 3x)
-- [ ] Luigi's Mansion: linterna y aspiradora (stick derecho y gatillos).
-- [ ] Super Smash Bros. Melee: varios combates; tirones de los primeros 10 s.
-- [ ] Twilight Princess: Ordon y guardar; el brillo del sol falta, ya se sabe.
-- [ ] Mario Kart: Double Dash!!: otros circuitos y una copa entera; F5.
-- [ ] Super Mario Sunshine: anotar la velocidad en Ciudad Delfino (va lento).
-- [ ] Spider-Man 2: velocidad en la ciudad y guardar, que nunca se probó.
-- [ ] Dave Mirra BMX 2: salir al menú, entrar otra vez y guardar.
+**Pendiente**
+- [ ] **Velocidad de N64**, lo primero (GoldenEye es injugable).
+- [ ] Melee: cada pantalla empieza al 40-50 % y sube hasta el 100 % en unos segundos; el combate en
+      Mute City no subió en 40 s. La CPU y la gráfica no están llenas: parece un solo hilo.
+- [ ] Puntos de color en los bordes (Mario 64, Star Fox). Descartado: corregir el color al primer
+      punto cubierto, como la Z (`rgba_correct` de angrylion), apenas cambia nada.
+- [ ] Velocidad de Spider-Man 2 en la ciudad y de Sunshine en Ciudad Delfino (no se llegó).
+- [ ] Sin probar: guardar en una sala de Metroid Fusion, en el menú de Minish Cap, en Luigi's
+      Mansion y dentro de los juegos de N64; «Modo rápido de N64»; F5; Double Dash en otros circuitos.
+- [ ] **Solo puede hacerlo el usuario:** escuchar el sonido y sentir el control con su mando.

@@ -74,6 +74,7 @@ private:
     bool cpu_jit_ = false;  // kept across resets
     bool vi_raw_ = false;   // kept across resets
     mutable n64::Vi::Image frame_;  // render()'s VI output, reused frame to frame
+    bool frame_ready_ = false;      // run_frame() has made it already (interlaced fields)
     std::uint16_t buttons_ = 0;
     std::int8_t stick_x_ = 0, stick_y_ = 0;
     std::uint8_t stick_keys_ = 0;  // up, down, left, right held

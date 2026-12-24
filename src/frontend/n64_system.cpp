@@ -212,6 +212,14 @@ double N64System::frame_seconds() const {
 
 void N64System::run_frame() {
     n64_->run_frame();
+    frame_ready_ = false;
+    // An interlaced field is half of the lines, and below full speed two fields run for each
+    // picture shown: taking only the last one would always refresh the same half.
+    constexpr std::uint32_t kViCtrl = 0x04400000, kInterlaced = 1U << 6;
+    if (!vi_raw_ && (n64_->bus().read32(kViCtrl) & kInterlaced)) {
+        n64_->output(frame_);
+        frame_ready_ = true;
+    }
     collect_audio();
     if (++frames_since_flush_ >= kFlushIntervalFrames) flush_saves();
 }
@@ -234,6 +242,7 @@ void N64System::collect_audio() {
 }
 
 void N64System::reset() {
+    frame_ready_ = false;
     flush_saves();
     n64_ = create_n64(rom_, gfx_hle_, cpu_jit_);
     load_saves();
@@ -316,7 +325,7 @@ void N64System::render(std::span<std::uint32_t> argb_pixels) const {
         render_raw(argb_pixels);
         return;
     }
-    n64_->output(frame_);
+    if (!frame_ready_) n64_->output(frame_);
     const n64::Vi::Image& img = frame_;
     if (img.width == kCanvasWidth && img.height == kCanvasHeight) {
         std::copy(img.argb.begin(), img.argb.end(), argb_pixels.begin());
@@ -371,6 +380,7 @@ bool N64System::load_state_from(const std::filesystem::path& path) {
         std::cerr << path.string() << " is not a save state of this game and version; ignoring it\n";
         return false;
     }
+    frame_ready_ = false;
     update_controller();  // the buttons held now, not the ones in the state
     std::cerr << "Loaded state from " << path.string() << "\n";
     return true;

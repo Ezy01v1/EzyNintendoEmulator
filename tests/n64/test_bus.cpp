@@ -232,8 +232,9 @@ TEST_CASE("PI stays busy until the scheduled end") {
     f.bus.write32(kPiCart, 0x10001000);
     f.bus.write32(kPiWrLen, 0xFFF);  // 4 KB
     CHECK((f.bus.read32(kPiStatus) & 1) == 1);
-    // 4 KB in 512-byte pages: 8 x (0x40 + 1) + 2048 halfwords x (0x12 + 1 + 0x03 + 1) RCP cycles
-    const std::uint64_t rcp = 8 * 0x41 + 2048 * 0x17;
+    // 4 KB in 512-byte pages: 8 x (14 + 0x40 + 1) + 2048 halfwords x (0x12 + 1 + 0x03 + 1) + 32
+    // blocks of 128 bytes x 28 RCP cycles
+    const std::uint64_t rcp = 8 * (14 + 0x41) + 2048 * 0x17 + 32 * 28;
     f.run(rcp * 3 / 2 - 1);
     CHECK((f.bus.read32(kPiStatus) & 1) == 1);
     f.run(2);

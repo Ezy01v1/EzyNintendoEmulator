@@ -39,9 +39,10 @@ std::uint64_t Pi::dma_cycles(std::uint32_t cart_addr, std::uint32_t length) cons
     const std::uint64_t page = std::uint64_t{1} << (pgs + 2);
     const std::uint64_t pages = (length + page - 1) / page;
     const std::uint64_t halfwords = (length + 1) / 2;
-    // Each page pays the latency, each 16-bit transfer the pulse width and release. These
-    // are RCP cycles (62.5 MHz); the CPU runs at 1.5 times that.
-    const std::uint64_t rcp_cycles = pages * (lat + 1) + halfwords * (pwd + 1 + rls + 1);
+    // Each page pays the latency and 14 cycles to send its address, each 16-bit transfer the
+    // pulse width and release, and each 128 bytes 28 cycles to go from the PI's buffer to
+    // RDRAM. These are RCP cycles (62.5 MHz); the CPU runs at 1.5 times that.
+    const std::uint64_t rcp_cycles = pages * (14 + lat + 1) + halfwords * (pwd + 1 + rls + 1) + length / 128 * 28;
     return rcp_cycles * 3 / 2;
 }
 
