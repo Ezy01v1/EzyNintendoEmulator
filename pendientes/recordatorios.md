@@ -1893,3 +1893,23 @@ detuvo en el parque y bajaba de 100 a 40 % en algunas zonas.
 
 Siguen los pendientes de la fase 10. Sunshine pide además contadores de
 píxeles del PE (0x18–0x2E) y leer el EFB desde la CPU; hoy leen 0.
+
+### GameCube · Fase 12, el sonido de Nintendo (2026-12-23)
+
+El usuario jugó Dave Mirra BMX 2 a 3×: «se mira súper mejor». Pidió el sonido
+de Mario Kart y Sunshine.
+
+- **`dsp_zelda_mixer`**: mezcla las voces del microcódigo «Zelda» (AFC, PCM,
+  ondas, flujos de MEM1, filtros, rampas, posición y cuatro reverberaciones)
+  a medida que la CPU las sincroniza. Mario Kart suena en menús y carrera;
+  Sunshine, hasta la parte jugable. En ventana, carrera a 3×: 100 %.
+- Diferencias a propósito con Dolphin: lo que suena detrás no se pierde (allí
+  se descarta) y el eco trasero usa los coeficientes con signo de Pro Logic II.
+- Sin hacer: el filtro FIR variable y los filtros por campo de Twilight
+  Princess. Wind Waker, Twilight Princess, Pikmin y Luigi's Mansion solo
+  tienen pruebas unitarias.
+- **Pendiente, Dave Mirra se detiene al salir al menú:** el juego se reinicia
+  a sí mismo («BMX_REBOOT : Warm boot») y salta al apploader en 0x81300000,
+  que aquí está vacío (PC 0x81300598). El usuario lo confirmó: salió del juego.
+  Hay que cargar el apploader del disco y repetir el arranque. Referencias en
+  el DOL: 0x800FF3E4 y 0x800FA6D0.
