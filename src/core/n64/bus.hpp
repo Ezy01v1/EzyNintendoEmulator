@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "n64/ai.hpp"
+#include "n64/cart_save.hpp"
 #include "n64/cartridge.hpp"
 #include "n64/cpu/cpu_bus.hpp"
 #include "n64/gfx_hle/f3dex.hpp"
@@ -31,6 +32,7 @@ namespace ezy::n64 {
 //   0x04000000-0x04001FFF  SP DMEM, IMEM          0x04040000 SP registers, 0x04080000 SP_PC
 //   0x04100000 DP command   0x04300000 MI   0x04400000 VI   0x04500000 AI
 //   0x04600000 PI           0x04700000 RI   0x04800000 SI
+//   0x08000000-0x0FFFFFFF  cartridge domain 2: SRAM or FlashRAM (CartSave)
 //   0x10000000-0x1FBFFFFF  cartridge domain 1 (ROM); 0x13FF0000 ISViewer debug output
 //   0x1FC00000-0x1FC007BF  PIF ROM, 0x1FC007C0-0x1FC007FF PIF RAM
 // Unmapped addresses read 0 and ignore writes. The RCP registers are 32 bits wide;
@@ -133,6 +135,8 @@ public:
     [[nodiscard]] Si& si() { return si_; }
     [[nodiscard]] Ai& ai() { return ai_; }
     [[nodiscard]] Pif& pif() { return pif_; }
+    [[nodiscard]] CartSave& save() { return save_; }
+    [[nodiscard]] SaveType save_type() const { return save_type_; }
     // An optional real PIF ROM (1984 bytes) mapped at 0x1FC00000.
     void set_pif_rom(std::span<const std::uint8_t> rom);
     [[nodiscard]] const Vi& vi() const { return vi_; }
@@ -153,6 +157,7 @@ public:
         pif_.serialize(ar, version);
         ai_.serialize(ar);
         if (version >= 4) rdp_.serialize(ar, version);
+        if (version >= 14) save_.serialize(ar);
     }
 
 private:
@@ -189,6 +194,8 @@ private:
     Vi vi_;
     Si si_;
     Pif pif_;
+    SaveType save_type_;  // what the game's ID says
+    CartSave save_;
     Ai ai_;
     std::vector<std::uint8_t> pif_rom_;
     bool audio_hle_ = false;

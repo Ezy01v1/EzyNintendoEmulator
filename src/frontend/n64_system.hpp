@@ -18,14 +18,15 @@ public:
     static constexpr int kAudioRate = 44100;
 
     // nullptr if the file isn't an N64 ROM. Save states go next to the ROM (<rom>.ss1), and
-    // so does the cartridge's EEPROM (<rom>.eep), loaded at start and written when it changes.
+    // so do the game's saves, loaded at start and written when they change: the cartridge's
+    // EEPROM (<rom>.eep), SRAM (<rom>.sra) or FlashRAM (<rom>.fla) and the Controller Pak (<rom>.mpk).
     // gfx_hle runs F3DEX/F3DLX 0.95 graphics tasks at a high level (Bus::set_gfx_hle);
     // cpu_jit runs the CPU through the JIT (N64::set_cpu_mode), or warns and interprets.
     // vi_raw shows the framebuffer as it is (N64::image) instead of the VI's filtered output.
     [[nodiscard]] static std::unique_ptr<N64System> create(std::span<const std::uint8_t> rom,
                                                            std::filesystem::path rom_path = {}, bool gfx_hle = false,
                                                            bool cpu_jit = false, bool vi_raw = false);
-    ~N64System() override { flush_eeprom(); }
+    ~N64System() override { flush_saves(); }
 
     [[nodiscard]] std::string_view name() const override { return "Nintendo 64"; }
     [[nodiscard]] int screen_width() const override { return kCanvasWidth; }
@@ -60,9 +61,9 @@ private:
     void collect_audio();
     void save_state();
     void load_state();
-    [[nodiscard]] std::filesystem::path eeprom_path() const;
-    void load_eeprom();
-    void flush_eeprom();  // writes the .eep if the game wrote the EEPROM since the last write
+    [[nodiscard]] std::filesystem::path save_path(const char* extension) const;
+    void load_saves();
+    void flush_saves();  // writes the files of the save memories the game wrote since the last time
 
     std::vector<std::uint8_t> rom_;
     std::unique_ptr<n64::N64> n64_;

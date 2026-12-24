@@ -17,8 +17,11 @@ namespace ezy::n64 {
 // runs: every later SI read of PIF RAM runs it again, which is how libultra polls the
 // controllers (osContStartReadData writes the block only when the command changes).
 //
-// Channel 4 is the cartridge's 4 Kbit EEPROM (64 blocks of 8 bytes): status 0x00,
-// read block 0x04, write block 0x05. Games that save to it (Mario Kart 64) also wait for it
+// The controller holds a Controller Pak (32 KiB, 0x0000-0x7FFF): read 32 bytes 0x02, write
+// 0x03. A new one comes formatted, as games expect.
+//
+// Channel 4 is the cartridge's EEPROM, 4 Kbit (64 blocks of 8 bytes) or 16 Kbit (256): status
+// 0x00, read block 0x04, write block 0x05. Games that save to it (Mario Kart 64) also wait for it
 // at boot before they poll the controllers.
 class Pif {
 public:
@@ -32,36 +35,55 @@ public:
     void before_read() { if (joybus_armed_) run_commands(); }
     // Port 0..3: A B Z Start Up Down Left Right, -, -, L R, C-Up C-Down C-Left C-Right.
     void set_buttons(int port, std::uint16_t buttons, std::int8_t x, std::int8_t y);
-    // The 4 Kbit EEPROM, as a .eep file holds it (512 bytes in bus order).
-    [[nodiscard]] std::span<const std::uint8_t, 512> eeprom() const { return eeprom_; }
-    // Replaces the contents; false (and nothing changed) unless data is exactly 512 bytes.
+    static constexpr std::size_t kSmallEeprom = 512, kLargeEeprom = 2048, kPakBytes = 32 * 1024;
+    // The cartridge has the 16 Kbit EEPROM (the games that do say so by their ID).
+    void set_large_eeprom() { eeprom_bytes_ = kLargeEeprom; }
+    // The EEPROM, as a .eep file holds it (512 or 2048 bytes in bus order).
+    [[nodiscard]] std::span<const std::uint8_t> eeprom() const { return std::span(eeprom_).first(eeprom_bytes_); }
+    // Replaces the contents; false (and nothing changed) unless data has the EEPROM's size.
     bool load_eeprom(std::span<const std::uint8_t> data);
     // Set by every block write the game makes, so the frontend knows to write the file.
     [[nodiscard]] bool eeprom_dirty() const { return eeprom_dirty_; }
     void clear_eeprom_dirty() { eeprom_dirty_ = false; }
+    // The Controller Pak in port 0, as a .mpk file holds it (32 KiB); the same rules.
+    [[nodiscard]] std::span<const std::uint8_t> pak() const { return pak_; }
+    bool load_pak(std::span<const std::uint8_t> data);
+    [[nodiscard]] bool pak_dirty() const { return pak_dirty_; }
+    void clear_pak_dirty() { pak_dirty_ = false; }
 
     template <class Ar>
     void serialize(Ar& ar, std::uint32_t version) {
         ar(ram_), ar(buttons_), ar(stick_);
         if (version >= 12) ar(joybus_armed_);
         else if constexpr (Ar::kLoading) joybus_armed_ = false;
-        if (version >= 13) ar(eeprom_);
+        if (version >= 14) {
+            ar(eeprom_), ar(pak_);
+        } else if (version == 13) {
+            for (std::size_t i = 0; i < kSmallEeprom; ++i) ar(eeprom_[i]);
+        }
+        // The save memories may have changed: write them out.
+        if constexpr (Ar::kLoading) eeprom_dirty_ = version >= 13, pak_dirty_ = version >= 14;
     }
 
 private:
+    [[nodiscard]] static std::array<std::uint8_t, kPakBytes> formatted_pak();
     void run_eeprom(std::uint8_t cmd, std::size_t data, std::size_t tx_len, std::size_t resp, std::size_t rx_len,
                     std::uint8_t& rx_byte);
+    void run_pak(std::uint8_t cmd, std::size_t data, std::size_t resp);
+    void answer_cic_challenge();
 
     std::array<std::uint8_t, 64> ram_{};
     std::array<std::uint16_t, 4> buttons_{};
     std::array<std::int8_t, 8> stick_{};  // x, y per port
     bool joybus_armed_ = false;            // RAM holds a command block that SI reads rerun
-    std::array<std::uint8_t, 512> eeprom_ = [] {  // blank parts read back 0xFF
-        std::array<std::uint8_t, 512> blank{};
+    std::size_t eeprom_bytes_ = kSmallEeprom;
+    std::array<std::uint8_t, kLargeEeprom> eeprom_ = [] {  // blank parts read back 0xFF
+        std::array<std::uint8_t, kLargeEeprom> blank{};
         blank.fill(0xFF);
         return blank;
     }();
-    bool eeprom_dirty_ = false;  // host bookkeeping, not saved
+    std::array<std::uint8_t, kPakBytes> pak_ = formatted_pak();
+    bool eeprom_dirty_ = false, pak_dirty_ = false;  // host bookkeeping, not saved
 };
 
 }  // namespace ezy::n64

@@ -19,7 +19,7 @@ namespace ezy::frontend {
 
 namespace {
 
-// How often the EEPROM is flushed to disk while running, if the game wrote it (~1 s).
+// How often the saves are flushed to disk while running, if the game wrote them (~1 s).
 constexpr int kFlushIntervalFrames = 60;
 
 // Controller buttons (joybus read order): A B Z Start Up Down Left Right, -, -, L R,
@@ -164,32 +164,46 @@ std::unique_ptr<N64System> N64System::create(std::span<const std::uint8_t> rom, 
     if (!n64) return nullptr;
     std::unique_ptr<N64System> system(
         new N64System({rom.begin(), rom.end()}, std::move(n64), std::move(rom_path), gfx_hle, cpu_jit, vi_raw));
-    system->load_eeprom();
+    system->load_saves();
     return system;
 }
 
-std::filesystem::path N64System::eeprom_path() const {
-    return rom_path_.empty() ? std::filesystem::path{} : std::filesystem::path(rom_path_).replace_extension(".eep");
+std::filesystem::path N64System::save_path(const char* extension) const {
+    return rom_path_.empty() ? std::filesystem::path{} : std::filesystem::path(rom_path_).replace_extension(extension);
 }
 
-void N64System::load_eeprom() {
-    const std::filesystem::path path = eeprom_path();
-    if (path.empty()) return;
-    std::ifstream file(path, std::ios::binary);
-    if (!file) return;  // first run: no save yet
-    const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>(file), {});
-    if (!n64_->bus().pif().load_eeprom(data)) {
-        std::cerr << "Warning: " << path.string() << " has " << data.size()
-                  << " bytes, not the 512 of a 4 Kbit EEPROM; ignoring it\n";
-    }
+void N64System::load_saves() {
+    if (rom_path_.empty()) return;
+    // Hands the file's bytes, if there is one, to `load`, which refuses a size that does not fit.
+    const auto from_file = [this](const char* extension, auto&& load) {
+        const std::filesystem::path path = save_path(extension);
+        std::ifstream file(path, std::ios::binary);
+        if (!file) return;  // no save yet
+        const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>(file), {});
+        if (!load(std::span<const std::uint8_t>(data))) {
+            std::cerr << "Warning: " << path.string() << " has " << data.size()
+                      << " bytes, which is not this game's save memory; ignoring it\n";
+        }
+    };
+    n64::Bus& bus = n64_->bus();
+    from_file(".eep", [&](auto data) { return bus.pif().load_eeprom(data); });
+    from_file(".mpk", [&](auto data) { return bus.pif().load_pak(data); });
+    const n64::SaveType type = bus.save_type();
+    if (type == n64::SaveType::Sram || type == n64::SaveType::Unknown)
+        from_file(".sra", [&](auto data) { return bus.save().load(data); });
+    if (type == n64::SaveType::Flash || type == n64::SaveType::Unknown)
+        from_file(".fla", [&](auto data) { return bus.save().load(data); });
 }
 
-void N64System::flush_eeprom() {
+void N64System::flush_saves() {
     frames_since_flush_ = 0;
+    if (rom_path_.empty()) return;
     n64::Pif& pif = n64_->bus().pif();
-    const std::filesystem::path path = eeprom_path();
-    if (path.empty() || !pif.eeprom_dirty()) return;
-    if (write_file_atomically(path, pif.eeprom())) pif.clear_eeprom_dirty();
+    n64::CartSave& save = n64_->bus().save();
+    if (pif.eeprom_dirty() && write_file_atomically(save_path(".eep"), pif.eeprom())) pif.clear_eeprom_dirty();
+    if (pif.pak_dirty() && write_file_atomically(save_path(".mpk"), pif.pak())) pif.clear_pak_dirty();
+    const char* const extension = save.type() == n64::SaveType::Flash ? ".fla" : ".sra";
+    if (save.dirty() && write_file_atomically(save_path(extension), save.data())) save.clear_dirty();
 }
 
 double N64System::frame_seconds() const {
@@ -199,7 +213,7 @@ double N64System::frame_seconds() const {
 void N64System::run_frame() {
     n64_->run_frame();
     collect_audio();
-    if (++frames_since_flush_ >= kFlushIntervalFrames) flush_eeprom();
+    if (++frames_since_flush_ >= kFlushIntervalFrames) flush_saves();
 }
 
 void N64System::collect_audio() {
@@ -220,9 +234,9 @@ void N64System::collect_audio() {
 }
 
 void N64System::reset() {
-    flush_eeprom();
+    flush_saves();
     n64_ = create_n64(rom_, gfx_hle_, cpu_jit_);
-    load_eeprom();
+    load_saves();
     resample_phase_ = 0;
     update_controller();
 }
