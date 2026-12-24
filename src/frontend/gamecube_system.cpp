@@ -217,6 +217,14 @@ void GameCubeSystem::update_pad() {
     gc_->set_pad(pad);
 }
 
+void GameCubeSystem::release_input() {
+    key_buttons_ = pad_buttons_ = 0;
+    stick_keys_ = c_keys_ = 0;
+    key_l_ = key_r_ = false;
+    pad_x_ = pad_y_ = pad_cx_ = pad_cy_ = pad_l_ = pad_r_ = 0;
+    update_pad();
+}
+
 void GameCubeSystem::handle_key(SDL_Scancode scancode, bool pressed) {
     for (const auto& [key, bit] : kKeymap) {
         if (key == scancode) key_buttons_ = static_cast<std::uint16_t>(pressed ? key_buttons_ | bit : key_buttons_ & ~bit);

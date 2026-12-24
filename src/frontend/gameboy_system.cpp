@@ -72,23 +72,20 @@ constexpr std::array<std::pair<SDL_Scancode, Button>, 8> kKeymap = {{
     {SDL_SCANCODE_RETURN, Button::Start},
 }};
 
-// Gamepad (SDL layout, Xbox names): A = A, B or X = B, View = Select, Menu = Start; the left
-// stick works as the directional pad.
-constexpr std::array<std::pair<SDL_GamepadButton, Button>, 9> kPadMap = {{
-    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, Button::Right},
-    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, Button::Left},
-    {SDL_GAMEPAD_BUTTON_DPAD_UP, Button::Up},
-    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, Button::Down},
-    {SDL_GAMEPAD_BUTTON_SOUTH, Button::A},
-    {SDL_GAMEPAD_BUTTON_EAST, Button::B},
-    {SDL_GAMEPAD_BUTTON_WEST, Button::B},
-    {SDL_GAMEPAD_BUTTON_BACK, Button::Select},
-    {SDL_GAMEPAD_BUTTON_START, Button::Start},
+// The same buttons on the pad, as bits in kKeymap's order. X works as B too.
+constexpr std::array<std::pair<SDL_GamepadButton, std::uint16_t>, 9> kPadMap = {{
+    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, 1},
+    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, 2},
+    {SDL_GAMEPAD_BUTTON_DPAD_UP, 4},
+    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, 8},
+    {SDL_GAMEPAD_BUTTON_SOUTH, 16},
+    {SDL_GAMEPAD_BUTTON_EAST, 32},
+    {SDL_GAMEPAD_BUTTON_WEST, 32},
+    {SDL_GAMEPAD_BUTTON_BACK, 64},
+    {SDL_GAMEPAD_BUTTON_START, 128},
 }};
 
-constexpr int kStickThreshold = 16000;
-
-constexpr std::uint8_t button_bit(Button button) { return static_cast<std::uint8_t>(1U << static_cast<unsigned>(button)); }
+constexpr int kStickThreshold = 16000;  // half of SDL's range
 
 void draw_cpu(const gb::GameBoy& gameboy) {
     debug_ui::place_window(800, 130, 470, 230);
@@ -286,13 +283,13 @@ void GameBoySystem::reset() {
     flush_save(/*force=*/gameboy_->bus().cartridge().has_rtc());
     // Like the real boot ROM, a direction (+ A or B) held at power-on picks the palette of
     // a DMG game.
-    const bool* keys = SDL_GetKeyboardState(nullptr);
-    const gb::HeldButtons held{.right = keys[SDL_SCANCODE_RIGHT],
-                               .left = keys[SDL_SCANCODE_LEFT],
-                               .up = keys[SDL_SCANCODE_UP],
-                               .down = keys[SDL_SCANCODE_DOWN],
-                               .a = keys[SDL_SCANCODE_X],
-                               .b = keys[SDL_SCANCODE_Z]};
+    const unsigned bits = keys_ | pad_keys_ | stick_keys_;
+    const gb::HeldButtons held{.right = (bits & 1) != 0,
+                               .left = (bits & 2) != 0,
+                               .up = (bits & 4) != 0,
+                               .down = (bits & 8) != 0,
+                               .a = (bits & 16) != 0,
+                               .b = (bits & 32) != 0};
     gameboy_ = gb::GameBoy::create(rom_, gb::Options{.model = settings_.model,
                                                      .boot_rom = settings_.boot_rom,
                                                      .held_buttons = held});
@@ -301,59 +298,63 @@ void GameBoySystem::reset() {
 }
 
 void GameBoySystem::sync_held_keys() {
-    const bool* keys = SDL_GetKeyboardState(nullptr);
-    for (const auto& [key, button] : kKeymap) {
-        gameboy_->set_button(button, keys[key] || ((pad_held_ | stick_held_) & button_bit(button)) != 0);
-    }
+    const unsigned bits = keys_ | pad_keys_ | stick_keys_;
+    for (std::size_t i = 0; i < kKeymap.size(); ++i) gameboy_->set_button(kKeymap[i].second, ((bits >> i) & 1) != 0);
 }
 
-void GameBoySystem::handle_gamepad_button(SDL_GamepadButton pad_button, bool pressed) {
-    for (const auto& [from, button] : kPadMap) {
-        if (from != pad_button) continue;
-        pad_held_ = static_cast<std::uint8_t>(pressed ? pad_held_ | button_bit(button) : pad_held_ & ~button_bit(button));
+bool GameBoySystem::save_state_to(const std::filesystem::path& path) {
+    if (!write_file_atomically(path, gameboy_->save_state())) return false;
+    std::cerr << "Saved state to " << path.string() << "\n";
+    return true;
+}
+
+bool GameBoySystem::load_state_from(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        std::cerr << "No save state at " << path.string() << "\n";
+        return false;
+    }
+    const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>(file), {});
+    if (!gameboy_->load_state(data)) {
+        std::cerr << path.string() << " is not a save state of this game, model and version; ignoring it\n";
+        return false;
+    }
+    sync_held_keys();  // the keys held now, not the ones in the state
+    std::cerr << "Loaded state from " << path.string() << "\n";
+    return true;
+}
+
+void GameBoySystem::handle_key(SDL_Scancode scancode, bool pressed) {
+    if (pressed && scancode == SDL_SCANCODE_F2 && !save_path_.empty()) save_state_to(state_path(save_path_));
+    if (pressed && scancode == SDL_SCANCODE_F4 && !save_path_.empty()) load_state_from(state_path(save_path_));
+    for (std::size_t i = 0; i < kKeymap.size(); ++i) {
+        const auto bit = 1U << i;
+        if (kKeymap[i].first == scancode) keys_ = static_cast<std::uint16_t>(pressed ? keys_ | bit : keys_ & ~bit);
+    }
+    sync_held_keys();
+}
+
+void GameBoySystem::handle_gamepad_button(SDL_GamepadButton button, bool pressed) {
+    for (const auto& [pad_button, bit] : kPadMap) {
+        if (pad_button == button) pad_keys_ = static_cast<std::uint16_t>(pressed ? pad_keys_ | bit : pad_keys_ & ~bit);
     }
     sync_held_keys();
 }
 
 void GameBoySystem::handle_gamepad_axis(SDL_GamepadAxis axis, std::int16_t value) {
-    const auto set = [&](Button button, bool on) {
-        stick_held_ = static_cast<std::uint8_t>(on ? stick_held_ | button_bit(button) : stick_held_ & ~button_bit(button));
+    const auto hold = [&](std::uint16_t negative, std::uint16_t positive) {
+        stick_keys_ = static_cast<std::uint16_t>(stick_keys_ & ~(negative | positive));
+        if (value < -kStickThreshold) stick_keys_ |= negative;
+        if (value > kStickThreshold) stick_keys_ |= positive;
     };
-    if (axis == SDL_GAMEPAD_AXIS_LEFTX) set(Button::Left, value < -kStickThreshold), set(Button::Right, value > kStickThreshold);
-    else if (axis == SDL_GAMEPAD_AXIS_LEFTY) set(Button::Up, value < -kStickThreshold), set(Button::Down, value > kStickThreshold);
-    else return;
+    if (axis == SDL_GAMEPAD_AXIS_LEFTX) hold(2, 1);
+    if (axis == SDL_GAMEPAD_AXIS_LEFTY) hold(4, 8);
     sync_held_keys();
 }
 
-void GameBoySystem::save_state() {
-    if (save_path_.empty()) return;
-    const std::filesystem::path path = state_path(save_path_);
-    if (write_file_atomically(path, gameboy_->save_state())) std::cerr << "Saved state to " << path.string() << "\n";
-}
-
-void GameBoySystem::load_state() {
-    if (save_path_.empty()) return;
-    const std::filesystem::path path = state_path(save_path_);
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        std::cerr << "No save state at " << path.string() << "\n";
-        return;
-    }
-    const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>(file), {});
-    if (!gameboy_->load_state(data)) {
-        std::cerr << path.string() << " is not a save state of this game, model and version; ignoring it\n";
-        return;
-    }
-    sync_held_keys();  // the keys held now, not the ones in the state
-    std::cerr << "Loaded state from " << path.string() << "\n";
-}
-
-void GameBoySystem::handle_key(SDL_Scancode scancode, bool pressed) {
-    if (pressed && scancode == SDL_SCANCODE_F2) save_state();
-    if (pressed && scancode == SDL_SCANCODE_F4) load_state();
-    for (const auto& [key, button] : kKeymap) {
-        if (key == scancode) gameboy_->set_button(button, pressed);
-    }
+void GameBoySystem::release_input() {
+    keys_ = pad_keys_ = stick_keys_ = 0;
+    sync_held_keys();
 }
 
 void GameBoySystem::render(std::span<std::uint32_t> argb_pixels) const {

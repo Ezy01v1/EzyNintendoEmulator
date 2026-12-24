@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <span>
 #include <string_view>
 
@@ -32,6 +33,15 @@ public:
     // Game controllers (SDL gamepad layout). Systems without gamepad support ignore them.
     virtual void handle_gamepad_button(SDL_GamepadButton /*button*/, bool /*pressed*/) {}
     virtual void handle_gamepad_axis(SDL_GamepadAxis /*axis*/, std::int16_t /*value*/) {}
+    // Lets go of everything held on the keyboard and the pad (a menu takes the input).
+    virtual void release_input() {}
+
+    // Save states, where the core has them. Both say whether it worked; a failed load leaves the
+    // game as it was.
+    [[nodiscard]] virtual bool supports_states() const { return false; }
+    virtual bool save_state_to(const std::filesystem::path& /*path*/) { return false; }
+    virtual bool load_state_from(const std::filesystem::path& /*path*/) { return false; }
+
     virtual void render(std::span<std::uint32_t> argb_pixels) const = 0;
     [[nodiscard]] virtual bool sound_active() const = 0;  // for the shared beeper
 

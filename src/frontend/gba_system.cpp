@@ -37,13 +37,12 @@ constexpr std::array<KeyBinding, 10> kKeymap = {{
     {SDL_SCANCODE_A, 512},
 }};
 
-// Gamepad (SDL layout, Xbox names): A = A, B or X = B, LB/LT = L, RB/RT = R, View = Select,
-// Menu = Start; the left stick works as the directional pad.
 struct PadBinding {
     SDL_GamepadButton button;
     std::uint16_t bit;
 };
 
+// B is where the thumb rests next to A on either pad layout, so X works as B too.
 constexpr std::array<PadBinding, 11> kPadMap = {{
     {SDL_GAMEPAD_BUTTON_SOUTH, 1},
     {SDL_GAMEPAD_BUTTON_EAST, 2},
@@ -58,7 +57,7 @@ constexpr std::array<PadBinding, 11> kPadMap = {{
     {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, 512},
 }};
 
-constexpr int kStickThreshold = 16000;
+constexpr int kStickThreshold = 16000;  // half of SDL's range
 constexpr int kTriggerThreshold = 12000;
 
 constexpr std::uint32_t expand5(std::uint32_t c5) { return (c5 << 3) | (c5 >> 2); }
@@ -139,27 +138,26 @@ void GbaSystem::flush_save() {
     if (write_file_atomically(save_path_, backup.data())) backup.clear_dirty();
 }
 
-void GbaSystem::save_state() {
-    if (save_path_.empty()) return;
-    const std::filesystem::path path = state_path(save_path_);
-    if (write_file_atomically(path, gba_->save_state())) std::cerr << "Saved state to " << path.string() << "\n";
+bool GbaSystem::save_state_to(const std::filesystem::path& path) {
+    if (!write_file_atomically(path, gba_->save_state())) return false;
+    std::cerr << "Saved state to " << path.string() << "\n";
+    return true;
 }
 
-void GbaSystem::load_state() {
-    if (save_path_.empty()) return;
-    const std::filesystem::path path = state_path(save_path_);
+bool GbaSystem::load_state_from(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
     if (!file) {
         std::cerr << "No save state at " << path.string() << "\n";
-        return;
+        return false;
     }
     const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>(file), {});
     if (!gba_->load_state(data)) {
         std::cerr << path.string() << " is not a save state of this game and version; ignoring it\n";
-        return;
+        return false;
     }
-    update_keys();  // the keys held now, not the ones in the state
+    gba_->bus().set_keys(held());  // the keys held now, not the ones in the state
     std::cerr << "Loaded state from " << path.string() << "\n";
+    return true;
 }
 
 void GbaSystem::run_frame() {
@@ -171,40 +169,45 @@ void GbaSystem::reset() {
     flush_save();
     gba_ = gba::Gba::create(rom_, bios_);
     load_save();
-    update_keys();
+    gba_->bus().set_keys(held());
 }
 
-void GbaSystem::update_keys() { gba_->bus().set_keys(static_cast<std::uint16_t>(keys_ | pad_keys_ | stick_keys_)); }
+void GbaSystem::handle_key(SDL_Scancode scancode, bool pressed) {
+    if (pressed && scancode == SDL_SCANCODE_F2 && !save_path_.empty()) save_state_to(state_path(save_path_));
+    if (pressed && scancode == SDL_SCANCODE_F4 && !save_path_.empty()) load_state_from(state_path(save_path_));
+    for (const auto& [key, bit] : kKeymap) {
+        if (key != scancode) continue;
+        keys_ = static_cast<std::uint16_t>(pressed ? keys_ | bit : keys_ & ~bit);
+        gba_->bus().set_keys(held());
+    }
+}
 
 void GbaSystem::handle_gamepad_button(SDL_GamepadButton button, bool pressed) {
     for (const auto& [pad_button, bit] : kPadMap) {
         if (pad_button == button) pad_keys_ = static_cast<std::uint16_t>(pressed ? pad_keys_ | bit : pad_keys_ & ~bit);
     }
-    update_keys();
+    gba_->bus().set_keys(held());
 }
 
 void GbaSystem::handle_gamepad_axis(SDL_GamepadAxis axis, std::int16_t value) {
-    const auto set = [&](std::uint16_t bit, bool on) {
-        stick_keys_ = static_cast<std::uint16_t>(on ? stick_keys_ | bit : stick_keys_ & ~bit);
+    const auto hold = [&](std::uint16_t negative, std::uint16_t positive) {
+        stick_keys_ = static_cast<std::uint16_t>(stick_keys_ & ~(negative | positive));
+        if (value < -kStickThreshold) stick_keys_ |= negative;
+        if (value > kStickThreshold) stick_keys_ |= positive;
     };
-    switch (axis) {
-        case SDL_GAMEPAD_AXIS_LEFTX: set(32, value < -kStickThreshold), set(16, value > kStickThreshold); break;
-        case SDL_GAMEPAD_AXIS_LEFTY: set(64, value < -kStickThreshold), set(128, value > kStickThreshold); break;
-        case SDL_GAMEPAD_AXIS_LEFT_TRIGGER: set(512, value > kTriggerThreshold); break;
-        case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER: set(256, value > kTriggerThreshold); break;
-        default: break;
-    }
-    update_keys();
+    if (axis == SDL_GAMEPAD_AXIS_LEFTX) hold(32, 16);
+    if (axis == SDL_GAMEPAD_AXIS_LEFTY) hold(64, 128);
+    const auto trigger = [&](std::uint16_t bit) {  // LT = L and RT = R, as LB and RB
+        stick_keys_ = static_cast<std::uint16_t>(value > kTriggerThreshold ? stick_keys_ | bit : stick_keys_ & ~bit);
+    };
+    if (axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER) trigger(512);
+    if (axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) trigger(256);
+    gba_->bus().set_keys(held());
 }
 
-void GbaSystem::handle_key(SDL_Scancode scancode, bool pressed) {
-    if (pressed && scancode == SDL_SCANCODE_F2) save_state();
-    if (pressed && scancode == SDL_SCANCODE_F4) load_state();
-    for (const auto& [key, bit] : kKeymap) {
-        if (key != scancode) continue;
-        keys_ = static_cast<std::uint16_t>(pressed ? keys_ | bit : keys_ & ~bit);
-    }
-    update_keys();
+void GbaSystem::release_input() {
+    keys_ = pad_keys_ = stick_keys_ = 0;
+    gba_->bus().set_keys(held());
 }
 
 void GbaSystem::render(std::span<std::uint32_t> argb_pixels) const {
