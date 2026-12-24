@@ -352,6 +352,7 @@ TEST_CASE("every generated shader compiles") {
         constexpr std::uint8_t fog[6]{0, 2, 4, 5, 6, 7};
         key.fog = fog[pick(6)];
         key.fog_orthographic = pick(2) != 0;
+        key.fog_range = pick(2) != 0;
         key.logic_op = pick(4) == 0;
         const std::string hlsl = gx::d3d11::generate_pixel_shader(key);
         CAPTURE(hlsl);

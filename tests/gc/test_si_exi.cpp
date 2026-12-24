@@ -117,8 +117,17 @@ TEST_CASE("SI reports a standard pad and its buttons") {
     run_events_to(sched, start + 20 * kLine, deliver);
     CHECK((si.read32(0x04) >> 16) == (0x0200u | 0x0080u));
 
-    // An analog mode other than 3 is not modeled, nor is an unknown pad command.
-    CHECK_THROWS_AS(si.write32(0x00, 0x00400000), BusError);
+    // The analog mode picks which values the second word carries whole. B reads as fully pressed.
+    const auto low_word = [&](std::uint8_t mode) {
+        si_transfer(si, 0, {0x40, mode, 0x00}, 8);
+        return si.read32(kBuffer + 4);
+    };
+    CHECK(low_word(0) == 0x40C0120Fu);
+    CHECK(low_word(1) == 0x4C11220Fu);
+    CHECK(low_word(2) == 0x4C1200FFu);
+    CHECK(low_word(4) == 0x40C000FFu);
+
+    // An unknown pad command is not modeled.
     CHECK_THROWS_AS(si_transfer(si, 0, {0x77}, 3), BusError);
     CHECK_THROWS_AS(si.read16(kComCsr), BusError);
     CHECK_THROWS_AS(si.read32(0x40), BusError);

@@ -27,8 +27,8 @@ struct PadState {
 // and YAGCD's "Serial Interface". The registers are 32 bits (a 16-bit access throws), except
 // the communication buffer, which also takes 16-bit accesses (as Dolphin registers it):
 //   0x00 + 0x0C n  SICnOUTBUF: CMD bits 16-23, OUTPUT0 8-15, OUTPUT1 0-7 (stored). With CMD
-//                  0x40 (the poll command) OUTPUT0 is the analog mode, which must be 3 (the
-//                  SDK's default; the others throw when written) and OUTPUT1 the motor.
+//                  0x40 (the poll command) OUTPUT0 is the analog mode, 0-7 (which values the
+//                  second word carries whole; 3 is the SDK's default), and OUTPUT1 the motor.
 //   0x04 + 0x0C n  SICnINBUFH: the last poll's first word (ERRSTAT 31, ERRLATCH 30, then the
 //                  data); reading it clears that channel's RDST.
 //   0x08 + 0x0C n  SICnINBUFL: the second word; reading it clears RDST too (as Dolphin).
@@ -89,7 +89,7 @@ private:
     void schedule_poll();
     void update_irq();
     [[nodiscard]] std::uint32_t pad_hi() const;
-    [[nodiscard]] std::uint32_t pad_lo() const;
+    [[nodiscard]] std::uint32_t pad_lo(unsigned mode) const;
     [[nodiscard]] std::uint32_t buffer32(std::uint32_t at) const;
 
     Scheduler& sched_;

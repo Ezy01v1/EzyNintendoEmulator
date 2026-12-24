@@ -147,6 +147,7 @@ std::string generate_pixel_shader(const PixelShaderKey& key) {
     int4 fog_i;
     int4 ind_scale[2];
     int4 ind_matrix[6];
+    float4 fog_range[3];
 };
 )";
     for (int i = 0; i < 8; ++i) {
@@ -263,6 +264,12 @@ struct PsIn {
             o += "    float ze = fog_f.x * float(zCoord) / 16777216.0;\n";
         } else {
             o += "    float ze = (fog_f.x * 16777216.0) / float(fog_i.y - (zCoord >> fog_i.w));\n";
+        }
+        if (key.fog_range) {
+            o += "    float column = min(abs(i.pos.x * fog_f.w - fog_range[2].w) / 32.0, 9.999);\n";
+            o += "    uint near_column = uint(column), far_column = near_column + 1;\n";
+            o += "    ze *= lerp(fog_range[near_column >> 2][near_column & 3], fog_range[far_column >> 2][far_column & 3],\n";
+            o += "               frac(column));\n";
         }
         o += "    float fog = clamp(ze - fog_f.y, 0.0, 1.0);\n";
         switch (key.fog) {

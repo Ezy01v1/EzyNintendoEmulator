@@ -281,7 +281,7 @@ struct ClearConstants {
     float pad[3];
 };
 
-static_assert(sizeof(PixelConstants) == 448, "PixelConstants must match the pixel shader's constant buffer");
+static_assert(sizeof(PixelConstants) == 496, "PixelConstants must match the pixel shader's constant buffer");
 
 D3D11_TEXTURE_ADDRESS_MODE address_mode(TextureWrap wrap) {
     switch (wrap) {
@@ -972,7 +972,9 @@ void D3d11Backend::draw_vertices(const DrawState& state, std::size_t bytes, std:
     ID3D11BlendState* const blend = blend_state(state.blend);
 
     if (!constants_uploaded_ || std::memcmp(&last_constants_, &state.constants, sizeof(PixelConstants)) != 0) {
-        context_->UpdateSubresource(pixel_constants_.Get(), 0, nullptr, &state.constants, 0, 0);
+        PixelConstants constants = state.constants;
+        constants.fog_float[3] = 1.0f / static_cast<float>(scale_);
+        context_->UpdateSubresource(pixel_constants_.Get(), 0, nullptr, &constants, 0, 0);
         last_constants_ = state.constants;
         constants_uploaded_ = true;
     }

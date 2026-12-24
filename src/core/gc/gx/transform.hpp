@@ -60,16 +60,17 @@ namespace ezy::gc::gx {
 //   a distance attenuation of all zeros becomes (0.00001, 0, 0), the direction normalized in
 //   double precision. With XF numColorChans 0 colour 0 is (0,0,0,0); with 0 or 1, colour 1 is.
 // - Texture coordinates (num tex gens of XF 0x103F; the rest are (0, 0, 0)): the source row
-//   (position, normal, texture coordinate n; AB11 sets z = 1; NaN becomes 1), then:
+//   (position, normal, tangent, binormal, texture coordinate n; AB11 sets z = 1; NaN becomes 1), then:
 //     regular: the 2x4 (z = 1) or 3x4 texture matrix of the vertex's index; with dual
 //       texture transform (XF 0x1012), optionally normalized, then the 3x4 post matrix of
 //       the post tex gen's row index (rows wrap at 64); finally, if z == 0, xy = clamp(xy / 2,
 //       -1, 1).
+//     emboss (bump maps): an earlier generator's result plus (L . T, L . B, 0), L the direction to
+//       one light and T, B the vertex's tangent and binormal, turned by N.
 //     color0 / color1: (lit colour r, g, 1) of that channel, before numColorChans zeroes it.
 //
-// Throws GxError (naming the XF register) for what is not implemented: the emboss texgen
-// type, the binormal/tangent source rows, a source row above tex7, and the undefined diffuse
-// function 3. The undefined XF numColorChans 3 is treated as 2.
+// Throws GxError (naming the XF register) for what is not defined: a source row above
+// tex7, and the diffuse function 3. The undefined XF numColorChans 3 is treated as 2.
 // Deviation: Dolphin's "if length(ldir) == 0 use the normal" never fires on a GPU (normalize
 // of a zero vector is NaN there); here a light exactly at the vertex uses the normal.
 std::vector<ClipVertex> transform(const State& state, std::span<const LoadedVertex> vertices,

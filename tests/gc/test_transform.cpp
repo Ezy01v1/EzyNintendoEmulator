@@ -273,16 +273,40 @@ TEST_CASE("texgen from position, normal and color with post matrix") {
         check3(o.tex[0], 2.5, -2.75, 4.0);
         check3(o.tex[3], 3.0, -0.5, 1.0);
     }
-    SUBCASE("emboss and the binormal rows are not implemented") {
-        xf(s, 0x1040, {1u << 4});
-        CHECK_THROWS_AS(one(s, v), gx::GxError);
-        xf(s, 0x1040, {3u << 7});
-        CHECK_THROWS_AS(one(s, v), gx::GxError);
-    }
     SUBCASE("the generator count cannot exceed the eight texture coordinates") {
         xf(s, 0x103F, {9});
         CHECK_THROWS_AS(one(s, v), gx::GxError);
     }
+}
+
+TEST_CASE("texgen from the tangent and the binormal, and emboss towards a light") {
+    gx::State s;
+    identity(s, 0);
+    full_viewport(s);
+    xff(s, 0x400, {1, 0, 0, 0, 1, 0, 0, 0, 1});
+    xff(s, 0x603 + 16 * 2 + 7, {1, 2, 9});  // light 2, straight in front of the vertex along z
+    auto v = at(1, 2, 4);
+    v.has_normal = true;
+    v.tangent[0] = 0.5f, v.tangent[2] = 0.25f;
+    v.binormal[1] = 3.0f, v.binormal[2] = -0.5f;
+    v.tex[0][0] = 0.125f, v.tex[0][1] = 0.75f;
+    xf(s, 0x103F, {4});
+    xf(s, 0x1040, {
+                      5u << 7,                       // texture coordinate 0
+                      1u << 4 | 0u << 12 | 2u << 15,  // emboss: from the first, light 2
+                      1u << 2 | 3u << 7,             // tangent
+                      1u << 2 | 4u << 7,             // binormal
+                  });
+    const auto check = [](const float* t, float x, float y, float z) {
+        CHECK(t[0] == doctest::Approx(x));
+        CHECK(t[1] == doctest::Approx(y));
+        CHECK(t[2] == doctest::Approx(z));
+    };
+    const auto o = one(s, v);
+    check(o.tex[0], 0.125f, 0.75f, 1.0f);
+    check(o.tex[1], 0.125f + 0.25f, 0.75f - 0.5f, 1.0f);
+    check(o.tex[2], 0.5f, 0.0f, 1.0f);
+    check(o.tex[3], 0.0f, 3.0f, 1.0f);
 }
 
 TEST_CASE("the vector transform gives the scalar one's bits") {
@@ -325,9 +349,9 @@ TEST_CASE("the vector transform gives the scalar one's bits") {
         xf(s, 0x103F, {generators});
         xf(s, 0x1012, {static_cast<std::uint32_t>(random() % 2)});
         for (std::uint16_t i = 0; i < 8; ++i) {
-            constexpr std::uint32_t kRows[]{0, 1, 5, 6, 7, 8, 9, 10, 11, 12};
-            const std::uint32_t type = random() % 4 ? 0 : 2 + random() % 2;
-            xf(s, static_cast<std::uint16_t>(0x1040 + i), {static_cast<std::uint32_t>(random() % 4) << 1 | type << 4 | kRows[random() % 10] << 7});
+            constexpr std::uint32_t kRows[]{0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+            const std::uint32_t type = random() % 4 ? 0 : 1 + random() % 3;
+            xf(s, static_cast<std::uint16_t>(0x1040 + i), {static_cast<std::uint32_t>(random() % 4) << 1 | type << 4 | kRows[random() % 12] << 7 | static_cast<std::uint32_t>(random() % 64) << 12});
             xf(s, static_cast<std::uint16_t>(0x1050 + i), {static_cast<std::uint32_t>(random() % 64) | static_cast<std::uint32_t>(random() % 2) << 8});
         }
         if (random() % 2) s.set_last_normal({number(), number(), number()});
@@ -335,7 +359,7 @@ TEST_CASE("the vector transform gives the scalar one's bits") {
         const bool normals = random() % 2 != 0;
         const auto mask = static_cast<std::uint8_t>(random() % 4);
         for (auto& v : vertices) {
-            for (auto* field : {v.pos, v.normal}) for (int k = 0; k < 3; ++k) field[k] = number();
+            for (auto* field : {v.pos, v.normal, v.tangent, v.binormal}) for (int k = 0; k < 3; ++k) field[k] = number();
             for (auto& t : v.tex) t[0] = number(), t[1] = number();
             for (auto& c : v.color) c = random();
             v.pos_matrix = static_cast<std::uint8_t>(random() % 64);

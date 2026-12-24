@@ -35,7 +35,6 @@ constexpr std::uint32_t kErrStat = 1u << 31, kErrLatch = 1u << 30;
 // The standard controller's protocol (Dolphin's SI_DeviceGCController.cpp, SI_Device.h).
 constexpr std::uint8_t kCmdId = 0x00, kCmdDirect = 0x40, kCmdOrigin = 0x41, kCmdRecalibrate = 0x42,
                        kCmdReset = 0xFF;
-constexpr std::uint8_t kAnalogMode = 3;
 constexpr std::uint16_t kUseOrigin = 0x0080;
 
 [[noreturn]] void unmodeled(const char* what, std::uint32_t offset) {
@@ -62,9 +61,19 @@ std::uint32_t Si::pad_hi() const {
            (std::uint32_t{static_cast<std::uint16_t>(pad_.buttons | kUseOrigin)} << 16);
 }
 
-std::uint32_t Si::pad_lo() const {  // analog mode 3
-    return std::uint32_t{pad_.trigger_r} | (std::uint32_t{pad_.trigger_l} << 8) | (std::uint32_t{pad_.c_y} << 16) |
-           (std::uint32_t{pad_.c_x} << 24);
+// The second word has room for four of the six analog values: the mode says which ones come
+// whole and which keep their top four bits (Dolphin's CSIDevice_GCController::GetData).
+// A and B are digital on the standard controller: all or nothing.
+std::uint32_t Si::pad_lo(unsigned mode) const {
+    const std::uint32_t a = (pad_.buttons & 0x0100) ? 0xFF : 0, b = (pad_.buttons & 0x0200) ? 0xFF : 0;
+    const std::uint32_t l = pad_.trigger_l, r = pad_.trigger_r, x = pad_.c_x, y = pad_.c_y;
+    switch (mode & 7) {
+        case 1: return (b >> 4) | (a & 0xF0) | (r << 8) | (l << 16) | ((y >> 4) << 24) | ((x >> 4) << 28);
+        case 2: return b | (a << 8) | ((r >> 4) << 16) | ((l >> 4) << 20) | ((y >> 4) << 24) | ((x >> 4) << 28);
+        case 3: return r | (l << 8) | (y << 16) | (x << 24);
+        case 4: return b | (a << 8) | (y << 16) | (x << 24);
+        default: return (b >> 4) | (a & 0xF0) | ((r >> 4) << 8) | ((l >> 4) << 12) | (y << 16) | (x << 24);
+    }
 }
 
 std::uint32_t Si::buffer32(std::uint32_t at) const {
@@ -94,10 +103,7 @@ void Si::transfer() {
             case kCmdId:
             case kCmdReset: answer = {0x09, 0x00, 0x00}; break;  // SI_GC_CONTROLLER
             case kCmdDirect: {
-                if (out < 2 || buffer_[1] != kAnalogMode) {
-                    device_error("direct status read in analog mode", out < 2 ? 0 : buffer_[1], 0x34);
-                }
-                const std::uint32_t hi = pad_hi(), lo = pad_lo();
+                const std::uint32_t hi = pad_hi(), lo = pad_lo(out < 2 ? 0 : buffer_[1]);
                 for (int i = 0; i < 4; ++i) answer.push_back(static_cast<std::uint8_t>(hi >> (24 - 8 * i)));
                 for (int i = 0; i < 4; ++i) answer.push_back(static_cast<std::uint8_t>(lo >> (24 - 8 * i)));
                 break;
@@ -124,7 +130,7 @@ void Si::poll() {
             device_error("poll with the OUT command", (ch.out >> 16) & 0xFF, 0x00);
         }
         ch.in_hi = pad_hi();
-        ch.in_lo = pad_lo();
+        ch.in_lo = pad_lo((ch.out >> 8) & 7);
         status_ |= rdst(0);
     }
     update_irq();
@@ -174,9 +180,6 @@ void Si::write32(std::uint32_t offset, std::uint32_t value) {
         Channel& ch = channels_[offset / 0x0C];
         switch (offset % 0x0C) {
             case 0x00:
-                if (((value >> 16) & 0xFF) == kCmdDirect && ((value >> 8) & 0xFF) != kAnalogMode) {
-                    device_error("poll in analog mode", (value >> 8) & 0xFF, offset);
-                }
                 ch.out = value;
                 return;
             case 0x04: ch.in_hi = value; return;  // stored, as Dolphin

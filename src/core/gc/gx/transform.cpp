@@ -130,6 +130,20 @@ int round_int(float v) { return static_cast<int>(std::nearbyint(v)); }
 
 using Lights = std::array<Light, 8>;
 
+// VertexShaderGen's EmbossMap: how far a bump map's second reading moves, the direction to the
+// light in the vertex's tangent space. The tangent and binormal are turned but not normalized.
+Vec3 emboss_offset(const State& s, const LoadedVertex& v, Vec3 light_position, Vec3 pos) {
+    const auto nm = s.normal_matrix(v.pos_matrix);
+    const auto turned = [&](const float* a) {
+        return Vec3{nm[0] * a[0] + nm[1] * a[1] + nm[2] * a[2], nm[3] * a[0] + nm[4] * a[1] + nm[5] * a[2],
+                    nm[6] * a[0] + nm[7] * a[1] + nm[8] * a[2]};
+    };
+    const Vec3 d = light_position - pos;
+    if (dot(d, d) == 0.0f) return {};
+    const Vec3 to_light = normalize(d);
+    return {dot(to_light, turned(v.tangent)), dot(to_light, turned(v.binormal)), 0.0f};
+}
+
 // GenerateLightingShaderHeader's dolphin_calculate_lighting_chn<j>: the lit colour, 0-1.
 struct Channel {
     LitChannel color, alpha;
@@ -312,7 +326,13 @@ std::vector<ClipVertex> transform_scalar(const State& s, std::span<const LoadedV
         for (unsigned i = 0; i < num_tex_gens; ++i) {
             const TexGen& g = generators[i];
             const auto reg = static_cast<std::uint16_t>(0x1040 + i);
-            if (g.type == 1) throw GxError("XF " + hex(reg) + ": the emboss (bump map) texgen is not implemented", reg);
+            if (g.type == 1) {
+                const Vec3 offset = emboss_offset(s, v, light(s, g.emboss_light).pos, p);
+                o.tex[i][0] = o.tex[g.emboss_source][0] + offset.x;
+                o.tex[i][1] = o.tex[g.emboss_source][1] + offset.y;
+                o.tex[i][2] = o.tex[g.emboss_source][2] + offset.z;
+                continue;
+            }
             if (g.type == 2 || g.type == 3) {
                 const auto& lit = g.type == 2 ? lit0 : lit1;
                 o.tex[i][0] = lit[0];
@@ -331,8 +351,11 @@ std::vector<ClipVertex> transform_scalar(const State& s, std::span<const LoadedV
                 case 2:
                     throw GxError("XF " + hex(reg) + ": a regular texgen from the colour row is not defined", reg);
                 case 3:
+                    if (v.has_normal) coord[0] = v.tangent[0], coord[1] = v.tangent[1], coord[2] = v.tangent[2];
+                    break;
                 case 4:
-                    throw GxError("XF " + hex(reg) + ": a texgen from the binormal/tangent row is not implemented", reg);
+                    if (v.has_normal) coord[0] = v.binormal[0], coord[1] = v.binormal[1], coord[2] = v.binormal[2];
+                    break;
                 default:
                     if (g.source_row > 12) {
                         throw GxError("XF " + hex(reg) + ": texgen source row " + std::to_string(g.source_row) +
@@ -470,6 +493,8 @@ struct LitVector {
 struct Generator {
     std::uint8_t type = 0;
     std::uint8_t row = 0;
+    std::uint8_t emboss_source = 0;
+    Vec3 emboss_light;  // its position
     bool stq = false, abc1 = false, normalized = false;
     Columns post;
     unsigned index = 64;  // of the texture matrix in `matrix`
@@ -478,12 +503,9 @@ struct Generator {
 
 void check(const TexGen& g, unsigned i) {
     const auto reg = static_cast<std::uint16_t>(0x1040 + i);
-    if (g.type == 2 || g.type == 3) return;
-    if (g.type == 1) throw GxError("XF " + hex(reg) + ": the emboss (bump map) texgen is not implemented", reg);
+    if (g.type >= 1 && g.type <= 3) return;
     if (g.type != 0) throw GxError("XF " + hex(reg) + ": undefined texgen type", reg);
     if (g.source_row == 2) throw GxError("XF " + hex(reg) + ": a regular texgen from the colour row is not defined", reg);
-    if (g.source_row == 3 || g.source_row == 4)
-        throw GxError("XF " + hex(reg) + ": a texgen from the binormal/tangent row is not implemented", reg);
     if (g.source_row > 12)
         throw GxError("XF " + hex(reg) + ": texgen source row " + std::to_string(g.source_row) + " is not defined", reg);
 }
@@ -515,6 +537,7 @@ std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> 
         auto& to = generators[i];
         to.type = g.type;
         to.row = g.source_row;
+        if (g.type == 1) to.emboss_source = g.emboss_source, to.emboss_light = light(s, g.emboss_light).pos;
         to.stq = g.stq;
         to.abc1 = g.abc1;
         if (g.type == 2) needs[0] = true;
@@ -607,14 +630,18 @@ std::vector<ClipVertex> transform(const State& s, std::span<const LoadedVertex> 
         for (unsigned i = 0; i < num_tex_gens; ++i) {
             auto& g = generators[i];
             __m128 t;
-            if (g.type != 0) {
+            if (g.type == 1) {
+                const Vec3 offset = emboss_offset(s, v, g.emboss_light, p);
+                t = _mm_add_ps(load3(tex + 3 * g.emboss_source), _mm_setr_ps(offset.x, offset.y, 0.0f, 0.0f));
+            } else if (g.type != 0) {
                 t = _mm_or_ps(_mm_andnot_ps(third, _mm_and_ps(first3, g.type == 2 ? lit0 : lit1)), third_one);
             } else {
                 __m128 coord;
                 if (g.row >= 5) {
                     coord = _mm_movelh_ps(_mm_castpd_ps(_mm_load_sd(reinterpret_cast<const double*>(v.tex[g.row - 5]))), one);
                 } else {
-                    coord = g.row == 0 ? load3(v.pos) : v.has_normal ? load3(v.normal) : third_one;
+                    const float* const normal = g.row == 3 ? v.tangent : g.row == 4 ? v.binormal : v.normal;
+                    coord = g.row == 0 ? load3(v.pos) : v.has_normal ? load3(normal) : third_one;
                     if (!g.abc1) coord = _mm_or_ps(_mm_andnot_ps(third, coord), third_one);
                 }
                 const auto nan = _mm_cmpunord_ps(coord, coord);
