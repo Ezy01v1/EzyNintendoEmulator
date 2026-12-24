@@ -261,6 +261,14 @@ public:
     // --- Services for the instruction handlers that cannot fault (the faulting ones are
     // private, reached through GekkoOps in gekko_ops.hpp) ---
 
+    // The instruction cache is modeled only for a loop that clears its own code with dcbz: on the
+    // console it goes on from the cache. The apploader ends a game's restart that way, before
+    // jumping to the game (the loop at 0x81300594). So before dcbz clears the line at `ea`, one
+    // near the pc is kept, and an instruction of zeros, which is illegal, is looked up there.
+    static constexpr std::uint32_t kNearCode = 256;
+    void keep_fetched_line(std::uint32_t ea);
+    [[nodiscard]] std::uint32_t kept_instruction() const;
+
     // Stops emulation: the executing instruction is not implemented.
     [[noreturn]] void unimplemented(std::uint32_t word) const;
     // Enters an exception handler: SRR0 = srr0; SRR1 = MSR bits 0, 5-9 and 16-31 | cause;
@@ -342,6 +350,12 @@ private:
     std::span<std::uint8_t> data_ram_;
     GekkoState s_;
     const GekkoDecodeTables* tables_;
+    struct KeptLine {
+        std::uint32_t at = ~0u;  // physical
+        std::array<std::uint32_t, 8> words{};
+    };
+    std::array<KeptLine, 2 * kNearCode / 32 + 1> kept_lines_{};  // the oldest is replaced
+    std::size_t next_kept_ = 0;
 };
 
 }  // namespace ezy::gc

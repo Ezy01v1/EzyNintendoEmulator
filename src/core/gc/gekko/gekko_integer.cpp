@@ -478,6 +478,7 @@ void zero_block(Gekko& cpu, u32 ea) {
 void op_dcbz(Gekko& cpu, u32 w) {
     const u32 ea = ea_x(cpu, w);
     if ((cpu.state().hid0 & Gekko::kHid0Dce) == 0) GekkoOps::raise_alignment(cpu, ea, w);
+    cpu.keep_fetched_line(ea);
     zero_block(cpu, ea);
 }
 // dcbz_l: allocates a zeroed line in the locked cache, which the memory map places at the
@@ -489,7 +490,7 @@ void op_dcbz_l(Gekko& cpu, u32 w) {
     if ((cpu.state().hid0 & Gekko::kHid0Dce) == 0) GekkoOps::raise_alignment(cpu, ea, w);
     zero_block(cpu, ea);
 }
-// No caches or store buffers are modeled: memory is always coherent, so these change
+// No caches or store buffers are modeled (but see keep_fetched_line): memory is always coherent, so these change
 // nothing. (icbi will matter to a JIT: it is where compiled code gets invalidated.)
 void op_cache_no_effect(Gekko&, u32) {}
 void op_supervisor_no_effect(Gekko& cpu, u32) { GekkoOps::require_supervisor(cpu); }  // dcbi, tlbsync

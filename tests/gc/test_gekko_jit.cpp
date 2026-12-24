@@ -1290,6 +1290,54 @@ TEST_CASE("Gekko JIT groups floating stores but never runs overwritten code") {
     CHECK(ram.read32(0x3004) == 0x40200000);
 }
 
+// What a restarted game's apploader ends with (0x81300580 on): it clears the memory it is in and
+// jumps to the game. The hardware goes on from the instruction cache.
+TEST_CASE("a loop that clears its own code goes on from the instruction cache") {
+    for (const bool native : {false, true}) {
+        if (native && !GekkoJit::available()) continue;
+        for (const bool cached : {true, false}) {
+            CAPTURE(native);
+            CAPTURE(cached);
+            const auto disc = polling_disc("gekko_clears_itself");
+            const auto gc = GameCube::create(disc);
+            REQUIRE(gc);
+            REQUIRE(gc->set_cpu_jit(native));
+            auto& ram = gc->memory();
+            constexpr std::uint32_t start = 0x01300580, game = 0x00500000;
+            constexpr std::array<std::uint32_t, 13> code{
+                0x7C0004AC, 0x4C00012C, 0x7FA903A6, 0x38000000, 0x48000020,  // sync; isync; mtctr r29; li r0,0; b
+                0x7C1E07EC, 0x7C1E00AC, 0x3BDE0020, 0x4200FFF4,              // dcbz 0,r30; dcbf; addi; bdnz
+                0x48000004, 0x7FE803A6, 0x4E800020, 0x4BFFFFE4};             // b; mtlr r31; blr; b (to the loop)
+            for (std::uint32_t i = 0; i < code.size(); ++i) ram.write32(start + i * 4, code[i]);
+            ram.write32(game, li(3, 42));
+            ram.write32(game + 4, b(0));
+            ram.write32(0x01380000 - 4, 0x12345678);
+            auto& cpu = gc->cpu();
+            cpu.set_pc(0x80000000 | start);
+            cpu.set_gpr(3, 0);
+            cpu.set_gpr(29, 0x80000 / 32);
+            cpu.set_gpr(30, 0x81300000);
+            cpu.set_gpr(31, 0x80000000 | game);
+            if (!cached) cpu.set_spr(spr::kHid0, cpu.spr(spr::kHid0) & ~Gekko::kHid0Ice);
+            if (!cached) {
+                CHECK_THROWS_AS(gc->run_field(), GekkoError);
+                CHECK(cpu.pc() == 0x81300598);
+                continue;
+            }
+            gc->run_field();
+            CHECK(cpu.gpr(3) == 42);
+            bool clear = true;
+            for (std::uint32_t at = 0x01300000; at < 0x01380000; at += 4) clear = clear && ram.read32(at) == 0;
+            CHECK(clear);
+            // New code there runs at once.
+            ram.write32(start, li(3, 7));
+            cpu.set_pc(0x80000000 | start);
+            gc->step();
+            CHECK(cpu.gpr(3) == 7);
+        }
+    }
+}
+
 TEST_CASE("Gekko JIT validates both BATs, word-aligned pairs and code page crossings") {
     if (!GekkoJit::available()) return;
     Memory ram;

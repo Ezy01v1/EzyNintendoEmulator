@@ -123,12 +123,16 @@ std::uint8_t* far_ram(jit::Context* ctx, std::uint32_t at, std::uint32_t bytes, 
     return GekkoOps::far_ram(*static_cast<Gekko*>(ctx->user), at + 0x80000000u, bytes, store != 0, ctx->ram, ctx->ram_size);
 }
 
-// dcbz and dcbz_l at an offset from 0x80000000. Gives 0 if that is the interpreter's.
-std::uint64_t zero_line(jit::Context* ctx, std::uint64_t at, std::uint64_t ram_size, std::uint64_t locked) noexcept {
+// dcbz and dcbz_l at an offset from 0x80000000. Gives 0 if that is the interpreter's. `from` is
+// the instruction's physical address, plus 1 for dcbz_l.
+std::uint64_t zero_line(jit::Context* ctx, std::uint64_t at, std::uint64_t ram_size, std::uint64_t from) noexcept {
     auto& cpu = *static_cast<Gekko*>(ctx->user);
+    const bool locked = from & 1;
     if (!(cpu.state().hid0 & Gekko::kHid0Dce) || (locked && !(cpu.state().hid2 & Gekko::kHid2Lce))) return 0;
     const auto line = static_cast<std::uint32_t>(at) & ~31u;
     if (line < ram_size) {
+        // Clearing its own code: Gekko::keep_fetched_line.
+        if (line + Gekko::kNearCode >= (from & ~std::uint64_t{31}) && line <= from + Gekko::kNearCode) return 0;
         const auto& writes = cpu.bus().mem1_writes();
         if (writes.code_lines && writes.code_lines[line >> Mem1Writes::line_shift]) return 0;
         writes.note(line, 32);
@@ -585,7 +589,7 @@ private:
         auto base = gpr(rb(word));
         if (ra(word)) base = ir_.binary(Op::Add, gpr(ra(word)), base);
         const auto done = ir_.call(zero_line, ir_.convert(Op::Zext32, Type::I64, ir_.add_offset(base, 0x80000000u)),
-                                   wide(ram_size_), wide(locked));
+                                   wide(ram_size_), wide((start_ - 0x80000000u + offset) | (locked ? 1u : 0u)));
         ir_.exit_if(ir_.compare(Cond::Eq, ir_.convert(Op::Trunc, Type::I32, done), imm(0)),
                     add_exit(offset, pc_delta(offset)));
         return true;

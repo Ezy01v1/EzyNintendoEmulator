@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "gc/gekko/gekko_ops.hpp"
+#include "gc/memory.hpp"
 
 namespace ezy::gc {
 
@@ -52,6 +53,12 @@ constexpr std::uint64_t page_tag(std::uint32_t segment, std::uint32_t ea) {
 
 [[noreturn]] void op_unimplemented(Gekko& cpu, std::uint32_t word) { cpu.unimplemented(word); }
 
+void op_zeros(Gekko& cpu, std::uint32_t word) {
+    const std::uint32_t kept = word ? 0 : cpu.kept_instruction();
+    if (!(kept >> 26)) cpu.unimplemented(word);
+    GekkoOps::tables(cpu).primary[kept >> 26](cpu, kept);
+}
+
 void op_table4(Gekko& cpu, std::uint32_t word) { GekkoOps::tables(cpu).op4[ppc_fields::xo10(word)](cpu, word); }
 void op_table19(Gekko& cpu, std::uint32_t word) { GekkoOps::tables(cpu).op19[ppc_fields::xo10(word)](cpu, word); }
 void op_table31(Gekko& cpu, std::uint32_t word) { GekkoOps::tables(cpu).op31[ppc_fields::xo10(word)](cpu, word); }
@@ -66,6 +73,7 @@ GekkoDecodeTables build_tables() {
     t.op31.fill(op_unimplemented);
     t.op59.fill(op_unimplemented);
     t.op63.fill(op_unimplemented);
+    t.primary[0] = op_zeros;
     t.primary[4] = op_table4;
     t.primary[19] = op_table19;
     t.primary[31] = op_table31;
@@ -108,6 +116,7 @@ void Gekko::set_fastmem(std::span<std::uint8_t> ram) {
 void Gekko::reset() {
     s_ = GekkoState{};
     tlb_ = {};
+    kept_lines_ = {};
     s_.msr = kMsrIp;  // 750 manual, "Reset settings": MSR = 0x00000040
     // HID0 = HID2 = 0 here, as at power-on: the caches are off (dcbz and dcbz_l raise
     // alignment) and psq_l/psq_st are illegal. The IPL enables them before starting a game,
@@ -397,6 +406,32 @@ void Gekko::raise_alignment(std::uint32_t ea, std::uint32_t word) {
     s_.dar = ea;
     s_.dsisr = dsisr;
     raise(Exception::Alignment);
+}
+
+void Gekko::keep_fetched_line(std::uint32_t ea) {
+    if (!(s_.hid0 & kHid0Ice)) return;
+    const auto data = translate(ea, false, true), code = translate(s_.pc, true, false);
+    if (!data || !code) return;
+    KeptLine line{.at = *data & ~31u};
+    if (line.at + kNearCode < (*code & ~31u) || line.at > *code + kNearCode) return;
+    if (std::uint64_t{line.at} + 32 > Memory::kMem1Size) return;
+    for (std::uint32_t i = 0; i < line.words.size(); ++i) line.words[i] = bus_.read32(line.at + i * 4);
+    // Cleared again: what was kept is still what the cache has.
+    if (std::ranges::all_of(line.words, [](std::uint32_t word) { return word == 0; })) return;
+    const auto old = std::ranges::find(kept_lines_, line.at, &KeptLine::at);
+    if (old != kept_lines_.end()) {
+        *old = line;
+        return;
+    }
+    kept_lines_[next_kept_] = line;
+    next_kept_ = (next_kept_ + 1) % kept_lines_.size();
+}
+
+std::uint32_t Gekko::kept_instruction() const {
+    const auto code = translate(s_.pc, true, false);
+    if (!code || !(s_.hid0 & kHid0Ice)) return 0;
+    const auto line = std::ranges::find(kept_lines_, *code & ~31u, &KeptLine::at);
+    return line == kept_lines_.end() ? 0 : line->words[(*code & 31u) / 4];
 }
 
 void Gekko::unimplemented(std::uint32_t word) const {
