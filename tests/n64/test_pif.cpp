@@ -30,13 +30,13 @@ Cartridge boot_cart(char region) {
 
 }  // namespace
 
-TEST_CASE("controller status reports a controller with no pak") {
+TEST_CASE("controller status reports a controller with a pak") {
     Pif pif;
     put(pif, {0x01, 0x03, 0x00, 0xFF, 0xFF, 0xFF, 0xFE});
     pif.run_commands();
     CHECK(pif.ram()[3] == 0x05);
     CHECK(pif.ram()[4] == 0x00);
-    CHECK(pif.ram()[5] == 0x02);
+    CHECK(pif.ram()[5] == 0x01);
 }
 
 TEST_CASE("controller read returns buttons and stick") {
@@ -109,6 +109,9 @@ TEST_CASE("HLE boot copies IPL3 to DMEM and starts at 0xA4000040") {
     CHECK(bus.read32(0x04000040) == 0x40414243);
     CHECK(bus.read8(0x04000FFF) == 0xFF);
     CHECK(cpu.gpr(29) == 0xFFFFFFFFA4001FF0ULL);
+    CHECK(cpu.gpr(31) == 0xFFFFFFFFA4001550ULL);  // CIC 6105 games need this and the IPL2's code
+    CHECK(bus.read32(0x04001000) == 0x3C0DBFC0);
+    CHECK(bus.read32(0x0400101C) == 0x3C0BB000);
     CHECK(cpu.cop0().read(Cop0::kStatus) == 0x34000000);
     CHECK(cpu.cop0().read(Cop0::kCause) == 0xB000007C);  // PeterLemon COP0Cause "Initial CAUSE"
     CHECK(cpu.cop0().read(Cop0::kLLAddr) == 0xFFFFFFFF);  // PeterLemon LL_LLD_SC_SCD

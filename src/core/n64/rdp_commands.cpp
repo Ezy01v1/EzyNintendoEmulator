@@ -146,7 +146,7 @@ unsigned Rdp::buffered_draw_words(unsigned op) {
     switch (op) {
         case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
             return command_words(op);
-        case 0x24: return 2;
+        case 0x24: case 0x25: return 2;
         default: return 0;
     }
 }

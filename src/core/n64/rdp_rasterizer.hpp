@@ -23,7 +23,9 @@ protected:
     void draw_triangle(std::span<std::uint8_t> rdram) const;
     void fill_span(unsigned y, unsigned left, unsigned right, std::span<std::uint8_t> rdram) const;
     [[nodiscard]] bool field_matches(unsigned y) const;
-    [[nodiscard]] bool can_write_opaque(bool depth = false) const;
+    [[nodiscard]] bool can_write_opaque() const;
+    [[nodiscard]] std::uint32_t rectangle_depth() const;
+    [[nodiscard]] unsigned rectangle_dz() const;
     [[nodiscard]] unsigned hidden_bits(std::size_t address) const;
     void set_hidden_bits(std::size_t address, unsigned bits) const;
     [[nodiscard]] unsigned memory_coverage(unsigned x, unsigned y, std::span<const std::uint8_t> rdram) const;

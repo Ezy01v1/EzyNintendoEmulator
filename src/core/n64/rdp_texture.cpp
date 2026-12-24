@@ -2,6 +2,7 @@
 #include "n64/rdp_counters.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace ezy::n64 {
 
@@ -27,11 +28,11 @@ unsigned texture_format(std::uint64_t word) {
 
 constexpr unsigned kFormatRgba = 0, kFormatIa = 3, kFormatI = 4;
 
-// Without a TLUT: RGBA16, IA4/IA8/IA16 and I4/I8 (RGBA32 and YUV are not modeled).
+constexpr unsigned kFormatYuv = 1, kSize32 = 3;
+
+// Everything but YUV. With a TLUT any texel is an index, whatever the tile's format says.
 bool supported_texture(std::uint64_t descriptor, bool indexed) {
-    const unsigned size = texture_size(descriptor), format = texture_format(descriptor);
-    if (indexed) return size <= 1 && (format == 0 || format == 2);
-    return (format == kFormatRgba && size == 2) || (format == kFormatIa && size <= 2) || (format == kFormatI && size <= 1);
+    return indexed || texture_format(descriptor) != kFormatYuv;
 }
 
 unsigned image_width(std::uint64_t word) {
@@ -90,10 +91,11 @@ void RdpRasterizer::load_texture(std::uint64_t word, bool block, std::span<const
     tile.bounds = word;  // Loads also latch the tile coordinates.
     const unsigned size = texture_size(texture_.image);
     // CI4 is uploaded in 8- or 16-bit units, then rendered with a 4-bit tile.
-    if ((size != 1 && size != 2) || size != texture_size(tile.descriptor) ||
-        texture_format(tile.descriptor) == 1) return;  // YUV uses a separate layout.
+    if (size == 0 || size != texture_size(tile.descriptor) ||
+        texture_format(tile.descriptor) == kFormatYuv) return;  // YUV uses a separate layout.
     const unsigned bytes_per_texel = 1U << (size - 1);
     const unsigned texels_per_word = kBytesPerWord / bytes_per_texel;
+    const unsigned words_per_unit = size == kSize32 ? 2 : 1;  // source words per TMEM address
 
     const unsigned stride = static_cast<unsigned>(tile.descriptor >> 41) & 0x1FF;
     const unsigned base = static_cast<unsigned>(tile.descriptor >> 32) & 0x1FF;
@@ -104,6 +106,16 @@ void RdpRasterizer::load_texture(std::uint64_t word, bool block, std::span<const
 
     const auto transfer_word = [&](unsigned destination, unsigned source_texel, unsigned row) {
         const unsigned address = image_address + source_texel * bytes_per_texel;
+        if (size == kSize32) {
+            // 32-bit texels are split: red and green in the lower half of TMEM, blue and alpha at
+            // the same place of the upper half. So a source word fills half a TMEM word in each.
+            for (unsigned i = 0; i < 2; ++i) {
+                const unsigned index = (destination * 2 + i) ^ ((row & 1) * 2);
+                texture_.tmem[index & (kTlutBase - 1)] = read_texture_halfword(rdram, address + i * 4);
+                texture_.tmem[(index & (kTlutBase - 1)) | kTlutBase] = read_texture_halfword(rdram, address + i * 4 + 2);
+            }
+            return;
+        }
         for (unsigned i = 0; i < kHalfwordsPerWord; ++i) {
             // Odd rows exchange the two 32-bit halves of each TMEM word.
             const unsigned index = destination * kHalfwordsPerWord + (i ^ ((row & 1) * 2));
@@ -118,7 +130,7 @@ void RdpRasterizer::load_texture(std::uint64_t word, bool block, std::span<const
         const unsigned source = tl * width + sl;
         for (unsigned group = 0; group * texels_per_word < pixels; ++group) {
             const unsigned row = (group * th) >> 11;
-            transfer_word(base + group + row * stride, source + group * texels_per_word, row);
+            transfer_word((base + row * stride) * words_per_unit + group, source + group * texels_per_word, row);
         }
         return;
     }
@@ -129,7 +141,7 @@ void RdpRasterizer::load_texture(std::uint64_t word, bool block, std::span<const
     for (unsigned row = 0; row <= bottom - top; ++row) {
         const unsigned source = (top + row) * width + left;
         for (unsigned group = 0; group * texels_per_word <= right - left; ++group) {
-            transfer_word(base + row * stride + group, source + group * texels_per_word, row);
+            transfer_word((base + row * stride) * words_per_unit + group, source + group * texels_per_word, row);
         }
     }
 }
@@ -169,8 +181,9 @@ std::uint16_t RdpRasterizer::read_texel(const Tile& tile, unsigned s, unsigned t
         return static_cast<std::uint16_t>((texel >> shift) & (size == 0 ? 15U : 255U));
     }
     const unsigned palette = static_cast<unsigned>(tile.descriptor >> 20) & 15;
-    const unsigned entry = size == 0 ? ((palette << 4) | ((texel >> shift) & 15))
-                                     : ((texel >> shift) & 255);
+    const unsigned entry = size == 0   ? ((palette << 4) | ((texel >> shift) & 15))
+                           : size == 1 ? ((texel >> shift) & 255)
+                                       : texel >> 8;  // wider texels index with their top byte
     return texture_.tmem[kTlutBase + entry * kHalfwordsPerWord + bank];
 }
 
@@ -189,13 +202,23 @@ RdpRasterizer::Rgba RdpRasterizer::sample_texture_rgba(const Tile& tile, int s, 
     const unsigned format = indexed ? kFormatRgba : texture_format(tile.descriptor);
     const unsigned size = texture_size(tile.descriptor);
     const auto fetch = [&](int x, int y, unsigned bank) -> Rgba {
+        if (size == kSize32 && !indexed) {
+            const unsigned stride = static_cast<unsigned>(tile.descriptor >> 41) & 0x1FF;
+            const unsigned base = static_cast<unsigned>(tile.descriptor >> 32) & 0x1FF;
+            const unsigned row = static_cast<unsigned>(y);
+            const unsigned index = (((base + row * stride) * kHalfwordsPerWord + static_cast<unsigned>(x)) ^ ((row & 1) * 2)) &
+                                   (kTlutBase - 1);
+            const unsigned rg = texture_.tmem[index], ba = texture_.tmem[index | kTlutBase];
+            return {rg >> 8, rg & 255, ba >> 8, ba & 255};
+        }
         const unsigned texel = read_texel(tile, static_cast<unsigned>(x), static_cast<unsigned>(y), bank);
         if (intensity) return {texel >> 8, texel >> 8, texel >> 8, texel & 255};
-        if (format == kFormatI) {  // intensity doubles as alpha
+        // Intensity doubles as alpha; a small RGBA or CI texel without a TLUT reads the same way.
+        if (!indexed && size <= 1 && format != kFormatIa) {
             const unsigned i = size == 0 ? texel * 17 : texel;
             return {i, i, i, i};
         }
-        if (format == kFormatIa) {
+        if (format != kFormatRgba) {  // and a 16-bit CI or I one, like IA
             if (size == 2) return {texel >> 8, texel >> 8, texel >> 8, texel & 255};
             if (size == 1) {
                 const unsigned i = (texel >> 4) * 17;
@@ -240,11 +263,9 @@ RdpRasterizer::Rgba RdpRasterizer::sample_texture_rgba(const Tile& tile, int s, 
 
 bool RdpRasterizer::can_sample_texture(const Tile& tile, bool allow_lod) const {
     constexpr std::uint64_t texture_lod = 1ULL << 48;
-    constexpr std::uint64_t texture_filter_path = 1ULL << 43;  // TEXEL0 uses sampling instead of color conversion.
     // Callers that pick tiles by LOD pass allow_lod.
     const bool lod = (solid_.modes & texture_lod) != 0;
-    if ((lod && !allow_lod) || !(solid_.modes & texture_filter_path) ||
-        ((solid_.modes >> 44) & 3) == 1) return false;  // Mid-texel flag without quad sampling.
+    if (lod && !allow_lod) return false;
     return supported_texture(tile.descriptor, (solid_.modes & (1ULL << 47)) != 0);
 }
 
@@ -258,7 +279,7 @@ RdpRasterizer::Rgba RdpRasterizer::sample_texel(const Tile& tile, int s, int t) 
 
 void RdpRasterizer::draw_textured_rectangle(std::span<std::uint8_t> rdram) const {
     EZY_RDP_PRIMITIVE(3);
-    if (solid_.modes & kTexturePerspective) return;  // Rectangles do not supply W.
+    // Rectangles do not supply W, so the perspective bit does nothing here.
     const auto header = raster_command_[0], coefficients = raster_command_[1];
     const unsigned base_tile = static_cast<unsigned>(header >> 24) & 7;
     const unsigned texels = texels_read();
@@ -284,13 +305,21 @@ void RdpRasterizer::draw_textured_rectangle(std::span<std::uint8_t> rdram) const
     const int s0 = static_cast<std::int16_t>(coefficients >> 48), t0 = static_cast<std::int16_t>(coefficients >> 32);
     const int ds = static_cast<std::int16_t>(coefficients >> 16), dt = static_cast<std::int16_t>(coefficients);
     const bool antialias = (solid_.modes & (1U << 3)) != 0;
+    const bool use_depth = (solid_.modes & ((1U << 4) | (1U << 5))) != 0;
+    const std::uint32_t z = rectangle_depth();
+    const unsigned dz = rectangle_dz();
+    // A flipped rectangle steps T along each row and S down the screen.
+    const bool flip = ((header >> 56) & 63) == 0x25;
+    const auto along = [&](int quarters) {
+        return flip ? std::pair{0, (quarters * dt) >> 7} : std::pair{(quarters * ds) >> 7, 0};
+    };
     const auto covers_x = [left, right](unsigned sample) { return left <= sample && sample < right; };
 
     for (unsigned y = top >> 2; 4 * y < bottom; ++y) {
         if (!field_matches(y)) continue;
         reseed_noise(y);
         const int dy = static_cast<int>(y - (y0 >> 2));
-        const int t = t0 + ((dy * dt) >> 5);
+        const int row_s = s0 + (flip ? (dy * ds) >> 5 : 0), row_t = t0 + (flip ? 0 : (dy * dt) >> 5);
         for (unsigned x = left >> 2; 4 * x < right; ++x) {
             if (!antialias && (4 * y < top || !covers_x(4 * x))) continue;
             unsigned coverage = 0;
@@ -300,20 +329,25 @@ void RdpRasterizer::draw_textured_rectangle(std::span<std::uint8_t> rdram) const
                 coverage += covers_x(sample + 2);
             }
             if (coverage == 0) continue;
+            if (use_depth && !depth_test(x, y, z, dz, coverage, rdram)) continue;
 
             // Texture coordinates keep the original rectangle origin after scissoring.
             const int dx_quarters = static_cast<int>(4 * x) - static_cast<int>(x0);
-            const int s = s0 + ((dx_quarters * ds) >> 7);
+            const auto [step_s, step_t] = along(dx_quarters);
+            const int s = row_s + step_s, t = row_t + step_t;
             // Rectangles carry no shade coefficients, so shade inputs read as zero.
             const Rgba texel0 = (texels & 1) ? sample_texel(tile, s, t) : Rgba{};
             const Rgba texel1 = (texels & 2) ? sample_texel(next_tile, s, t) : Rgba{};
             // Two-cycle mode's cycle 1 TEXEL1 is the next pixel's TEXEL0.
             Rgba next_texel0{};
             if (cycle_type_ == 1 && (texels & 1)) {
-                next_texel0 = sample_texel(tile, s0 + (((dx_quarters + 4) * ds) >> 7), t);
+                const auto [next_s, next_t] = along(dx_quarters + 4);
+                next_texel0 = sample_texel(tile, row_s + next_s, row_t + next_t);
             }
-            write_opaque_pixel(x, y, combine(texel0, texel1, Rgba{}, level.fraction, &next_texel0), Rgba{}, coverage,
-                               rdram);
+            if (write_opaque_pixel(x, y, combine(texel0, texel1, Rgba{}, level.fraction, &next_texel0), Rgba{}, coverage,
+                                   rdram) && use_depth) {
+                write_depth(x, y, z, dz, rdram);
+            }
         }
     }
 }
@@ -325,8 +359,7 @@ void RdpRasterizer::copy_rectangle(std::span<std::uint8_t> rdram) const {
     // COPY writes raw 16-bit TMEM entries: RGBA16 or palette entries, not I/IA texels.
     const bool copyable = indexed ? supported_texture(tile.descriptor, true)
                                   : texture_format(tile.descriptor) == kFormatRgba && texture_size(tile.descriptor) == 2;
-    if (pixel_size_ != 2 || solid_.format != 0 || color_width_ == 0 || !copyable ||
-        (solid_.modes & kTexturePerspective)) return;
+    if (pixel_size_ != 2 || solid_.format != 0 || color_width_ == 0 || !copyable) return;
 
     const unsigned x0 = field12(header, 12), y0 = field12(header, 0);
     const unsigned x1 = field12(header, 44), y1 = field12(header, 32) | 3U;

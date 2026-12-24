@@ -64,7 +64,7 @@ struct RdpMemoryState {
         const unsigned op = static_cast<unsigned>(packet.words[0] >> 56) & 63;
         if (op == 0x30 || op == 0x33 || op == 0x34) return load_access(packet.words[0], op);
         RdpAccess result;
-        if (!((op >= 0x08 && op <= 0x0F) || op == 0x24 || op == 0x36)) return result;
+        if (!((op >= 0x08 && op <= 0x0F) || op == 0x24 || op == 0x25 || op == 0x36)) return result;
         const auto right = static_cast<unsigned>(scissor >> 12) & 0xFFF;
         const auto bottom = (static_cast<unsigned>(scissor) & 0xFFF) + 3;
         // COPY and fill triangles include the integer right edge, unlike the
