@@ -1913,3 +1913,9 @@ de Mario Kart y Sunshine.
   que aquí está vacío (PC 0x81300598). El usuario lo confirmó: salió del juego.
   Hay que cargar el apploader del disco y repetir el arranque. Referencias en
   el DOL: 0x800FF3E4 y 0x800FA6D0.
+- **Opciones rápidas por defecto en GameCube** (lo pidió el usuario): basta
+  `ezyemu juego.iso`. Equivale a `--cpu-jit --gc-dual-core --gc-idle-skip
+  --gc-anisotropic --gc-async-copies --gc-scale 3`; cada una se apaga con su
+  `--no-…`. En N64, `--cpu-jit` sigue apagado. Si el PC no admite una, avisa y
+  sigue sin ella. El runner no cambia: allí hay que nombrarlas. El vídeo de
+  introducción de Mario Kart va al 80 % en ventana (la carrera, al 100 %).
