@@ -1939,3 +1939,10 @@ de Mario Kart y Sunshine.
 - **Pendiente, diseño de la interfaz:** el usuario quiere una pantalla de inicio
   con biblioteca y elección de consola, diseñada en Stitch y en un worktree
   aparte. La sesión espera a que confíe en el repositorio en la app.
+- **Pendiente, Mario Sunshine va lento en Ciudad Delfino** (lo vio el usuario el
+  2026-12-23, en ventana, con las opciones por defecto): bajón grande de
+  velocidad al llegar a la ciudad. Pidió dejarlo para luego. Sin medir aún:
+  empezar por reproducirlo con el runner y ver qué lo frena. En esa partida
+  el juego leyó los contadores de píxeles del PE (0x18–0x2E) y el EFB desde
+  la CPU, que siguen sin modelar; no se sabe si tiene relación.
+- Mejoras aplazadas por el usuario ese día: esas dos funciones gráficas.
