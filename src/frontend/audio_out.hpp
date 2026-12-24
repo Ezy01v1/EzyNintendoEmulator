@@ -69,6 +69,11 @@ public:
         speed_ = 1.0;
     }
 
+    // Volume, 0 to 1.
+    void set_gain(float gain) {
+        if (stream_) SDL_SetAudioStreamGain(stream_, gain);
+    }
+
     // The emulator's speed as last measured (1 = real time), for display or debugging.
     [[nodiscard]] double speed() const { return speed_; }
 

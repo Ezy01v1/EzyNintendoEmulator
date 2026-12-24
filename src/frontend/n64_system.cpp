@@ -273,9 +273,16 @@ void N64System::handle_gamepad_axis(SDL_GamepadAxis axis, std::int16_t value) {
     update_controller();
 }
 
+void N64System::release_input() {
+    buttons_ = pad_buttons_ = pad_axis_buttons_ = 0;
+    stick_keys_ = 0;
+    pad_x_ = pad_y_ = 0;
+    update_controller();
+}
+
 void N64System::handle_key(SDL_Scancode scancode, bool pressed) {
-    if (pressed && scancode == SDL_SCANCODE_F2) save_state();
-    if (pressed && scancode == SDL_SCANCODE_F4) load_state();
+    if (pressed && scancode == SDL_SCANCODE_F2 && !rom_path_.empty()) save_state_to(state_path(rom_path_));
+    if (pressed && scancode == SDL_SCANCODE_F4 && !rom_path_.empty()) load_state_from(state_path(rom_path_));
     for (const auto& [key, bit] : kKeymap) {
         if (key == scancode) buttons_ = static_cast<std::uint16_t>(pressed ? buttons_ | bit : buttons_ & ~bit);
     }
@@ -333,27 +340,26 @@ void N64System::render_raw(std::span<std::uint32_t> argb_pixels) const {
     }
 }
 
-void N64System::save_state() {
-    if (rom_path_.empty()) return;
-    const std::filesystem::path path = state_path(rom_path_);
-    if (write_file_atomically(path, n64_->save_state())) std::cerr << "Saved state to " << path.string() << "\n";
+bool N64System::save_state_to(const std::filesystem::path& path) {
+    if (!write_file_atomically(path, n64_->save_state())) return false;
+    std::cerr << "Saved state to " << path.string() << "\n";
+    return true;
 }
 
-void N64System::load_state() {
-    if (rom_path_.empty()) return;
-    const std::filesystem::path path = state_path(rom_path_);
+bool N64System::load_state_from(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
     if (!file) {
         std::cerr << "No save state at " << path.string() << "\n";
-        return;
+        return false;
     }
     const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>(file), {});
     if (!n64_->load_state(data)) {
         std::cerr << path.string() << " is not a save state of this game and version; ignoring it\n";
-        return;
+        return false;
     }
     update_controller();  // the buttons held now, not the ones in the state
     std::cerr << "Loaded state from " << path.string() << "\n";
+    return true;
 }
 
 void N64System::draw_debug_windows() {

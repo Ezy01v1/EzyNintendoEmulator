@@ -39,6 +39,10 @@ public:
     void handle_key(SDL_Scancode scancode, bool pressed) override;
     void handle_gamepad_button(SDL_GamepadButton button, bool pressed) override;
     void handle_gamepad_axis(SDL_GamepadAxis axis, std::int16_t value) override;
+    void release_input() override;
+    [[nodiscard]] bool supports_states() const override { return true; }
+    bool save_state_to(const std::filesystem::path& path) override;
+    bool load_state_from(const std::filesystem::path& path) override;
     void render(std::span<std::uint32_t> argb_pixels) const override;
     [[nodiscard]] bool sound_active() const override { return false; }
     [[nodiscard]] int audio_sample_rate() const override { return kAudioRate; }
@@ -58,8 +62,6 @@ private:
     void update_controller();
     // Moves the AI's samples to audio_, resampled from the AI rate to kAudioRate.
     void collect_audio();
-    void save_state();
-    void load_state();
     [[nodiscard]] std::filesystem::path eeprom_path() const;
     void load_eeprom();
     void flush_eeprom();  // writes the .eep if the game wrote the EEPROM since the last write

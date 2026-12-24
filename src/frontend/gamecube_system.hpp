@@ -50,6 +50,7 @@ public:
     void handle_key(SDL_Scancode scancode, bool pressed) override;
     void handle_gamepad_button(SDL_GamepadButton button, bool pressed) override;
     void handle_gamepad_axis(SDL_GamepadAxis axis, std::int16_t value) override;
+    void release_input() override;
     void render(std::span<std::uint32_t> argb_pixels) const override;
     [[nodiscard]] gc::Image native_image() const { return gc_->xfb(); }
     [[nodiscard]] gc::GameCube& machine() { return *gc_; }  // until the next reset
