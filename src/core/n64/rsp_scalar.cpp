@@ -6,10 +6,12 @@ namespace ezy::n64 {
 
 namespace {
 
-// Extra CPU cycles (approximate) of MFC0 from the semaphore, which stalls the pipeline until
-// the value is there. The CIC 6105's IPL3 counts on it: its RSP code gives up waiting for the
-// CPU after two million reads, longer than the CPU takes to load the game.
-std::uint64_t read_stall(std::uint32_t word) { return (word & 0xFFE0FFFF) == 0x40003800 ? 9 : 0; }
+// MFC0 from the semaphore stalls the pipeline three RSP cycles until the value is there: with
+// its own, four, which are six of the CPU and leave the step parity as it was. The CIC 6105's IPL3
+// counts on it: its RSP code counts reads down from two million while the CPU loads the game,
+// and Ocarina of Time later checks that count and spoils its own memory if it is not a console's.
+bool stalls(std::uint32_t word) { return (word & 0xFFE0FFFF) == 0x40003800; }
+constexpr std::uint64_t kStalledCycles = 6;
 
 }  // namespace
 
@@ -28,8 +30,9 @@ void RspRegs::step(Mi& mi, Rdp& rdp, Scheduler& scheduler, std::uint64_t when) {
 
     if (sp_status_ & kSingleStep) sp_status_ |= kHalt;
     if (!(sp_status_ & kHalt)) {
-        scheduler.schedule(EventType::RspStep, when + (short_step_ ? 1 : 2) + read_stall(word));
-        short_step_ = !short_step_;
+        const bool stalled = stalls(word);
+        scheduler.schedule(EventType::RspStep, when + (stalled ? kStalledCycles : short_step_ ? 1 : 2));
+        if (!stalled) short_step_ = !short_step_;
     }
 }
 
@@ -85,8 +88,9 @@ std::optional<std::uint64_t> RspRegs::run(Mi& mi, Rdp& rdp, Scheduler& scheduler
 
         if (sp_status_ & kSingleStep) sp_status_ |= kHalt;
         if (sp_status_ & kHalt) return stop_on_line && mi.line() ? std::optional{when} : std::nullopt;
-        const std::uint64_t next = when + (short_step_ ? 1 : 2) + read_stall(word);
-        short_step_ = !short_step_;
+        const bool stalled = stalls(word);
+        const std::uint64_t next = when + (stalled ? kStalledCycles : short_step_ ? 1 : 2);
+        if (!stalled) short_step_ = !short_step_;
         if (stop_on_line && mi.line()) {
             scheduler.schedule(EventType::RspStep, next);
             return when;
