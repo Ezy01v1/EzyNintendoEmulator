@@ -82,6 +82,11 @@ std::string clean_title(std::string_view stem) {
     if (out.empty()) return std::string(stem);  // nothing but tags
     // File names cannot have a colon; " - " stands for it.
     if (const auto dash = out.find(" - "); dash != std::string::npos && dash > 0) out.replace(dash, 3, ": ");
+    // "Legend of Zelda, The: Ocarina of Time", as lists sort it.
+    if (const auto the = out.find(", The"); the != std::string::npos && (the + 5 == out.size() || out[the + 5] == ':')) {
+        out.erase(the, 5);
+        out.insert(0, "The ");
+    }
     return out;
 }
 

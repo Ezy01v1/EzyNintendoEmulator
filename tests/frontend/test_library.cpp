@@ -41,6 +41,8 @@ TEST_CASE("titles lose the tags of the file name") {
     CHECK(clean_title("Super Mario Sunshine (USA).nkit") == "Super Mario Sunshine");
     CHECK(clean_title("Mario Kart - Double Dash!! (USA).nkit") == "Mario Kart: Double Dash!!");
     CHECK(clean_title("Pokemon - Silver Version (USA, Europe) (SGB Enhanced) (GB Compatible)") == "Pokemon: Silver Version");
+    CHECK(clean_title("Legend of Zelda, The - Ocarina of Time (USA)") == "The Legend of Zelda: Ocarina of Time");
+    CHECK(clean_title("Mask, The (USA)") == "The Mask");
     CHECK(clean_title("Tetris [!]") == "Tetris");
     CHECK(clean_title("(USA)") == "(USA)");
     CHECK(clean_title("Spider-Man") == "Spider-Man");
