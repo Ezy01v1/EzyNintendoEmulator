@@ -1946,3 +1946,23 @@ de Mario Kart y Sunshine.
   el juego leyó los contadores de píxeles del PE (0x18–0x2E) y el EFB desde
   la CPU, que siguen sin modelar; no se sabe si tiene relación.
 - Mejoras aplazadas por el usuario ese día: esas dos funciones gráficas.
+- **Dave Mirra BMX 2:** el usuario dice que iba bien de velocidad. No guardó
+  partida ni dijo si salió al menú. Al arrancar iba al 76–83 % en ventana.
+- **Pendiente, Spider-Man 2** (lento en la ciudad) y detalles gráficos de los
+  cuatro juegos de GameCube. El usuario los deja para luego.
+
+#### Juegos de prueba propuestos al usuario (2026-12-23)
+
+Los consigue él; discos de GameCube en versión USA. En negrita, por dónde empezar.
+
+- **GameCube:** **Wind Waker**, **Super Smash Bros. Melee**, **Luigi's Mansion**,
+  Metroid Prime, Twilight Princess, F-Zero GX, Resident Evil 4, Animal
+  Crossing, Paper Mario: The Thousand-Year Door, Sonic Adventure 2: Battle.
+- **GBA:** **Pokémon Emerald**, **The Minish Cap**, **Mario Kart: Super
+  Circuit**, Metroid Fusion, Golden Sun, Super Mario Advance 4, Castlevania:
+  Aria of Sorrow, Advance Wars, Kirby: Nightmare in Dream Land, V-Rally 3.
+- **N64:** **Super Mario 64**, **Star Fox 64**, **Ocarina of Time**, GoldenEye
+  007, Banjo-Kazooie, F-Zero X, Super Smash Bros., Paper Mario, Donkey Kong
+  64, Wave Race 64.
+- Límites que ya se conocen en N64: solo se guarda EEPROM de 4 Kbit y Controller
+  Pak; faltan SRAM, FlashRAM y EEPROM de 16 Kbit, y las texturas RGBA32 y YUV.
