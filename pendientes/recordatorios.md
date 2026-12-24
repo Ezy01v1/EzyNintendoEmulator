@@ -1908,11 +1908,14 @@ de Mario Kart y Sunshine.
 - Sin hacer: el filtro FIR variable y los filtros por campo de Twilight
   Princess. Wind Waker, Twilight Princess, Pikmin y Luigi's Mansion solo
   tienen pruebas unitarias.
-- **Pendiente, Dave Mirra se detiene al salir al menú:** el juego se reinicia
-  a sí mismo («BMX_REBOOT : Warm boot») y salta al apploader en 0x81300000,
-  que aquí está vacío (PC 0x81300598). El usuario lo confirmó: salió del juego.
-  Hay que cargar el apploader del disco y repetir el arranque. Referencias en
-  el DOL: 0x800FF3E4 y 0x800FA6D0.
+- **Un juego puede reiniciarse a sí mismo** (Dave Mirra al elegir «Exit to
+  main menu»). Lee del disco el final del apploader, lo ejecuta en 0x81300000
+  y este borra su propia memoria con `dcbz` antes de saltar al juego: en la
+  consola el bucle sigue en la caché de instrucciones. `Gekko::
+  keep_fetched_line` guarda las líneas cercanas al PC que se borran así, y una
+  instrucción de ceros se busca ahí. Con las mismas pulsaciones, antes paraba
+  en 0x81300598; ahora vuelve al menú y entra otra vez al parque
+  (`phase10/quit.sh`).
 - **Opciones rápidas por defecto en GameCube** (lo pidió el usuario): basta
   `ezyemu juego.iso`. Equivale a `--cpu-jit --gc-dual-core --gc-idle-skip
   --gc-anisotropic --gc-async-copies --gc-scale 3`; cada una se apaga con su
