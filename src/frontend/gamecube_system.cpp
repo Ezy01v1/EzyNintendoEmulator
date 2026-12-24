@@ -13,6 +13,8 @@
 #include "gc/gx/backend.hpp"
 #include "gc/gx_d3d11/d3d11_backend.hpp"
 #include "gc/pi.hpp"
+#include "gc/gx/deferred_copies.hpp"
+#include "gc/gekko/gekko_jit.hpp"
 
 namespace ezy::frontend {
 
@@ -96,6 +98,16 @@ std::unique_ptr<gc::gx::Backend> make_gx_backend(bool anisotropic, const std::fi
 std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::path& disc, bool cpu_jit,
                                                        bool idle_skip, bool threaded_gx, bool anisotropic,
                                                        bool async_copies, const std::filesystem::path& shader_cache, int scale) {
+    // On by default: where one is missing, the game still runs, slower.
+    if (cpu_jit && !gc::GekkoJit::available()) {
+        std::cerr << "Warning: the GameCube CPU JIT is unavailable in this build; interpreting.\n";
+        cpu_jit = false;
+    }
+    if (async_copies && !gc::gx::DeferredCopies::available()) {
+        std::cerr << "Warning: asynchronous GameCube EFB copies are unavailable on this system; drawing at 1x.\n";
+        async_copies = false;
+        scale = 1;
+    }
     std::unique_ptr<gc::GameCube> machine;
     try {
         machine = gc::GameCube::create(disc, make_gx_backend(anisotropic, shader_cache, scale));
@@ -107,17 +119,11 @@ std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::pa
         return nullptr;
     }
     if (!machine) return nullptr;
-    if (cpu_jit && !machine->set_cpu_jit(true)) {
-        std::cerr << "The experimental GameCube CPU JIT is unavailable in this build.\n";
-        return nullptr;
-    }
+    machine->set_cpu_jit(cpu_jit);
     machine->set_tolerant(true);
     machine->set_idle_skip(idle_skip);
     machine->set_threaded_gx(threaded_gx);
-    if (async_copies && !machine->set_deferred_copies(true)) {
-        std::cerr << "Asynchronous GameCube EFB copies are unavailable on this system.\n";
-        return nullptr;
-    }
+    machine->set_deferred_copies(async_copies);
     return std::unique_ptr<GameCubeSystem>(new GameCubeSystem(disc, std::move(machine), cpu_jit, idle_skip, threaded_gx, anisotropic,
                                                                     async_copies, shader_cache, scale));
 }

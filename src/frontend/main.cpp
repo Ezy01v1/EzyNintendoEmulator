@@ -63,12 +63,12 @@ std::filesystem::path shader_cache_path(const std::string& option) {
 struct Options {
     ezy::frontend::GameBoySettings gb;
     bool n64_gfx_hle = false;
-    bool cpu_jit = false;
+    std::optional<bool> cpu_jit;  // unless chosen, only for the GameCube
     bool gc_idle_skip = true;
-    bool threaded_gx = false;
-    bool async_copies = false;
-    bool gc_anisotropic = false;
-    int gc_scale = 1;
+    bool threaded_gx = true;
+    bool async_copies = true;
+    bool gc_anisotropic = true;
+    std::optional<int> gc_scale;  // unless chosen, 3 with async_copies, which it needs, and 1 without
     unsigned warmup = 0, benchmark = 0;
     std::string gc_field_log;
     std::string gc_shader_cache;  // empty: the user's folder; "off": none
@@ -77,7 +77,8 @@ struct Options {
 };
 
 // Options after the ROM path. Game Boy: --model auto|dmg|cgb, --boot-rom <file>,
-// --no-color-correction. N64: --gfx-hle, --vi-raw. N64/GameCube: --cpu-jit. GameCube: --[no-]gc-idle-skip.
+// --no-color-correction. N64: --gfx-hle, --vi-raw. N64/GameCube: --[no-]cpu-jit. GameCube: the --gc
+// ones, whose fast paths are on by default, each with a --no-gc to turn it off.
 std::optional<Options> parse_options(int argc, char* argv[]) {
     Options options;
     auto& settings = options.gb;
@@ -85,8 +86,8 @@ std::optional<Options> parse_options(int argc, char* argv[]) {
         const std::string arg = argv[i];
         if (arg == "--gfx-hle") {
             options.n64_gfx_hle = true;
-        } else if (arg == "--cpu-jit") {
-            options.cpu_jit = true;
+        } else if (arg == "--cpu-jit" || arg == "--no-cpu-jit") {
+            options.cpu_jit = arg == "--cpu-jit";
         } else if (arg == "--gc-shader-cache" && i + 1 < argc) {
             options.gc_shader_cache = argv[++i];
         } else if (arg == "--gc-field-log" && i + 1 < argc) {
@@ -101,8 +102,8 @@ std::optional<Options> parse_options(int argc, char* argv[]) {
                 std::cerr << "Expected --gc-benchmark <warmup fields> <measured fields>\n";
                 return std::nullopt;
             }
-        } else if (arg == "--gc-anisotropic") {
-            options.gc_anisotropic = true;
+        } else if (arg == "--gc-anisotropic" || arg == "--no-gc-anisotropic") {
+            options.gc_anisotropic = arg == "--gc-anisotropic";
         } else if (arg == "--gc-scale" && i + 1 < argc) {
             const std::string scale = argv[++i];
             if (scale.size() != 1 || scale[0] < '1' || scale[0] > '4') {
@@ -110,16 +111,12 @@ std::optional<Options> parse_options(int argc, char* argv[]) {
                 return std::nullopt;
             }
             options.gc_scale = scale[0] - '0';
-            // The larger picture never goes through the console's memory.
-            if (options.gc_scale > 1) options.async_copies = true;
-        } else if (arg == "--gc-async-copies") {
-            options.async_copies = true;
-        } else if (arg == "--gc-dual-core") {
-            options.threaded_gx = true;
-        } else if (arg == "--gc-idle-skip") {
-            options.gc_idle_skip = true;
-        } else if (arg == "--no-gc-idle-skip") {
-            options.gc_idle_skip = false;
+        } else if (arg == "--gc-async-copies" || arg == "--no-gc-async-copies") {
+            options.async_copies = arg == "--gc-async-copies";
+        } else if (arg == "--gc-dual-core" || arg == "--no-gc-dual-core") {
+            options.threaded_gx = arg == "--gc-dual-core";
+        } else if (arg == "--gc-idle-skip" || arg == "--no-gc-idle-skip") {
+            options.gc_idle_skip = arg == "--gc-idle-skip";
         } else if (arg == "--full-screen") {
             options.full_screen = true;
         } else if (arg == "--vi-raw") {
@@ -149,6 +146,9 @@ std::optional<Options> parse_options(int argc, char* argv[]) {
             return std::nullopt;
         }
     }
+    // The larger picture never goes through the console's memory.
+    if (options.gc_scale.value_or(1) > 1) options.async_copies = true;
+    if (!options.gc_scale) options.gc_scale = options.async_copies ? 3 : 1;
     return options;
 }
 
@@ -170,7 +170,7 @@ std::unique_ptr<System> create_system(const char* path, std::span<const std::uin
     }
     if (ext == ".z64" || ext == ".v64" || ext == ".n64") {
         return ezy::frontend::N64System::create(rom, std::filesystem::path(path), options.n64_gfx_hle,
-                                                 options.cpu_jit, options.n64_vi_raw);
+                                                 options.cpu_jit.value_or(false), options.n64_vi_raw);
     }
     if (ext == ".gb" || ext == ".gbc") {
         return ezy::frontend::GameBoySystem::create(rom, std::filesystem::path(path).replace_extension(".sav"),
@@ -204,12 +204,13 @@ int main(int argc, char* argv[]) {
                      "  --boot-rom <file>       run a real CGB boot ROM dump (2304 bytes)\n"
                      "  --no-color-correction   show raw CGB colours\n"
                      "  --gfx-hle               N64: run F3DEX 0.95 graphics in C++ (experimental)\n"
-                     "  --cpu-jit               N64/GameCube: enable the experimental CPU JIT\n"
-                     "  --gc-anisotropic         GameCube: use 8x anisotropic filtering on linear textures\n"
-                     "  --gc-async-copies        GameCube: keep EFB copies on the GPU until the game reads them (experimental)\n"
-                     "  --gc-scale N             GameCube: draw with N times (1 to 4) the console's resolution, best 3;\n"
-                     "                          includes --gc-async-copies\n"
-                     "  --gc-dual-core           GameCube: run the graphics commands, vertices and drawing on their own threads\n"
+                     "  --[no-]cpu-jit          N64/GameCube: translate the CPU's code (default: GameCube only)\n"
+                     "  --[no-]gc-anisotropic   GameCube: use 8x anisotropic filtering on linear textures (default on)\n"
+                     "  --[no-]gc-async-copies  GameCube: keep EFB copies on the GPU until the game reads them (default on)\n"
+                     "  --gc-scale N            GameCube: draw with N times (1 to 4) the console's resolution (default 3);\n"
+                     "                          more than 1 includes --gc-async-copies\n"
+                     "  --[no-]gc-dual-core     GameCube: run the graphics commands, vertices and drawing on their own\n"
+                     "                          threads (default on)\n"
                      "  --gc-benchmark N M       GameCube: time M field presentations after N warmup fields, then exit\n"
                      "  --gc-shader-cache <file|off>  GameCube: where compiled shaders are kept between runs\n"
                      "                          (default: gc-shaders.bin in the user's ezyemu folder)\n"
@@ -235,8 +236,8 @@ int main(int argc, char* argv[]) {
     }
     if (gamecube) {
         if (options->threaded_gx) ezy::frontend::raise_process_priority();
-        system = ezy::frontend::GameCubeSystem::create(argv[1], options->cpu_jit, options->gc_idle_skip, options->threaded_gx,
-                                                        options->gc_anisotropic, options->async_copies, shader_cache_path(options->gc_shader_cache), options->gc_scale);
+        system = ezy::frontend::GameCubeSystem::create(argv[1], options->cpu_jit.value_or(true), options->gc_idle_skip, options->threaded_gx,
+                                                        options->gc_anisotropic, options->async_copies, shader_cache_path(options->gc_shader_cache), *options->gc_scale);
     } else if (const auto rom = read_file(argv[1])) {
         system = create_system(argv[1], *rom, std::move(*options));
     }
