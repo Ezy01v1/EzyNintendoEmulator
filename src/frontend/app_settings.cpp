@@ -41,6 +41,15 @@ std::string_view function_name(Console console, PadButton target) {
     }
 }
 
+// The compiler's "Dec 24 2026" as "24/12/2026".
+std::string build_date() {
+    constexpr std::string_view kDate = __DATE__, kMonths = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    const std::size_t month = kMonths.find(kDate.substr(0, 3)) / 3 + 1;
+    std::string day(kDate.substr(4, 2));
+    if (day.front() == ' ') day.erase(0, 1);
+    return day + '/' + std::to_string(month) + '/' + std::string(kDate.substr(7));
+}
+
 bool is_image(const std::filesystem::path& path) {
     const std::string extension = fold(to_utf8(path.extension()));
     return extension == ".png" || extension == ".jpg" || extension == ".jpeg" || extension == ".bmp";
@@ -169,7 +178,7 @@ std::vector<App::Row> App::rows() {
             break;
         case 3: {
             const auto console = static_cast<Console>(pad_console_);
-            out.push_back({.label = "Consola", .help = "Cada consola tiene sus propios botones", .kind = Kind::Choice,
+            out.push_back({.label = "Consola", .help = "Izquierda: su bot\xC3\xB3n. Derecha: el de tu mando", .kind = Kind::Choice,
                            .change = [this](int by) {
                                pad_console_ = by == 0 ? (pad_console_ + 1) % 4 : std::clamp(pad_console_ + by, 0, 3);
                            },
@@ -201,7 +210,7 @@ std::vector<App::Row> App::rows() {
             toggle("Mostrar velocidad", "Un porcentaje en la esquina mientras juegas; 100 % es la velocidad real", &Settings::show_speed);
             toggle("Abrir en pantalla completa", "Al abrir EzyNintendo", &Settings::full_screen);
             out.push_back({.label = "Acerca de EzyNintendo", .help = "Emulador de GB, GBC, GBA, N64 y GameCube", .kind = Kind::Info,
-                           .enabled = false, .text = __DATE__});
+                           .enabled = false, .text = build_date()});
             break;
     }
     return out;

@@ -237,41 +237,48 @@ void Ui::cover(const Game& game, const std::filesystem::path& path, const Box& b
     // Always the same drawing for the same game.
     std::uint32_t seed = 2166136261U;
     for (const char c : game.title) seed = (seed ^ static_cast<unsigned char>(c)) * 16777619U;
-    seed ^= seed >> 15;
-    const ImU32 light = mix(accent, IM_COL32_WHITE, 0.45F), deep = mix(dark, accent, 0.45F);
-    const float s = b.w, x = b.x, y = b.y;
-    const auto p = [&](float px, float py) { return ImVec2{x + px * s, y + py * b.h}; };
+    seed = (seed ^ seed >> 16) * 0x45D9F3BU;
+    seed ^= seed >> 16;
+    // Six drawings, each also mirrored and with its two colours exchanged.
+    const bool mirrored = (seed >> 8 & 1) != 0, exchanged = (seed >> 9 & 1) != 0;
+    const ImU32 pale = mix(accent, IM_COL32_WHITE, 0.45F), deep = mix(dark, accent, 0.45F);
+    const ImU32 main = exchanged ? pale : accent, light = exchanged ? accent : pale;
+    const auto p = [&](float px, float py) { return ImVec2{b.x + (mirrored ? 1 - px : px) * b.w, b.y + py * b.h}; };
+    const auto dot = [&](float px, float py, float r, ImU32 color) { circle(p(px, py).x, p(px, py).y, r * b.w, color); };
+    const auto bar = [&](float px, float py, float w, float h, ImU32 color) {
+        fill({p(mirrored ? px + w : px, py).x, b.y + py * b.h, w * b.w, h * b.h}, color);
+    };
     clip(b);
     switch (seed % 6) {
         case 0:
-            circle(x + s * 0.66F, y + b.h * 0.36F, s * 0.25F, accent);
-            circle(x + s * 0.66F, y + b.h * 0.36F, s * 0.11F, colors::kCream);
+            dot(0.66F, 0.36F, 0.25F, main);
+            dot(0.66F, 0.36F, 0.11F, colors::kCream);
             triangle(p(0, 0.55F), p(0, 1), p(0.62F, 1), light);
             break;
         case 1:
-            fill({x, y + b.h * 0.16F, s, b.h * 0.17F}, accent);
-            fill({x, y + b.h * 0.42F, s, b.h * 0.17F}, light);
-            circle(x + s * 0.74F, y + b.h * 0.76F, s * 0.16F, colors::kCream);
+            bar(0, 0.16F, 1, 0.17F, main);
+            bar(0, 0.42F, 1, 0.17F, light);
+            dot(0.74F, 0.76F, 0.16F, colors::kCream);
             break;
         case 2:
-            quad(p(0.12F, 1), p(0.62F, 0), p(1, 0), p(0.5F, 1), accent);
-            circle(x + s * 0.72F, y + b.h * 0.72F, s * 0.17F, colors::kCream);
-            circle(x + s * 0.72F, y + b.h * 0.72F, s * 0.07F, dark);
+            quad(p(0.12F, 1), p(0.62F, 0), p(1, 0), p(0.5F, 1), main);
+            dot(0.72F, 0.72F, 0.17F, colors::kCream);
+            dot(0.72F, 0.72F, 0.07F, dark);
             break;
         case 3:
-            quad(p(0, 0.72F), p(0, 0.94F), p(1, 0.34F), p(1, 0.12F), accent);
-            ring(x + s * 0.31F, y + b.h * 0.3F, s * 0.13F, colors::kCream, s * 0.07F);
-            fill({x + s * 0.62F, y + b.h * 0.72F, s * 0.26F, b.h * 0.07F}, light);
+            quad(p(0, 0.72F), p(0, 0.94F), p(1, 0.34F), p(1, 0.12F), main);
+            ring(p(0.31F, 0).x, p(0, 0.3F).y, b.w * 0.13F, colors::kCream, b.w * 0.07F);
+            bar(0.62F, 0.72F, 0.26F, 0.07F, light);
             break;
         case 4:
-            triangle(p(0, 0), p(1, 0), p(1, 0.78F), accent);
-            circle(x + s * 0.34F, y + b.h * 0.66F, s * 0.21F, light);
-            circle(x + s * 0.34F, y + b.h * 0.66F, s * 0.09F, dark);
+            triangle(p(0, 0), p(1, 0), p(1, 0.78F), main);
+            dot(0.34F, 0.66F, 0.21F, light);
+            dot(0.34F, 0.66F, 0.09F, dark);
             break;
         default:
-            quad(p(0, 0), p(0.52F, 0), p(0.36F, 1), p(0, 1), accent);
-            fill({x + s * 0.6F, y + b.h * 0.2F, s * 0.24F, b.h * 0.6F}, deep);
-            fill({x, y + b.h * 0.47F, s, b.h * 0.05F}, colors::kCream);
+            quad(p(0, 0), p(0.52F, 0), p(0.36F, 1), p(0, 1), main);
+            bar(0.6F, 0.2F, 0.24F, 0.6F, deep);
+            bar(0, 0.47F, 1, 0.05F, colors::kCream);
             break;
     }
     unclip();
