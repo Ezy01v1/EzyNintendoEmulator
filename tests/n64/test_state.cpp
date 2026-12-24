@@ -2606,3 +2606,33 @@ TEST_CASE("RDP draws into 8-bit color images, and rectangles with depth modes") 
     CHECK(bus.read16(depth) != 0xFFFC);
     CHECK(bus.read16(depth + 8) == 0);
 }
+
+TEST_CASE("RDP finishes the list it is reading before it starts the next one") {
+    const auto n64 = N64::create(counting_rom("RDP TWO LISTS"));
+    REQUIRE(n64);
+    auto& bus = n64->bus();
+    constexpr std::uint32_t framebuffer = 0x4000, first = 0x1800, second = 0x1000;  // a FIFO that wrapped around
+    const std::array<std::uint64_t, 4> setup{0x3F18000300000000ULL | framebuffer, rdp_rectangle(0x2D, 0, 0, 4, 1), kFillMode,
+                                             0x3700000012345678ULL};
+    for (std::uint32_t i = 0; i < setup.size(); ++i) bus.write64(first + i * 8, setup[i]);
+    bus.write64(second, rdp_rectangle(0x36, 3, 0, 0, 0));
+    bus.write32(kDpcStart, first);
+    bus.write32(kDpcEnd, first + 32);
+    bus.write32(kDpcStart, second);
+    bus.write32(kDpcEnd, second + 8);
+    CHECK((bus.read32(kDpcStatus) & 0x600) == 0x600);  // START and END wait
+    CHECK(bus.read32(kDpcCurrent) == first);
+    const auto state = n64->save_state();
+    for (const bool resumed : {false, true}) {
+        CAPTURE(resumed);
+        if (resumed) {
+            REQUIRE(n64->load_state(state));
+            bus.write64(framebuffer, 0);
+        }
+        for (unsigned i = 0; i < 60; ++i) n64->step();
+        CHECK((bus.read32(kDpcStatus) & 0x600) == 0);
+        CHECK(bus.read32(kDpcCurrent) == second + 8);
+        CHECK(bus.read32(framebuffer) == 0x12345678);
+        CHECK(bus.read32(framebuffer + 12) == 0x12345678);
+    }
+}

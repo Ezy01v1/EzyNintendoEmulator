@@ -10,7 +10,7 @@ namespace ezy::n64 {
 namespace {
 
 constexpr std::uint32_t kXbus = 1U << 0, kFreeze = 1U << 1, kFlush = 1U << 2, kStartClock = 1U << 3,
-                        kPipeBusy = 1U << 5, kCommandBusy = 1U << 6, kDmaBusy = 1U << 8, kStartValid = 1U << 10;
+                        kPipeBusy = 1U << 5, kCommandBusy = 1U << 6, kDmaBusy = 1U << 8, kEndValid = 1U << 9, kStartValid = 1U << 10;
 constexpr std::uint32_t kAddressMask = 0xFFFFF8, kCounterMask = 0xFFFFFF;
 constexpr std::uint64_t kWordCycles = 3;  // approximate command fetch and execution in CPU cycles
 std::atomic<RdpMode> default_mode{RdpMode::Synchronous};
@@ -114,7 +114,7 @@ void Rdp::reset_state() {
     drain();
     static_cast<RdpRasterizer&>(*this) = RdpRasterizer{};
     sync_bands();
-    start_ = end_ = current_ = words_to_skip_ = 0;
+    start_ = end_ = next_end_ = current_ = words_to_skip_ = 0;
     status_ = 0x80;
     clock_origin_ = last_update_ = 0;
     command_cycles_ = pipe_cycles_ = draw_words_ = 0;
@@ -155,7 +155,7 @@ std::uint32_t Rdp::read(std::uint32_t offset, std::uint64_t now) const {
     const auto elapsed = static_cast<std::uint32_t>(rdp_cycles(now) - rdp_cycles(last_update_));
     switch (offset & 0x1F) {
         case 0x00: return start_;
-        case 0x04: return end_;
+        case 0x04: return (status_ & kEndValid) ? next_end_ : end_;
         case 0x08: return current_;
         case 0x0C: return status_;
         case 0x10: return static_cast<std::uint32_t>(rdp_cycles(now) - rdp_cycles(clock_origin_)) & kCounterMask;
@@ -174,12 +174,20 @@ void Rdp::update_counters(std::uint64_t when) {
 
 void Rdp::write(std::uint32_t offset, std::uint32_t value, Scheduler& scheduler, std::uint64_t when) {
     switch (offset & 0x1F) {
-        case 0x00:  // START latches once and becomes CURRENT on the next END write.
+        case 0x00:  // START latches once and becomes CURRENT after the next END write.
             if (!(status_ & kStartValid)) start_ = value & kAddressMask;
             status_ |= kStartValid;
             break;
         case 0x04:
             update_counters(when);
+            if ((status_ & kStartValid) && current_ < end_) {
+                // A new list while the last one is still being read: it waits its turn. A
+                // microcode's FIFO that wraps around does this (Donkey Kong 64 also freezes the
+                // RDP, so a whole buffer can be left).
+                next_end_ = value & kAddressMask;
+                status_ |= kEndValid;
+                break;
+            }
             end_ = value & kAddressMask;
             if (status_ & kStartValid) {
                 current_ = start_;
@@ -208,6 +216,11 @@ void Rdp::write(std::uint32_t offset, std::uint32_t value, Scheduler& scheduler,
 }
 
 void Rdp::schedule_word(Scheduler& scheduler, std::uint64_t when) {
+    if ((status_ & kEndValid) && current_ >= end_) {  // the list that was waiting
+        current_ = start_;
+        end_ = next_end_;
+        status_ &= ~(kStartValid | kEndValid);
+    }
     if ((status_ & (kFreeze | kFlush)) || current_ >= end_) {
         status_ &= ~(kDmaBusy | kCommandBusy);
         scheduler.cancel(EventType::RdpWord);
