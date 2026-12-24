@@ -1861,3 +1861,35 @@ Pendientes, por orden sugerido:
    Z24, emboss, binormales, texturas precargadas en TMEM, acceso de la CPU al
    EFB, bounding box. PAL, 240p, progresivo y audio en streaming (DTK).
 5. Probar más juegos: el usuario los guarda en `E:\Rom nintendo\gamecube`.
+
+### GameCube · Fase 11, tres juegos más probados por el usuario (2026-12-23)
+
+Lo que dijo el usuario tras jugar: Spider-Man 2 va a 25–28 campos/s (40 %) en
+la ciudad, menos que lo medido sin ventana; Mario Sunshine va bien de
+velocidad (28 minutos sin fallos) pero con poco detalle; Dave Mirra BMX 2 se
+detuvo en el parque y bajaba de 100 a 40 % en algunas zonas.
+
+- **Sunshine arranca:** protocolo de las otras versiones del microcódigo de
+  Nintendo (`dsp_zelda`, 8 CRC, sin mezclar aún) y una tipografía propia en
+  lugar de la de la BIOS (`ipl_font`). Las versiones «light» (Luigi's Mansion,
+  Pikmin, Animal Crossing), Wind Waker y Twilight Princess solo tienen pruebas
+  unitarias.
+- **Parada de Dave Mirra:** al desbordarse una lista escrita por la tubería, el
+  puntero del PI (0x14) tiene que leer con el bit 26 puesto; el juego
+  descarta entonces la lista. Dolphin tampoco lo hace.
+- **Cuelgue y caída intermitentes** (desde la fase 9): con la cola de dibujo
+  llena, una tanda podía prepararse dos veces. `DrawQueue::next_raw_` ya no se
+  queda atrás. Además `read_copy`, `read_back` y `read_xfb` usaban el contexto
+  de D3D11 fuera del hilo de dibujo.
+- **Bajones de Dave Mirra:** unas 7.400 listas diminutas por campo sin cambiar
+  de estado. `State::version()`, estado compartido y tandas unidas: de 25–31 a
+  10–16 ms por campo en el parque.
+- **Resolución:** `--gc-scale N` (1 a 4; incluye `--gc-async-copies`). Con 3, lo
+  que lee el juego es igual que a 1×. Mario Kart en ventana: 99,2 % a 1× y a 3×.
+  Los vídeos grabados del juego no mejoran.
+- **F11** o `--full-screen`: solo la imagen. Esc sale primero de ahí.
+- Para cazar fallos entre hilos: `phase10/diagbuild.sh` (vuelca pilas y cola al
+  caer o colgarse) y `stress.sh`, tres partidas a la vez.
+
+Siguen los pendientes de la fase 10. Sunshine pide además contadores de
+píxeles del PE (0x18–0x2E) y leer el EFB desde la CPU; hoy leen 0.
