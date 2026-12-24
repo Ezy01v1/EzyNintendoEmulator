@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdlib>
 #include <numbers>
 #include <span>
 #include <system_error>
@@ -29,7 +28,7 @@ std::size_t char_length(std::string_view text, std::size_t i) {
 }
 
 std::filesystem::path windows_font(const char* name) {
-    const char* root = std::getenv("SystemRoot");
+    const char* root = SDL_getenv("SystemRoot");
     return std::filesystem::path(root ? root : "C:/Windows") / "Fonts" / name;
 }
 
@@ -142,7 +141,7 @@ float Ui::line_height(Type type) { return kTypeSizes[static_cast<std::size_t>(ty
 
 float Ui::text_width(std::string_view text, Type type) const {
     if (text.empty()) return 0;
-    const ImFont* f = font(type);
+    ImFont* f = font(type);
     return f->CalcTextSizeA(f->FontSize, FLT_MAX, 0, text.data(), text.data() + text.size()).x / scale_;
 }
 
@@ -345,7 +344,7 @@ void Ui::focus_ring(const Box& box, float strength, float radius) {
 void Ui::button(const Box& b, std::string_view label, bool focused, std::string_view hint) {
     fill(b, focused ? colors::kBrand : colors::kRow, 10);
     if (!focused) outline(b, colors::kLine, 2, 10);
-    const float tw = text_width(label, Type::Strong), hw = hint.empty() ? 0 : 52;
+    const float tw = text_width(label, Type::Strong), hw = hint.empty() ? 0.0F : 52.0F;
     const float x = b.x + (b.w - tw - hw) / 2, cy = b.y + b.h / 2;
     if (!hint.empty()) pad_button(x, cy, hint);
     text(x + hw, cy - 19, label, Type::Strong, focused ? colors::kInk : colors::kCream);

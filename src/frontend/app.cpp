@@ -12,6 +12,7 @@
 #include <iostream>
 #include <numbers>
 #include <system_error>
+#include <tuple>
 #include <utility>
 
 #include "app_state.hpp"
@@ -805,7 +806,7 @@ void App::draw_no_folder() {
     ui_.top_bar("", !pads_.empty() || sample_, clock_text());
     const float cx = ui_.width() / 2;
     // Three covers coming out of a folder.
-    const std::array<std::pair<Console, float>, 3> covers = {{{Console::GameBoy, -118}, {Console::N64, 0}, {Console::GameCube, 118}}};
+    const std::array<std::pair<Console, float>, 3> covers = {{{Console::GameBoy, -118.0F}, {Console::N64, 0.0F}, {Console::GameCube, 118.0F}}};
     for (std::size_t i = 0; i < covers.size(); ++i) {
         const float lift = i == 1 ? 34.0F : 0.0F;
         ui_.cover({{}, std::string(1, static_cast<char>('b' + i * 3)), covers[i].first}, {}, {cx + covers[i].second - 68, 250 - lift, 136, 136});
