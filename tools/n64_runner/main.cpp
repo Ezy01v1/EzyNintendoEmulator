@@ -11,7 +11,8 @@
 //       `seconds` of emulated time (default 60). Exit code 0 when n64-systemtest's
 //       summary says no base test failed.
 //   ezy_n64_runner <rom> --pc [frames]
-//       Debugging: prints the CPU's PC and Cause after each frame (default 10 frames).
+//       Debugging: prints the CPU's PC and Cause, the RSP, the RDP and the interrupts after
+//       each frame (default 10 frames).
 // Option, anywhere after the ROM: --pif <file> (a real PIF ROM).
 // --rdp-threaded / --rdp-sync selects host execution without changing emulated timing.
 // --state-check [frames] compares a cross-mode save/load continuation for 120 frames
@@ -26,6 +27,9 @@
 // --hold NAME[+NAME...][@FIELD] holds controller 1 buttons from field FIELD (default 0) on, for
 // --screenshot, --series, --dump-state and --benchmark (warm-up included). Names: A B Z Start Up
 // Down Left Right L R CU CD CL CR. --frame-times <csv> (--benchmark) writes field,ms,compile_ms.
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <charconv>
 #include <cstdio>
@@ -36,11 +40,13 @@
 #include <iostream>
 #include <iterator>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "n64/cpu/vr4300_jit.hpp"
 #include "n64/n64.hpp"
+#include "../common/press.hpp"
 #include "benchmark.hpp"
 #include "frame_stats.hpp"
 
@@ -49,12 +55,38 @@ namespace {
 using ezy::n64::N64;
 using ezy::n64::Vi;
 
+// --press bits above the 16 of the controller: the stick, all the way.
+constexpr std::uint32_t kStickUp = 1U << 16, kStickDown = 1U << 17, kStickLeft = 1U << 18, kStickRight = 1U << 19;
+
 // What --screenshot, --series and --benchmark save.
 Vi::Image picture(const N64& n64, bool vi_output) { return vi_output ? n64.output() : n64.image(); }
 
 std::vector<std::uint8_t> read_file(const char* path) {
     std::ifstream file(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(file), {}};
+}
+
+void load_saves(N64& n64, const std::string& prefix) {
+    const auto load = [&](const char* extension, auto&& into) {
+        const auto data = read_file((prefix + extension).c_str());
+        if (!data.empty()) std::cout << prefix << extension << (into(data) ? " loaded\n" : " refused\n");
+    };
+    load(".eep", [&](const auto& data) { return n64.bus().pif().load_eeprom(data); });
+    load(".mpk", [&](const auto& data) { return n64.bus().pif().load_pak(data); });
+    load(".sra", [&](const auto& data) { return n64.bus().save().load(data); });
+    load(".fla", [&](const auto& data) { return n64.bus().save().load(data); });
+}
+
+void write_saves(N64& n64, const std::string& prefix) {
+    const auto write = [&](const char* extension, std::span<const std::uint8_t> data) {
+        std::ofstream(prefix + extension, std::ios::binary)
+            .write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        std::cout << prefix << extension << " written, " << data.size() << " bytes\n";
+    };
+    const auto& save = n64.bus().save();
+    if (n64.bus().pif().eeprom_dirty()) write(".eep", n64.bus().pif().eeprom());
+    if (n64.bus().pif().pak_dirty()) write(".mpk", n64.bus().pif().pak());
+    if (save.dirty()) write(save.type() == ezy::n64::SaveType::Flash ? ".fla" : ".sra", save.data());
 }
 
 void put_u16(std::vector<char>& out, std::uint16_t v) { out.insert(out.end(), reinterpret_cast<char*>(&v), reinterpret_cast<char*>(&v) + 2); }
@@ -208,6 +240,12 @@ int run(int raw_argc, char* raw_argv[]) {
     bool vi_output = false;
     const char* frame_times_path = nullptr;
     std::optional<HoldSpec> hold;
+    static constexpr ezy::tools::ButtonName kButtons[] = {
+        {"A", 0x8000},   {"B", 0x4000},    {"Z", 0x2000},      {"Start", 0x1000},  {"Up", 0x0800},     {"Down", 0x0400},
+        {"Left", 0x0200}, {"Right", 0x0100}, {"L", 0x0020},     {"R", 0x0010},      {"CU", 0x0008},     {"CD", 0x0004},
+        {"CL", 0x0002},  {"CR", 0x0001},   {"SU", kStickUp},   {"SD", kStickDown}, {"SL", kStickLeft}, {"SR", kStickRight}};
+    std::vector<ezy::tools::Press> presses;
+    std::string saves_path;
     for (int i = 0; i < raw_argc; ++i) {
         if (std::strcmp(raw_argv[i], "--pif") == 0 && i + 1 < raw_argc) pif = read_file(raw_argv[++i]);
         else if (std::strcmp(raw_argv[i], "--rdp-threaded") == 0) rdp_mode = ezy::n64::RdpMode::Threaded;
@@ -232,6 +270,12 @@ int run(int raw_argc, char* raw_argv[]) {
             hold = parse_hold(raw_argv[++i]);
             if (!hold) { std::cerr << "--hold requires NAME[+NAME...][@FIELD], e.g. A+CU@1500\n"; return 2; }
         }
+        else if (std::strcmp(raw_argv[i], "--press") == 0 && i + 1 < raw_argc) {
+            const auto press = ezy::tools::parse_press(raw_argv[++i], kButtons);
+            if (!press) { std::cerr << "--press requires FIELD:NAME[+NAME...][:FIELDS], e.g. 600:Start or 900:A+SU:30\n"; return 2; }
+            presses.push_back(*press);
+        }
+        else if (std::strcmp(raw_argv[i], "--saves") == 0 && i + 1 < raw_argc) saves_path = raw_argv[++i];
         else if (std::strcmp(raw_argv[i], "--profile") == 0 && i + 1 < raw_argc) profile_path = raw_argv[++i];
         else if (std::strcmp(raw_argv[i], "--dump-final-state") == 0 && i + 1 < raw_argc) final_state_path = raw_argv[++i];
         else if (std::strcmp(raw_argv[i], "--load-state") == 0 && i + 1 < raw_argc) load_state_path = raw_argv[++i];
@@ -258,6 +302,9 @@ int run(int raw_argc, char* raw_argv[]) {
                      "         --frame-times <out.csv> (field,ms,compile_ms per timed field)\n"
                      "Hold buttons: --hold NAME[+NAME...][@FIELD] (A B Z Start Up Down Left Right L R CU CD\n"
                      "         CL CR; from field FIELD, default 0; screenshot, series, dump-state, benchmark)\n"
+                     "Press buttons: --press FIELD:NAME[+NAME...][:FIELDS], repeatable (the same names, and SU SD SL SR\n"
+                     "         for the stick; 6 fields unless told; screenshot and series)\n"
+                     "Saves: --saves <prefix> loads <prefix>.eep, .sra, .fla and .mpk and writes them back (series)\n"
                      "Screenshot options: --rdp-trace <out.bin> [--trace-from <field>]\n"
                      "Screenshot, series and benchmark: --vi-output (save the VI's filtered 640x480\n"
                      "         output instead of the framebuffer; --benchmark also times it)\n"
@@ -284,6 +331,8 @@ int run(int raw_argc, char* raw_argv[]) {
         if (!n64->load_state(state)) { std::cerr << "Could not load state " << load_state_path << '\n'; return 2; }
     }
     std::cout << "Title: " << n64->cartridge().title() << '\n';
+    std::cout << "Save: " << ezy::n64::save_type_name(n64->bus().save_type()) << '\n';
+    if (!saves_path.empty()) load_saves(*n64, saves_path);
     std::cout << "RDP: " << (n64->bus().rdp_threaded() ? "threaded" : "synchronous") << '\n';
     std::cout << "RSP: " << (n64->bus().rsp().jit_active() ? "JIT available" : "interpreter") << '\n';
     std::cout << "CPU: " << (n64->cpu_jit() ? (cpu_jit_check ? "JIT (checked)" : "JIT") : "interpreter") << '\n';
@@ -298,6 +347,14 @@ int run(int raw_argc, char* raw_argv[]) {
         std::cerr << "--hold requires --screenshot, --series, --dump-state or --benchmark\n"; return 2;
     }
     const auto press = [&](int field) {
+        if (!presses.empty()) {
+            const std::uint32_t held = ezy::tools::held(presses, field);
+            const auto axis = [&](std::uint32_t plus, std::uint32_t minus) {
+                return static_cast<std::int8_t>(((held & plus) ? 80 : 0) - ((held & minus) ? 80 : 0));
+            };
+            n64->bus().pif().set_buttons(0, static_cast<std::uint16_t>(held), axis(kStickRight, kStickLeft),
+                                         axis(kStickUp, kStickDown));
+        }
         if (hold && field >= hold->from_field) n64->bus().pif().set_buttons(0, hold->buttons, 0, 0);
     };
     if (mode != "--screenshot" && (trace_path || trace_from != 0)) {
@@ -353,14 +410,21 @@ int run(int raw_argc, char* raw_argv[]) {
         // --series <prefix> <first> <last> <step>: one BMP per sampled field, in a single run.
         const int first = std::atoi(args[4]), last = std::atoi(args[5]), step = std::atoi(args[6]);
         if (first < 0 || last < first || step <= 0) { std::cerr << "Bad --series range\n"; return 2; }
+        int peak = 0;
+        const auto start = std::chrono::steady_clock::now();
         for (int i = 1; i <= last; ++i) {
             press(i - 1);
             n64->run_frame();
+            for (const float sample : n64->bus().ai().samples()) peak = std::max(peak, static_cast<int>(std::abs(sample) * 100));
+            n64->bus().ai().clear_samples();
             if (i < first || (i - first) % step != 0) continue;
             const std::vector<char> bmp = encode_bmp(picture(*n64, vi_output));
             const std::string path = std::string(args[3]) + std::to_string(i) + ".bmp";
             std::ofstream(path, std::ios::binary).write(bmp.data(), static_cast<std::streamsize>(bmp.size()));
         }
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+        std::cout << last / elapsed.count() << " fields per second, loudest sample " << peak << " %\n";
+        if (!saves_path.empty()) write_saves(*n64, saves_path);
         return 0;
     }
     if (mode == "--dump-state" && argc >= 4) {
@@ -421,6 +485,10 @@ int run(int raw_argc, char* raw_argv[]) {
                         static_cast<unsigned long long>(n64->cpu().cop0().read(ezy::n64::Cop0::kStatus)),
                         static_cast<unsigned long long>(n64->cpu().cop0().read(ezy::n64::Cop0::kEpc)),
                         static_cast<unsigned long long>(n64->cpu().cop0().read(ezy::n64::Cop0::kBadVAddr)));
+            auto& bus = n64->bus();
+            std::printf("           sp status %04X pc %03X  dp status %03X current %06X end %06X  mi intr %02X mask %02X\n",
+                        bus.read32(0x04040010), bus.read32(0x04080000), bus.read32(0x0410000C), bus.read32(0x04100008),
+                        bus.read32(0x04100004), bus.read32(0x04300008), bus.read32(0x0430000C));
         }
         std::cout << n64->bus().take_isviewer_output();
         return 0;
