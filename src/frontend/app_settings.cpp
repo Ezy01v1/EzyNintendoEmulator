@@ -1,8 +1,12 @@
 // The settings, a game's own settings and the folder browser.
 
+#ifdef _WIN32
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
 
 #include <algorithm>
 #include <system_error>
@@ -61,11 +65,68 @@ bool inside(const std::string& path, const std::string& folder) {
            path[folder.size()] == '\\';
 }
 
+// ---- The disks and files of each system
+
+struct FileKind {
+    bool folder = false, hidden = false;
+};
+
+#ifdef _WIN32
+std::vector<std::filesystem::path> list_drives() {
+    std::vector<std::filesystem::path> drives;
+    const DWORD mask = GetLogicalDrives();
+    for (int i = 0; i < 26; ++i) {
+        if (!(mask >> i & 1)) continue;
+        const std::wstring root = {static_cast<wchar_t>(L'A' + i), L':', L'\\'};
+        const UINT type = GetDriveTypeW(root.c_str());
+        if (type == DRIVE_FIXED || type == DRIVE_REMOVABLE || type == DRIVE_REMOTE) drives.emplace_back(root);
+    }
+    return drives;
+}
+
+std::string drive_name(const std::filesystem::path& drive) { return "Disco " + to_utf8(drive.root_name()); }
+
+bool on_drive(const std::filesystem::path& path, const std::filesystem::path& drive) { return drive.root_name() == path.root_name(); }
+
+FileKind kind_of(const std::filesystem::path& path) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) return {false, true};
+    return {(attributes & FILE_ATTRIBUTE_DIRECTORY) != 0, (attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0};
+}
+#else
+// The user's folder, then the other disks: /Volumes also has a link to the one of the system.
+std::vector<std::filesystem::path> list_drives() {
+    std::vector<std::filesystem::path> drives;
+    if (const char* home = SDL_getenv("HOME")) drives.emplace_back(home);
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it("/Volumes", ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code entry_ec;
+        if (!it->is_symlink(entry_ec) && it->is_directory(entry_ec)) drives.push_back(it->path());
+    }
+    return drives;
+}
+
+std::string drive_name(const std::filesystem::path& drive) {
+    return drive.parent_path() == "/Volumes" ? to_utf8(drive.filename()) : "Carpeta personal";
+}
+
+bool on_drive(const std::filesystem::path& path, const std::filesystem::path& drive) { return inside(to_utf8(path), to_utf8(drive)); }
+
+FileKind kind_of(const std::filesystem::path& path) {
+    struct stat info {};
+    if (stat(path.c_str(), &info) != 0) return {false, true};
+    const bool program = path.extension() == ".app";  // a folder, but not to the user
+    return {S_ISDIR(info.st_mode), program || to_utf8(path.filename()).starts_with('.') || (info.st_flags & UF_HIDDEN) != 0};
+}
+#endif
+
 }  // namespace
 
 void leave_console() {
+#ifdef _WIN32
     DWORD process = 0;
     if (GetConsoleProcessList(&process, 1) == 1) FreeConsole();
+#endif
 }
 
 // ---- Settings -------------------------------------------------------------------------------
@@ -396,19 +457,16 @@ void App::draw_settings() {
 
 void App::open_browser(std::optional<Game> cover_for) {
     cover_for_ = std::move(cover_for);
-    drives_.clear();
-    const DWORD mask = GetLogicalDrives();
-    for (int i = 0; i < 26; ++i) {
-        if (!(mask >> i & 1)) continue;
-        const std::wstring root = {static_cast<wchar_t>(L'A' + i), L':', L'\\'};
-        const UINT type = GetDriveTypeW(root.c_str());
-        if (type == DRIVE_FIXED || type == DRIVE_REMOVABLE || type == DRIVE_REMOTE) drives_.emplace_back(root);
-    }
+    drives_ = list_drives();
     std::filesystem::path start;
     if (cover_for_) start = cover_for_->path.parent_path();
     else if (!settings_.folders.empty()) start = from_utf8(settings_.folders.back()).parent_path();
     std::error_code ec;
+#ifdef _WIN32
     if (start.empty() || !std::filesystem::is_directory(start, ec)) start = drives_.empty() ? std::filesystem::path("C:\\") : drives_.back();
+#else
+    if (start.empty() || !std::filesystem::is_directory(start, ec)) start = drives_.empty() ? std::filesystem::path("/") : drives_.front();
+#endif
     in_drives_ = false;
     browse(start);
     push(View::Browser);
@@ -419,7 +477,7 @@ void App::browse(const std::filesystem::path& path) {
     entry_focus_ = 0;
     entries_.clear();
     for (std::size_t i = 0; i < drives_.size(); ++i) {
-        if (drives_[i].root_name() == path.root_name()) drive_focus_ = static_cast<int>(i);
+        if (on_drive(path, drives_[i])) drive_focus_ = static_cast<int>(i);
     }
     if (cover_for_) {
         const Game game = *cover_for_;
@@ -446,9 +504,8 @@ void App::browse(const std::filesystem::path& path) {
     std::error_code ec;
     for (std::filesystem::directory_iterator it(path, std::filesystem::directory_options::skip_permission_denied, ec), end; !ec && it != end;
          it.increment(ec)) {
-        const DWORD attributes = GetFileAttributesW(it->path().c_str());
-        if (attributes == INVALID_FILE_ATTRIBUTES || attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
-        const bool folder = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const auto [folder, hidden] = kind_of(it->path());
+        if (hidden) continue;
         if (folder) folders.push_back({it->path(), to_utf8(it->path().filename()), true, {}});
         else if (cover_for_ && is_image(it->path())) images.push_back({it->path(), to_utf8(it->path().filename()), false, {}});
     }
@@ -556,7 +613,7 @@ void App::draw_browser() {
         const Box box{Ui::kMargin, 222 + static_cast<float>(i) * 86, 330, 74};
         const bool on = static_cast<int>(i) == drive_focus_, focused = on && in_drives_;
         ui_.fill(box, focused ? colors::kBrand : on ? colors::kRowFocus : colors::kPanel, 12);
-        ui_.text(box.x + 28, box.y + 18, "Disco " + to_utf8(drives_[i].root_name()), Type::Strong,
+        ui_.text(box.x + 28, box.y + 18, drive_name(drives_[i]), Type::Strong,
                  focused ? colors::kInk : on ? colors::kCream : colors::kDim);
     }
     constexpr float kTop = 222, kHeight = 80, kPitch = 90;

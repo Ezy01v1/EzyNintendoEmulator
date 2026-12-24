@@ -27,9 +27,19 @@ std::size_t char_length(std::string_view text, std::size_t i) {
     return n;
 }
 
-std::filesystem::path windows_font(const char* name) {
+#ifdef _WIN32
+constexpr const char *kFont = "bahnschrift.ttf", *kFallbackFont = "segoeui.ttf";
+#else
+constexpr const char *kFont = "SFNS.ttf", *kFallbackFont = "Helvetica.ttc";
+#endif
+
+std::filesystem::path system_font(const char* name) {
+#ifdef _WIN32
     const char* root = SDL_getenv("SystemRoot");
     return std::filesystem::path(root ? root : "C:/Windows") / "Fonts" / name;
+#else
+    return std::filesystem::path("/System/Library/Fonts") / name;
+#endif
 }
 
 }  // namespace
@@ -77,7 +87,7 @@ void Ui::prepare(int pixel_width, int pixel_height) {
     atlas->Clear();
     // Latin with its accents, dashes and quotes, and "…".
     static constexpr ImWchar kRanges[] = {0x20, 0x17F, 0x2010, 0x2026, 0};
-    const auto regular = windows_font("bahnschrift.ttf"), fallback = windows_font("segoeui.ttf");
+    const auto regular = system_font(kFont), fallback = system_font(kFallbackFont);
     std::error_code ec;
     const auto& file = std::filesystem::exists(regular, ec) ? regular : fallback;
     for (std::size_t i = 0; i < kTypeSizes.size(); ++i) {

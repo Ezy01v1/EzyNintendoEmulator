@@ -151,7 +151,11 @@ namespace {
 std::tm local_time(std::int64_t seconds) {
     const auto time = static_cast<std::time_t>(seconds);
     std::tm out{};
+#ifdef _WIN32
     localtime_s(&out, &time);
+#else
+    localtime_r(&time, &out);
+#endif
     return out;
 }
 

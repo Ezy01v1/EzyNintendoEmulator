@@ -11,7 +11,9 @@
 #include "debug_ui.hpp"
 #include "gc/gekko/gekko.hpp"
 #include "gc/gx/backend.hpp"
+#ifdef _WIN32
 #include "gc/gx_d3d11/d3d11_backend.hpp"
+#endif
 #include "gc/pi.hpp"
 #include "gc/gx/deferred_copies.hpp"
 #include "gc/gekko/gekko_jit.hpp"
@@ -84,6 +86,7 @@ std::uint8_t stick_byte(std::int16_t pad, bool keys_negative, bool keys_positive
 // The GX's device: Direct3D 11 on the graphics card, or WARP (Direct3D's software rasterizer,
 // always present on Windows 10/11) when the card's device cannot be created. A WARP failure
 // throws gx::BackendError.
+#ifdef _WIN32
 std::unique_ptr<gc::gx::Backend> make_gx_backend(bool anisotropic, const std::filesystem::path& shader_cache, int scale) {
     try {
         return gc::gx::make_d3d11_backend(false, anisotropic, shader_cache, scale);
@@ -92,6 +95,11 @@ std::unique_ptr<gc::gx::Backend> make_gx_backend(bool anisotropic, const std::fi
         return gc::gx::make_d3d11_backend(true, anisotropic, shader_cache, 1);
     }
 }
+#else
+std::unique_ptr<gc::gx::Backend> make_gx_backend(bool, const std::filesystem::path&, int) {
+    throw gc::gx::BackendError("only Windows has it");
+}
+#endif
 
 }  // namespace
 

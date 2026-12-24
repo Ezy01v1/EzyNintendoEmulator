@@ -2,6 +2,11 @@
 option(EZY_N64_RSP_JIT "Build the optional x86-64 RSP compiler" ON)
 option(EZY_N64_CPU_JIT "Build the optional x86-64 VR4300 (CPU) compiler" ON)
 
+# Its code follows the Windows x64 calling convention; elsewhere the interpreters run.
+if(NOT WIN32)
+    set(EZY_N64_CPU_JIT OFF)
+endif()
+
 set(EZY_HOST_X64 OFF)
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     if(MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")

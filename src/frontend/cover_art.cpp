@@ -1,10 +1,12 @@
 #include "cover_art.hpp"
 
+#ifdef _WIN32
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
 #include <winhttp.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -19,7 +21,6 @@ namespace ezy::frontend {
 
 namespace {
 
-constexpr std::size_t kLargest = 8U << 20;
 constexpr std::array<std::uint8_t, 8> kPng = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
 
 std::vector<std::string_view> repositories(Console console) {
@@ -76,6 +77,9 @@ Name read_name(std::string_view stem) {
     return name;
 }
 
+#ifdef _WIN32
+constexpr std::size_t kLargest = 8U << 20;
+
 struct CloseInternet {
     void operator()(void* handle) const { WinHttpCloseHandle(handle); }
 };
@@ -121,10 +125,13 @@ Download get(HINTERNET connection, const std::string& path) {
     }
 }
 
+#endif
+
 std::filesystem::path missing_mark(std::filesystem::path file) { return file += ".none"; }
 
 }  // namespace
 
+#ifdef _WIN32  // on a Mac, cover_download_mac.cpp
 Downloader make_downloader() {
     struct State {
         Internet session, connection;  // the connection closes first
@@ -142,6 +149,7 @@ Downloader make_downloader() {
         return get(state->connection.get(), path);
     };
 }
+#endif
 
 std::vector<std::string> cover_paths(Console console, std::string_view stem) {
     const Name name = read_name(stem);

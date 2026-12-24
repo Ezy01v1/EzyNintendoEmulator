@@ -2100,3 +2100,23 @@ icono en la barra. Comprobado: Release 255/255, Debug 13/13.
 - [ ] Sin probar: guardar en una sala de Metroid Fusion, en el menú de Minish Cap, en Luigi's
       Mansion y dentro de los juegos de N64; «Modo rápido de N64»; F5; Double Dash en otros circuitos.
 - [ ] **Solo puede hacerlo el usuario:** escuchar el sonido y sentir el control con su mando.
+
+### 2026-12-24 (noche) — Versión para Mac (rama `mac/frontend`, sin fusionar)
+
+`ezyemu` compila y funciona en un Mac Intel con macOS 12 (i5-3210M). El código de Windows va detrás
+de `_WIN32` o `if(WIN32)` y no cambia de comportamiento, pero **falta compilarlo y probarlo en Windows
+antes de fusionar**.
+
+- **Compilar:** `tools/mac/build.sh` (o `tools/mac/build.sh debug <objetivos>`). Usa los presets `mac`,
+  `mac-release` y `mac-debug`. La primera vez descarga clang 20, CMake y Ninja a `build/mac-toolchain`: el
+  clang 14 de Apple no tiene `std::bit_cast`, `std::format` ni `jthread`. Tarda unos 13 minutos en ese Mac.
+- **Abrir:** `open build/mac/src/frontend/Release/ezyemu.app`. Necesita `build/mac-toolchain` en su sitio
+  (libc++), así que no sirve copiar la `.app` a otro Mac. Ajustes en `~/Library/Application Support/ezyemu`.
+- **Propio de Mac:** `picture_mac.cpp` (ImageIO), `cover_download_mac.cpp` (libcurl), `ezyemu.icns`.
+- **Sin JIT de CPU** fuera de Windows: su código sigue la convención de llamadas de Windows x64 y se
+  cerraba. N64 va con el intérprete. El JIT del RSP sí funciona.
+- **Sin GameCube:** necesita Direct3D 11. Los discos salen en la biblioteca y al abrirlos se avisa.
+- **Comprobado:** todas las pruebas en Debug, 0 fallos (18 del JIT se saltan). Con el mando virtual y
+  ROMs de prueba libres: GBC y GBA al 100 %, pausa, portada descargada y cgb-acid2 idéntica.
+- [ ] Compilar y probar la rama en Windows (Release y Debug).
+- [ ] En el Mac: juegos comerciales, sonido real y mando físico. Medir N64, que irá lento.

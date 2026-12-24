@@ -7,16 +7,42 @@
       "displayName": "Default (this machine's Visual Studio)",
       "description": "Build tree in build/default. It belongs to this PC only: never copy it to another one.",
       "binaryDir": "${sourceDir}/build/${presetName}"
+    },
+    {
+      "name": "mac",
+      "displayName": "Mac (run tools/mac/build.sh, which gets the compiler)",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "generator": "Ninja Multi-Config",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin" },
+      "environment": {
+        "TOOLCHAIN": "${sourceDir}/build/mac-toolchain/env",
+        "PATH": "$env{TOOLCHAIN}/bin:$penv{PATH}"
+      },
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "$env{TOOLCHAIN}/bin/clang",
+        "CMAKE_CXX_COMPILER": "$env{TOOLCHAIN}/bin/clang++",
+        "CMAKE_CXX_FLAGS": "-D_LIBCPP_DISABLE_AVAILABILITY",
+        "CMAKE_EXE_LINKER_FLAGS": "-L$env{TOOLCHAIN}/lib -Wl,-rpath,$env{TOOLCHAIN}/lib",
+        "CMAKE_OSX_SYSROOT": "$penv{SDKROOT}"
+      }
     }
   ],
   "buildPresets": [
     { "name": "debug", "configurePreset": "default", "configuration": "Debug" },
-    { "name": "release", "configurePreset": "default", "configuration": "Release" }
+    { "name": "release", "configurePreset": "default", "configuration": "Release" },
+    { "name": "mac-debug", "configurePreset": "mac", "configuration": "Debug" },
+    { "name": "mac-release", "configurePreset": "mac", "configuration": "Release" }
   ],
   "testPresets": [
     {
       "name": "debug",
       "configurePreset": "default",
+      "configuration": "Debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "mac-debug",
+      "configurePreset": "mac",
       "configuration": "Debug",
       "output": { "outputOnFailure": true }
     }

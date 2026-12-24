@@ -78,7 +78,11 @@ std::int64_t slot_time(const Game& game, int slot) {
     std::error_code ec;
     const auto time = std::filesystem::last_write_time(slot_path(game, slot), ec);
     if (ec) return 0;
+#ifdef _WIN32
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::clock_cast<std::chrono::system_clock>(time).time_since_epoch()).count();
+#else
+    return std::chrono::duration_cast<std::chrono::seconds>(time.time_since_epoch()).count();  // libc++ counts files from 1970 too
+#endif
 }
 
 int latest_slot(const Game& game) {
@@ -1086,6 +1090,12 @@ void App::play(const Game& game, int slot) {
         ask({"Wii todav\xC3\xAD" "a no funciona", "EzyNintendo ya reconoce sus juegos, pero a\xC3\xBAn no puede abrirlos.", {{"Entendido", {}}}});
         return;
     }
+#ifndef _WIN32
+    if (game.console == Console::GameCube) {
+        ask({"GameCube solo funciona en Windows", "Sus gr\xC3\xA1" "ficos necesitan Direct3D 11, que este sistema no tiene.", {{"Entendido", {}}}});
+        return;
+    }
+#endif
     loading_ = game;
     loading_slot_ = slot;
     loading_frames_ = 0;
