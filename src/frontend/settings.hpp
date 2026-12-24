@@ -50,6 +50,11 @@ struct Settings {
 [[nodiscard]] Settings parse_settings(std::string_view text);
 [[nodiscard]] std::string format_settings(const Settings& settings);
 
+// "Jugado hoy, 1 h 20 min". `now` in Unix seconds; days are the user's.
+[[nodiscard]] std::string played_text(const GameRecord& record, std::int64_t now);
+// "24 dic, 20:45".
+[[nodiscard]] std::string date_text(std::int64_t unix_seconds);
+
 // A missing file gives the defaults; one that is not ours is renamed to .bak first.
 [[nodiscard]] Settings load_settings(const std::filesystem::path& path);
 bool save_settings(const Settings& settings, const std::filesystem::path& path);

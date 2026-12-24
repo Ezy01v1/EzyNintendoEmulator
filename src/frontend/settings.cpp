@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <ctime>
 #include <fstream>
 #include <iterator>
 #include <system_error>
@@ -139,6 +140,53 @@ std::string format_settings(const Settings& settings) {
         if (!game.cover.empty()) out += "cover=" + game.cover + '\n';
         if (game.image) write_image(out, *game.image);
     }
+    return out;
+}
+
+namespace {
+
+std::tm local_time(std::int64_t seconds) {
+    const auto time = static_cast<std::time_t>(seconds);
+    std::tm out{};
+    localtime_s(&out, &time);
+    return out;
+}
+
+// Days since a fixed one, by the calendar on the wall.
+std::int64_t local_day(std::int64_t seconds) {
+    std::tm day = local_time(seconds);
+    day.tm_hour = 12;  // away from any change of hour
+    day.tm_min = day.tm_sec = 0;
+    return static_cast<std::int64_t>(std::mktime(&day)) / 86400;
+}
+
+std::string day_and_month(const std::tm& t) {
+    static constexpr std::array<const char*, 12> kMonths = {"ene", "feb", "mar", "abr", "may", "jun",
+                                                            "jul", "ago", "sep", "oct", "nov", "dic"};
+    return std::to_string(t.tm_mday) + ' ' + kMonths[static_cast<std::size_t>(t.tm_mon)];
+}
+
+}  // namespace
+
+std::string date_text(std::int64_t unix_seconds) {
+    const std::tm t = local_time(unix_seconds);
+    std::array<char, 16> clock{};
+    std::strftime(clock.data(), clock.size(), ", %H:%M", &t);
+    return day_and_month(t) + clock.data();
+}
+
+std::string played_text(const GameRecord& record, std::int64_t now) {
+    if (record.last_played == 0) return "Sin jugar todav\xC3\xAD" "a";
+    std::string out = "Jugado ";
+    const std::int64_t days = local_day(now) - local_day(record.last_played);
+    if (days <= 0) out += "hoy";
+    else if (days == 1) out += "ayer";
+    else if (days < 30) out += "hace " + std::to_string(days) + " d\xC3\xAD" "as";
+    else out += "el " + day_and_month(local_time(record.last_played));
+    const std::int64_t minutes = record.seconds / 60;
+    if (minutes >= 60) out += ", " + std::to_string(minutes / 60) + " h";
+    if (minutes >= 60 && minutes % 60) out += ' ' + std::to_string(minutes % 60) + " min";
+    if (minutes > 0 && minutes < 60) out += ", " + std::to_string(minutes) + " min";
     return out;
 }
 

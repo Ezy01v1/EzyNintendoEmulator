@@ -56,3 +56,19 @@ TEST_CASE("a file that is not ours is kept aside") {
     fs::remove(backup);
     CHECK(load_settings(path) == Settings{});
 }
+
+TEST_CASE("when a game was played, in words") {
+    const std::int64_t now = 1'800'000'000;
+    GameRecord game;
+    CHECK(played_text(game, now) == "Sin jugar todav\xC3\xAD" "a");
+    game.last_played = now;
+    CHECK(played_text(game, now) == "Jugado hoy");
+    game.seconds = 4800;
+    CHECK(played_text(game, now) == "Jugado hoy, 1 h 20 min");
+    game.last_played = now - 86400;
+    game.seconds = 7200;
+    CHECK(played_text(game, now) == "Jugado ayer, 2 h");
+    game.last_played = now - 5 * 86400;
+    game.seconds = 125;
+    CHECK(played_text(game, now) == "Jugado hace 5 d\xC3\xAD" "as, 2 min");
+}

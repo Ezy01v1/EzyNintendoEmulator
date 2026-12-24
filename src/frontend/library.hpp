@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,7 +38,7 @@ struct Game {
 [[nodiscard]] bool matches(std::string_view title, std::string_view query);
 
 // Every game in the folder and its subfolders, sorted by title. Unreadable folders are
-// skipped; one that does not exist has no games.
-[[nodiscard]] std::vector<Game> scan(const std::filesystem::path& folder);
+// skipped; one that does not exist has no games. Stopping it gives what was found so far.
+[[nodiscard]] std::vector<Game> scan(const std::filesystem::path& folder, std::stop_token stop = {});
 
 }  // namespace ezy::frontend
