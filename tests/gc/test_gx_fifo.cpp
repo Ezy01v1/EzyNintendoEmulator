@@ -183,10 +183,16 @@ TEST_CASE("pipe writes reach the FIFO in 32-byte bursts and wrap from end to bas
     }
     for (std::uint32_t i = 32; i < 96; ++i) CHECK(ram_at(0x10000 + i) == i);
     CHECK(pi.fifo_write_pointer() == 0x10000);
+    // It says that it has wrapped until the CPU writes it: how GXEndDisplayList knows that a list
+    // did not fit.
+    CHECK(pi.read32(kPiFifoWptr) == (0x10000u | 1u << 26));
     for (int i = 0; i < 32; ++i) mem.write8(Memory::kPipeBase, byte());
     for (std::uint32_t i = 0; i < 32; ++i) CHECK(ram_at(0x10000 + i) == 96 + i);  // back at the base
     CHECK(ram_at(0x10060) == 0);                                                     // never past the end
     CHECK(pi.fifo_write_pointer() == 0x10020);
+    CHECK(pi.read32(kPiFifoWptr) == (0x10020u | 1u << 26));
+    pi.write32(kPiFifoWptr, 0x10020);
+    CHECK(pi.read32(kPiFifoWptr) == 0x10020u);
     CHECK(gx.counters().fifo_bytes == 128);
 
     SUBCASE("linked, the CP's write pointer and distance follow each burst within the CP's FIFO") {
@@ -1056,6 +1062,102 @@ TEST_CASE("the render queue preserves strip boundaries, drains across wraps and 
     CHECK_THROWS_AS(queue.push(xf, {}, gx::CullMode::None, ranges, vertices), gx::GxError);
 }
 
+TEST_CASE("the render queue prepares each batch once, however full it gets") {
+    struct Counter final : gx::Backend {
+        std::size_t triangles = 0;
+        void draw(const gx::DrawState&, std::span<const gx::ClipVertex>) override {}
+        void draw_packed(const gx::DrawState&, std::span<const std::uint8_t>, std::span<const std::uint32_t> i) override {
+            triangles += i.size() / 3;
+        }
+        void clear(gx::Rect, std::uint32_t, std::uint32_t, bool, bool, bool) override {}
+        void read_color(gx::Rect, std::span<std::uint32_t>) override {}
+        void read_depth(gx::Rect, std::span<std::uint32_t>) override {}
+        gx::TextureHandle texture(const gx::TextureKey&, int, int, std::span<const std::uint32_t>) override { return {1}; }
+    } backend;
+    std::vector<std::uint8_t> mem1(64);
+    Cmds triangle;
+    triangle.u8(0x90).u16(3);
+    for (const int v : {0, 0, 0, 0, 1, 0, 1, 0, 0}) triangle.u16(static_cast<std::uint32_t>(v));
+    std::ranges::copy(triangle.b, mem1.begin());
+    gx::State state;
+    const std::array<float, 6> viewport{320, -264, 16777215, 662, 606, 16777215};
+    state.load_xf(0x101A, std::bit_cast<std::array<std::uint32_t, 6>>(viewport));
+    state.load_cp(0x50, 1u << 9);
+    state.load_cp(0x70, 1u | 3u << 1);
+    const gx::RawBatch batch{std::span(mem1).first(triangle.b.size()), 0, 6, 0};
+    gx::DrawQueue queue(backend, mem1);
+    std::size_t expected = 0;
+    // Other work, done while the preparers sleep, then enough batches to go round the queue. A new
+    // draw state each time keeps them apart.
+    for (int round = 0; round < 400; ++round) {
+        for (int i = 0; i < 40 + round % 90; ++i) queue.push([] {});
+        for (std::size_t i = 0; i < gx::DrawQueue::kJobs + 8; ++i) {
+            queue.push(state, std::make_shared<const gx::DrawState>(), gx::CullMode::None, batch, true);
+            ++expected;
+        }
+        queue.wait_loaded();  // forever, if one was counted twice
+        if (round % 8 == 0) queue.drain();
+    }
+    queue.drain();
+    CHECK(backend.triangles == expected);
+}
+
+TEST_CASE("the render queue joins batches only while nothing but their vertices changes") {
+    struct Recorder final : gx::Backend {
+        std::vector<std::pair<float, std::size_t>> draws;  // the viewport's x, triangles
+        void draw(const gx::DrawState&, std::span<const gx::ClipVertex>) override {}
+        void clear(gx::Rect, std::uint32_t, std::uint32_t, bool, bool, bool) override {}
+        void read_color(gx::Rect, std::span<std::uint32_t>) override {}
+        void read_depth(gx::Rect, std::span<std::uint32_t>) override {}
+        gx::TextureHandle texture(const gx::TextureKey&, int, int, std::span<const std::uint32_t>) override { return {1}; }
+        void draw_packed(const gx::DrawState& state, std::span<const std::uint8_t>, std::span<const std::uint32_t> i) override {
+            draws.emplace_back(state.viewport.x, i.size() / 3);
+        }
+    } backend;
+    // Ten triangle commands of 16-bit positions, one after another in MEM1.
+    std::vector<std::uint8_t> mem1(4096);
+    Cmds commands;
+    for (int i = 0; i < 10; ++i) {
+        commands.u8(0x90).u16(3);
+        for (const int v : {0, 0, 0, 0, 1, 0, 1, 0, 0}) commands.u16(static_cast<std::uint32_t>(v));
+    }
+    std::ranges::copy(commands.b, mem1.begin());
+    constexpr std::size_t kBytes = 3 + 3 * 6;
+    gx::State state;
+    const std::array<float, 6> viewport{320, -264, 16777215, 662, 606, 16777215};
+    state.load_xf(0x101A, std::bit_cast<std::array<std::uint32_t, 6>>(viewport));
+    state.load_cp(0x50, 1u << 9);
+    state.load_cp(0x70, 1u | 3u << 1);
+    const auto draw = [](float x) {
+        gx::DrawState d;
+        d.viewport.x = x;
+        return std::make_shared<const gx::DrawState>(d);
+    };
+    const auto first = draw(1), second = draw(2);
+    std::size_t next = 0;
+    gx::DrawQueue queue(backend, mem1);
+    const auto push = [&](const auto& d) {
+        queue.push(state, d, gx::CullMode::None, {std::span(mem1).subspan(kBytes * next++, kBytes), 0, 6, 0}, true);
+    };
+    for (int i = 0; i < 3; ++i) push(first);
+    push(second);
+    const auto version = state.version();
+    state.load_cp(0x70, 1u | 3u << 1);  // the same value: no change
+    CHECK(state.version() == version);
+    push(second);
+    state.load_xf(0x0000, std::array{std::bit_cast<std::uint32_t>(2.0f)});
+    CHECK(state.version() != version);
+    push(second);
+    queue.drain();
+    // However many were joined, each state's triangles are there, in order.
+    std::vector<std::pair<float, std::size_t>> total;
+    for (const auto& [x, n] : backend.draws) {
+        if (total.empty() || total.back().first != x) total.emplace_back(x, 0);
+        total.back().second += n;
+    }
+    CHECK(total == std::vector<std::pair<float, std::size_t>>{{1.0f, 3}, {2.0f, 3}});
+}
+
 TEST_CASE("a machine with graphics threads draws the same triangles and answers the guest the same") {
     struct Recorder final : gx::Backend {
         std::vector<std::vector<gx::ClipVertex>> draws;
@@ -1160,13 +1262,17 @@ TEST_CASE("a machine with graphics threads draws the same triangles and answers 
     CHECK(threaded.gc->gx().counters().primitives == plain.gc->gx().counters().primitives);
     threaded.gc->set_threaded_gx(false);  // waits for all of it
     CHECK(threaded.gc->gx().state().last_normal() == plain.gc->gx().state().last_normal());
-    REQUIRE(threaded.backend->draws.size() == plain.backend->draws.size());
+    // The queue may join batches, but not reorder them.
     CHECK(plain.backend->draws.size() > 200);
-    for (std::size_t i = 0; i < plain.backend->draws.size(); ++i) {
-        const auto &a = plain.backend->draws[i], &b = threaded.backend->draws[i];
-        REQUIRE(a.size() == b.size());
-        REQUIRE(std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0);
-    }
+    CHECK(threaded.backend->draws.size() <= plain.backend->draws.size());
+    const auto all = [](const Recorder& recorder) {
+        std::vector<gx::ClipVertex> triangles;
+        for (const auto& draw : recorder.draws) triangles.insert(triangles.end(), draw.begin(), draw.end());
+        return triangles;
+    };
+    const auto a = all(*plain.backend), b = all(*threaded.backend);
+    REQUIRE(a.size() == b.size());
+    REQUIRE(std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0);
 
     // An index outside MEM1 stops the machine by the time the GX says it is done.
     threaded.gc->set_threaded_gx(true);

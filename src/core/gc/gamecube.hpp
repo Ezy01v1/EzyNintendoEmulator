@@ -171,6 +171,9 @@ private:
     bool idle_skip_ = false;
     std::uint64_t idle_instructions_ = 0;
     GxFifo gx_;
+    // The draw state of the last batch, and what it was made from.
+    std::shared_ptr<const gx::DrawState> last_draw_;
+    std::uint64_t last_draw_version_ = 0, last_draw_epoch_ = 0;
     std::unique_ptr<gx::DrawQueue> draws_;
     std::unique_ptr<gx::DeferredCopies> deferred_;  // last: it uses draws_, the backend and MEM1
     std::uint64_t instructions_ = 0;

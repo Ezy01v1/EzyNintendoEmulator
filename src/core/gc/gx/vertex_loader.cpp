@@ -520,7 +520,8 @@ void load_batch(const RawBatch& batch, const State& state, std::span<const std::
 
 void take_last_normal(const RawBatch& batch, State& state, std::span<const std::uint8_t> mem1) {
     if (!loads_normals(state)) return;
-    std::vector<LoadedVertex> vertices;
+    static thread_local std::vector<LoadedVertex> vertices;  // its storage
+    vertices.clear();
     const auto take = [&] {
         if (vertices.empty()) return false;
         const auto& normal = vertices.back().normal;

@@ -130,8 +130,15 @@ void GameCube::queue_batch(const gx::RawBatch& batch, bool in_mem1) {
 bool GameCube::try_queue(const gx::RawBatch& batch, gx::CullMode cull, bool in_mem1) {
     try {
         // Texture data and XF must be latched before the Gekko can resume.
-        const auto draw = prepare_draw();
-        draws_->push(gx_.state(), draw, cull, batch, in_mem1);
+        // They change with the registers, and with MEM1: a new epoch.
+        const auto version = gx_.state().version(), epoch = gx_.mem1_epoch();
+        if (!last_draw_ || last_draw_version_ != version || last_draw_epoch_ != epoch) {
+            last_draw_.reset();
+            last_draw_ = std::make_shared<const gx::DrawState>(prepare_draw());
+            last_draw_version_ = version;
+            last_draw_epoch_ = epoch;
+        }
+        draws_->push(gx_.state(), last_draw_, cull, batch, in_mem1);
         return true;
     } catch (const gx::GxError&) {
         return false;
@@ -159,6 +166,7 @@ void GameCube::set_tolerant(bool enabled) {
 }
 
 void GameCube::set_threaded_gx(bool enabled) {
+    last_draw_.reset();
     if (enabled && !draws_) {
         draws_ = std::make_unique<gx::DrawQueue>(*backend_, memory_.mem1_alias(), 2, omissions_.get());
         if (!memory_.mem1_alias().empty()) {
@@ -186,6 +194,7 @@ void GameCube::set_threaded_gx(bool enabled) {
 }
 
 bool GameCube::set_deferred_copies(bool enabled) {
+    last_draw_.reset();
     if (enabled && !gx::DeferredCopies::available()) return false;
     if (enabled && !deferred_) {
         deferred_ = std::make_unique<gx::DeferredCopies>(*backend_, memory_.mem1(), memory_.mem1_alias());

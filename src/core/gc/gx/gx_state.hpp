@@ -125,6 +125,10 @@ public:
         last_normal_ = source.last_normal_;
     }
 
+    // Differs whenever a register or XF memory does, also after a palette load: draws with the
+    // same version have the same state. Not the last normal, nor MEM1.
+    [[nodiscard]] std::uint64_t version() const { return version_; }
+
     void load_cp(std::uint8_t reg, std::uint32_t value);
     void load_xf(std::uint16_t addr, std::span<const std::uint32_t> values);
     void load_indexed(int which, std::uint32_t word);  // which: 0..3 = LOAD_INDX_A..D
@@ -193,6 +197,13 @@ public:
     [[nodiscard]] static bool is_xf_address(std::uint32_t addr);
 
 private:
+    // For every stored register.
+    void set(std::uint32_t& to, std::uint32_t value) {
+        version_ += to != value;
+        to = value;
+    }
+
+    std::uint64_t version_ = 1;
     std::span<const std::uint8_t> mem1_;
     std::vector<std::uint16_t> tmem_;
     VertexFormat vertex_;

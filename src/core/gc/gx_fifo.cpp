@@ -127,7 +127,8 @@ void GxFifo::burst() {
     writes_.note(at, kBurst);
     std::memcpy(mem1_.data() + at, gather_.data, kBurst);
     counters_.fifo_bytes += kBurst;
-    pi_.set_fifo_write_pointer(at == pi_.fifo_end() ? pi_.fifo_base() : at + kBurst);
+    if (at == pi_.fifo_end()) pi_.wrap_fifo();
+    else pi_.set_fifo_write_pointer(at + kBurst);
     const bool linked = (cp_ctrl_ & kGpLinkEnable) != 0;  // Dolphin's GatherPipeBursted
     if (worker_ && linked && (cp_ctrl_ & (kGpReadEnable | kBpEnable)) == kGpReadEnable) return notice_burst();
     sync();
@@ -380,10 +381,16 @@ void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& sour
         auto here = [&] { return address_of(source, pos); };
         std::size_t bytes = 0;
         switch (op) {
-            case 0x00:  // NOP
+            case 0x00: {  // NOP: often many, to fill up a block or a list
                 bytes = 1;
-                counted(GxCommand::Nop);
+                for (std::uint64_t eight = 0; left - bytes >= 8; bytes += 8) {
+                    std::memcpy(&eight, p + bytes, 8);
+                    if (eight != 0) break;
+                }
+                while (bytes < left && p[bytes] == 0x00) ++bytes;
+                counters_.commands[static_cast<std::size_t>(GxCommand::Nop)] += bytes;
                 break;
+            }
             case 0x08:  // LOAD_CP_REG: register, value
                 if (left < 6) return;
                 with_address(omissions_, here(), [&] { state_.load_cp(p[1], be32(p + 2)); });
