@@ -63,6 +63,11 @@ bool inside(const std::string& path, const std::string& folder) {
 
 }  // namespace
 
+void leave_console() {
+    DWORD process = 0;
+    if (GetConsoleProcessList(&process, 1) == 1) FreeConsole();
+}
+
 // ---- Settings -------------------------------------------------------------------------------
 
 void App::open_settings(std::optional<Game> game) {
@@ -449,8 +454,11 @@ void App::browse(const std::filesystem::path& path) {
     for (const Entry& entry : entries_) to_count.push_back(entry.path);
     counter_ = std::jthread([this, to_count = std::move(to_count)](std::stop_token stop) {
         for (const auto& folder : to_count) {
-            const auto count = static_cast<int>(scan(folder, stop).size());
+            // A second each: a folder with a whole disk under it would keep the others waiting.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            auto count = static_cast<int>(scan(folder, stop, deadline).size());
             if (stop.stop_requested()) return;
+            if (count == 0 && std::chrono::steady_clock::now() >= deadline) count = -1;  // not known
             const std::lock_guard lock(count_mutex_);
             counts_[folder] = count;
         }
@@ -568,7 +576,7 @@ void App::draw_browser() {
         ui_.paragraph(box.x + (entry.action ? 28.0F : 96.0F), box.y + 21, width - 330, entry.label, Type::Strong, colors::kCream, 1);
         if (cover_for_ || !entry.folder) continue;
         const auto count = counts_.find(entry.path);
-        ui_.text(box.x + box.w - 30, box.y + 23, count == counts_.end() ? std::string("\xE2\x80\xA6") : games_text(count->second), Type::Body,
+        ui_.text(box.x + box.w - 30, box.y + 23, count == counts_.end() ? std::string("\xE2\x80\xA6") : count->second < 0 ? std::string() : games_text(count->second), Type::Body,
                  count != counts_.end() && count->second > 0 ? colors::kCream : colors::kFaint, Align::Right);
     }
     ui_.unclip();

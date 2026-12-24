@@ -1414,6 +1414,7 @@ bool App::capture(const std::filesystem::path& folder) {
 
 int run_app(const AppOptions& options) {
     const bool capture = !options.capture.empty();
+    if (!capture) leave_console();
     if (!SDL_Init(capture ? SDL_INIT_VIDEO : SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
         std::cerr << "SDL_Init failed: " << SDL_GetError() << '\n';
         return 1;

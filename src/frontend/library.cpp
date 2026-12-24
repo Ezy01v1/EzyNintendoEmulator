@@ -104,11 +104,12 @@ bool matches(std::string_view title, std::string_view query) {
     return fold(title).find(fold(query)) != std::string::npos;
 }
 
-std::vector<Game> scan(const std::filesystem::path& folder, std::stop_token stop) {
+std::vector<Game> scan(const std::filesystem::path& folder, std::stop_token stop, Deadline deadline) {
     std::vector<Game> games;
     std::error_code ec;
     std::filesystem::recursive_directory_iterator it(folder, std::filesystem::directory_options::skip_permission_denied, ec);
     for (const std::filesystem::recursive_directory_iterator end; !ec && it != end && !stop.stop_requested(); it.increment(ec)) {
+        if (std::chrono::steady_clock::now() >= deadline) break;
         std::error_code file_ec;
         if (!it->is_regular_file(file_ec) || file_ec) continue;
         if (const auto console = console_of(it->path()))

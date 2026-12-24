@@ -82,3 +82,13 @@ TEST_CASE("a folder is searched with its subfolders, by what the files are") {
 }
 
 TEST_CASE("a missing folder has no games") { CHECK(scan("Z:/not/there").empty()); }
+
+TEST_CASE("a scan can be stopped and has a limit") {
+    TempFolder temp;
+    write(temp.path / "a.gba");
+    std::stop_source stop;
+    stop.request_stop();
+    CHECK(scan(temp.path, stop.get_token()).empty());
+    CHECK(scan(temp.path, {}, std::chrono::steady_clock::now()).empty());
+    CHECK(scan(temp.path).size() == 1);
+}

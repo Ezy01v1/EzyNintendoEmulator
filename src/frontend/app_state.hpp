@@ -24,6 +24,10 @@
 
 namespace ezy::frontend {
 
+// Opened from the desktop, Windows gives the program a console window of its own: closes it. One
+// shared with a terminal stays.
+void leave_console();
+
 // Short tones for moving, choosing and going back.
 class MenuSounds {
 public:

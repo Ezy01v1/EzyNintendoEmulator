@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <optional>
 #include <stop_token>
@@ -38,7 +39,9 @@ struct Game {
 [[nodiscard]] bool matches(std::string_view title, std::string_view query);
 
 // Every game in the folder and its subfolders, sorted by title. Unreadable folders are
-// skipped; one that does not exist has no games. Stopping it gives what was found so far.
-[[nodiscard]] std::vector<Game> scan(const std::filesystem::path& folder, std::stop_token stop = {});
+// skipped; one that does not exist has no games. Stopped, or at the deadline, it gives what was
+// found so far.
+using Deadline = std::chrono::steady_clock::time_point;
+[[nodiscard]] std::vector<Game> scan(const std::filesystem::path& folder, std::stop_token stop = {}, Deadline deadline = Deadline::max());
 
 }  // namespace ezy::frontend
