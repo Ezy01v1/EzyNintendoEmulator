@@ -1922,3 +1922,20 @@ de Mario Kart y Sunshine.
   `--no-…`. En N64, `--cpu-jit` sigue apagado. Si el PC no admite una, avisa y
   sigue sin ella. El runner no cambia: allí hay que nombrarlas. El vídeo de
   introducción de Mario Kart va al 80 % en ventana (la carrera, al 100 %).
+
+### GameCube · Fase 13, la tarjeta de memoria (2026-12-23)
+
+- **Ranura A** (`memory_card`, `exi`): tarjeta de 251 bloques con sus órdenes,
+  tiempos e interrupciones; el identificador va en la SRAM, así los juegos no
+  piden desbloquearla ni formatearla. La ranura B sigue vacía.
+- **Archivo por juego** (`card_file`): `<disco>.card.raw` junto al `.iso`, en el
+  formato «raw» de Dolphin. Se escribe un segundo después de que el juego
+  termine de guardar, y al cerrar; se sustituye entero, y lo que había al
+  empezar queda en `.bak`. `--gc-card <archivo|off>` en ezyemu, `--card` en el
+  runner. Con `--gc-benchmark` no hay tarjeta.
+- Probado: Mario Kart y Dave Mirra guardan y, en otro arranque, recuperan;
+  Sunshine crea su archivo, también en la ventana. Spider-Man 2 la acepta,
+  pero no se ha guardado con él. Sin probar: F5 con partida guardada.
+- **Pendiente, diseño de la interfaz:** el usuario quiere una pantalla de inicio
+  con biblioteca y elección de consola, diseñada en Stitch y en un worktree
+  aparte. La sesión espera a que confíe en el repositorio en la app.
