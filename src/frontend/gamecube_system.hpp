@@ -27,7 +27,8 @@ public:
                                                                bool cpu_jit = false, bool idle_skip = false,
                                                                bool threaded_gx = false, bool anisotropic = false,
                                                                bool async_copies = false,
-                                                               const std::filesystem::path& shader_cache = {});
+                                                               const std::filesystem::path& shader_cache = {},
+                                                               int scale = 1);
 
     [[nodiscard]] std::string_view name() const override { return "GameCube"; }
     [[nodiscard]] int screen_width() const override { return kScreenWidth; }
@@ -57,9 +58,9 @@ public:
 
 private:
     GameCubeSystem(std::filesystem::path disc, std::unique_ptr<gc::GameCube> gc, bool cpu_jit, bool idle_skip, bool threaded_gx, bool anisotropic,
-                   bool async_copies, std::filesystem::path shader_cache)
+                   bool async_copies, std::filesystem::path shader_cache, int scale)
         : disc_(std::move(disc)), gc_(std::move(gc)), cpu_jit_(cpu_jit), idle_skip_(idle_skip), threaded_gx_(threaded_gx), async_copies_(async_copies),
-          anisotropic_(anisotropic), shader_cache_(std::move(shader_cache)) {
+          anisotropic_(anisotropic), shader_cache_(std::move(shader_cache)), scale_(scale) {
         gc_->dsp().collect_samples(true);
     }
 
@@ -78,6 +79,7 @@ private:
     bool async_copies_ = false;
     bool anisotropic_ = false;
     std::filesystem::path shader_cache_;  // empty: none
+    int scale_ = 1;
     std::string stop_reason_;  // empty while running
     std::vector<float> audio_;
     double audio_phase_ = 0;              // between last_sample_ and the next one

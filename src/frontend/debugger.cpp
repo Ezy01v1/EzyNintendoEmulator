@@ -22,6 +22,16 @@ void draw_screen(const System& system, SDL_Texture* screen) {
     ImGui::End();
 }
 
+void draw_full_screen(const System& system, SDL_Texture* screen) {
+    const ImVec2 size = ImGui::GetIO().DisplaySize;
+    const auto w = static_cast<float>(system.screen_width()), h = static_cast<float>(system.screen_height());
+    const float scale = std::min(size.x / w, size.y / h);
+    const ImVec2 from{(size.x - w * scale) / 2, (size.y - h * scale) / 2};
+    auto* list = ImGui::GetBackgroundDrawList();
+    list->AddRectFilled({0, 0}, size, IM_COL32_BLACK);
+    list->AddImage(static_cast<ImTextureID>(reinterpret_cast<std::intptr_t>(screen)), from, {from.x + w * scale, from.y + h * scale});
+}
+
 void draw_controls(const System& system, RunState& run) {
     debug_ui::place_window(800, 10, 470, 110);
     ImGui::Begin("Controls");
@@ -36,6 +46,8 @@ void draw_controls(const System& system, RunState& run) {
     ImGui::EndDisabled();
     ImGui::SameLine();
     if (ImGui::Button("Reset (F5)")) run.reset = true;
+    ImGui::SameLine();
+    if (ImGui::Button("Full screen (F11)")) run.full_screen = true;
 
     ImGui::TextColored(debug_ui::kDim, "Emulated %.2f Hz | UI %.0f FPS", 1.0 / system.frame_seconds(),
                        static_cast<double>(ImGui::GetIO().Framerate));
@@ -45,6 +57,7 @@ void draw_controls(const System& system, RunState& run) {
 }  // namespace
 
 void draw_debugger(System& system, RunState& run, SDL_Texture* screen) {
+    if (run.full_screen) return draw_full_screen(system, screen);
     draw_screen(system, screen);
     draw_controls(system, run);
     system.draw_debug_windows();

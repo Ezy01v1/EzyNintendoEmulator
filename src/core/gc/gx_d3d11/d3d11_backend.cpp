@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <map>
 #include <optional>
 #include <string>
@@ -86,6 +87,18 @@ float4 vs_clear(uint id : SV_VertexID) : SV_Position {
 struct ClearOut { float4 color : SV_Target; float depth : SV_Depth; };
 ClearOut ps_clear(float4 pos : SV_Position) { ClearOut o; o.color = clear_color; o.depth = clear_depth; return o; }
 
+// The EFB in the console's size, from one of `clear_color.x` times that: the pixel in the middle.
+Texture2D<float4> big_color : register(t2);
+Texture2D<float> big_depth : register(t3);
+ClearOut ps_down(float4 pos : SV_Position) {
+    int scale = (int)clear_color.x;
+    int3 p = int3(int2(pos.xy) * scale + scale / 2, 0);
+    ClearOut o;
+    o.color = big_color.Load(p);
+    o.depth = big_depth.Load(p);
+    return o;
+}
+
 // Use integer loads and the same channel table as write_xfb_copy. The luma
 // denominator is odd, and the chroma numerators are even, so neither can tie.
 // The final UNORM rounding maps 128 to 128 (even) and subtracts one above it.
@@ -122,13 +135,14 @@ cbuffer TextureCopyParams : register(b2) {
     int2 tc_origin; uint2 tc_size;
     int2 tc_rows; uint tc_format; uint tc_half;
     uint3 tc_filter; uint tc_intensity;
+    int tc_right; int tc_line; int2 tc_pad;  // the last column; how far the filter's lines are
     uint4 tc_gamma[64];
 };
 uint depth24(float d) {
     float scaled = d * 16777216.0, whole = floor(scaled), rest = (scaled - whole) - d;
     return (uint)((int)whole + (rest >= 0.5 ? 1 : rest < -0.5 ? -1 : 0));
 }
-int2 efb_at(int x, int y) { return int2(clamp(x, 0, 639), clamp(y, tc_rows.x, tc_rows.y)); }
+int2 efb_at(int x, int y) { return int2(clamp(x, 0, tc_right), clamp(y, tc_rows.x, tc_rows.y)); }
 uint4 sample_efb(int tx, int ty) {
     int s = tc_half ? 2 : 1;
     int x = tc_origin.x + s * tx, y = tc_origin.y + s * ty + s - 1;
@@ -154,8 +168,8 @@ void cs_texture(uint3 id : SV_DispatchThreadID) {
     int2 p = int2(id.xy);
     uint4 row = sample_efb(p.x, p.y);
     uint3 c = row.rgb * tc_filter.y;
-    if (tc_filter.x) c += sample_efb(p.x, p.y - 1).rgb * tc_filter.x;
-    if (tc_filter.z) c += sample_efb(p.x, p.y + 1).rgb * tc_filter.z;
+    if (tc_filter.x) c += sample_efb(p.x, p.y - tc_line).rgb * tc_filter.x;
+    if (tc_filter.z) c += sample_efb(p.x, p.y + tc_line).rgb * tc_filter.z;
     c = min((c >> 6) & 0x1FF, 255);
     c = uint3(gamma_at(c.r), gamma_at(c.g), gamma_at(c.b));
     if (tc_intensity) {
@@ -215,6 +229,12 @@ float4 rgb_of(int y, int u, int v) {
     int3 rgb = clamp(int3(c + 409 * e, c - 100 * d - 208 * e, c + 516 * d) >> 8, 0, 255);
     return float4(float3(rgb) / 255.0, 1);
 }
+// An XFB copy's picture straight from the larger EFB, without the YUV in between.
+[numthreads(8, 8, 1)]
+void cs_show_efb(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= extent)) return;
+    shown[id.xy] = float4(float3(rgb_at(origin + id.xy)) / 255.0, 1);
+}
 [numthreads(8, 8, 1)]
 void cs_show(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= sh_size)) return;
@@ -236,6 +256,7 @@ struct TextureCopyParams {
     INT top, bottom;
     UINT efb_format, half;
     UINT filter[3], intensity;
+    INT right = kEfbWidth - 1, line = 1, pad[2]{};
     std::array<std::uint32_t, 256> gamma;
 };
 struct DecodeParams {
@@ -319,7 +340,7 @@ D3D11_LOGIC_OP logic_op(std::uint8_t mode) {
 
 class D3d11Backend final : public Backend {
 public:
-    D3d11Backend(bool warp, bool anisotropic, const std::filesystem::path& shader_cache);
+    D3d11Backend(bool warp, bool anisotropic, const std::filesystem::path& shader_cache, int scale);
 
     void draw(const DrawState& state, std::span<const ClipVertex> triangles) override;
     void draw_indexed(const DrawState& state, std::span<const ClipVertex> vertices,
@@ -362,6 +383,25 @@ private:
     // Reads the rectangle's 32-bit texels through the corresponding staging texture.
     std::span<const std::uint32_t> read_back(Rect rect, std::span<std::uint32_t> out, bool depth,
                                               bool allow_view = false);
+    std::span<const std::uint32_t> read_back_now(Rect rect, std::span<std::uint32_t> out, bool depth, bool allow_view);
+    bool read_xfb_now(Rect rect, std::span<std::uint8_t> dst, std::uint32_t stride, float scale, float gamma,
+                      std::uint32_t filter_sum);
+    // Has the drawing thread do it, after all that was queued, and waits. The context is that
+    // thread's alone: with the queue empty, somebody else may fill it again at any time.
+    template <typename Fn>
+    void draw_thread(Fn&& fn) {
+        // A bad request is the caller's to know about, not a failure of the queue.
+        std::exception_ptr failure;
+        const auto number = post([&] {
+            try {
+                fn();
+            } catch (...) {
+                failure = std::current_exception();
+            }
+        });
+        if (number) wait(number);
+        if (failure) std::rethrow_exception(failure);
+    }
 
     // A failed HRESULT throws BackendError; a lost device's reason comes from device_.
     void check(HRESULT hr, const char* call) const { check_hr(hr, call, device_.Get()); }
@@ -372,6 +412,17 @@ private:
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<ID3D11Texture2D> color_, depth_, color_staging_, depth_staging_;
     ComPtr<ID3D11RenderTargetView> rtv_, rtv_uint_;
+    // With a scale, what is drawn into, and rtv_, rtv_uint_ and dsv_ are its views; color_ and
+    // depth_ then follow it only when they are read (bring_down()).
+    const int scale_;
+    ComPtr<ID3D11Texture2D> big_color_, big_depth_;
+    ComPtr<ID3D11ShaderResourceView> big_color_view_, big_depth_view_;  // integers, for the copies
+    ComPtr<ID3D11ShaderResourceView> big_color_unorm_;
+    ComPtr<ID3D11RenderTargetView> small_rtv_;
+    ComPtr<ID3D11DepthStencilView> small_dsv_;
+    ComPtr<ID3D11PixelShader> ps_down_;
+    bool drawn_ = false;  // since the last bring_down()
+    void bring_down();
     ComPtr<ID3D11ComputeShader> cs_xfb_;
     ComPtr<ID3D11ShaderResourceView> color_view_;
     ComPtr<ID3D11UnorderedAccessView> xfb_view_;
@@ -402,6 +453,11 @@ private:
         ComPtr<ID3D11Texture2D> image, staging;
         ComPtr<ID3D11ShaderResourceView> image_view;
         ComPtr<ID3D11UnorderedAccessView> image_target;
+        // With a scale, a texture copy also in the larger size, and which sizes the last one made.
+        ComPtr<ID3D11ShaderResourceView> big_view;
+        ComPtr<ID3D11UnorderedAccessView> big_target;
+        bool big = false, texture_big = false;
+        int picture_scale = 1;
         int texture_width = 0, texture_height = 0;
         ComPtr<ID3D11UnorderedAccessView> texture_target;
         TextureHandle texture{};
@@ -418,11 +474,13 @@ private:
     ComPtr<ID3D11ComputeShader> cs_texture_, cs_decode_;
     ComPtr<ID3D11ShaderResourceView> depth_view_;
     ComPtr<ID3D11Buffer> texture_copy_params_, decode_params_;
-    ComPtr<ID3D11ComputeShader> cs_show_;
+    ComPtr<ID3D11ComputeShader> cs_show_, cs_show_efb_;
     ComPtr<ID3D11Buffer> show_params_;
     bool share_ = false;  // somebody shows XFB copies: decode them as they are made
-    bool share_picture(CopySlot& slot, int height);
+    int shown_height_ = 0;  // of the last picture asked for
+    bool share_picture(CopySlot& slot, int height, int scale);
     void queue_picture(CopySlot& slot);
+    void queue_big_picture(CopySlot& slot, CopyParams params);
     void read_slot(ID3D11Texture2D* staging, UINT width, UINT height, std::span<std::uint32_t> out);
     std::uint32_t copy_slot(UINT width, UINT height);
     CopySlot& used_slot(std::uint32_t ticket);
@@ -476,6 +534,7 @@ private:
         if (!pending_indices_) return;
         ScopedTimer timer(profile, &Profile::submit);
         invalidate_snapshots();
+        drawn_ = true;
         context_->DrawIndexed(pending_indices_, pending_first_index_, 0);
         pending_indices_ = 0;
     }
@@ -494,7 +553,8 @@ private:
     std::map<TextureSampler, ComPtr<ID3D11SamplerState>> samplers_;
 };
 
-D3d11Backend::D3d11Backend(bool warp, bool anisotropic, const std::filesystem::path& shader_cache) : anisotropic_(anisotropic) {
+D3d11Backend::D3d11Backend(bool warp, bool anisotropic, const std::filesystem::path& shader_cache, int scale)
+    : scale_(std::clamp(scale, 1, 4)), anisotropic_(anisotropic) {
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
     check(D3D11CreateDevice(nullptr, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
                             D3D11_SDK_VERSION, &device_, nullptr, &context_),
@@ -567,6 +627,40 @@ D3d11Backend::D3d11Backend(bool warp, bool anisotropic, const std::filesystem::p
     desc.BindFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     check(device_->CreateTexture2D(&desc, nullptr, &depth_staging_), "CreateTexture2D (EFB depth staging)");
+    if (scale_ > 1) {
+        // The same with more pixels, drawn into instead.
+        small_rtv_ = rtv_;
+        small_dsv_ = dsv_;
+        D3D11_TEXTURE2D_DESC big{};
+        big.Width = static_cast<UINT>(kEfbWidth * scale_);
+        big.Height = static_cast<UINT>(kEfbHeight * scale_);
+        big.MipLevels = big.ArraySize = 1;
+        big.SampleDesc.Count = 1;
+        big.Usage = D3D11_USAGE_DEFAULT;
+        big.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        big.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        check(device_->CreateTexture2D(&big, nullptr, &big_color_), "CreateTexture2D (larger EFB colour)");
+        rtv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        check(device_->CreateRenderTargetView(big_color_.Get(), &rtv, rtv_.ReleaseAndGetAddressOf()), "CreateRenderTargetView (larger EFB)");
+        rtv.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+        check(device_->CreateRenderTargetView(big_color_.Get(), &rtv, rtv_uint_.ReleaseAndGetAddressOf()),
+              "CreateRenderTargetView (larger EFB, UINT)");
+        view.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+        check(device_->CreateShaderResourceView(big_color_.Get(), &view, &big_color_view_), "CreateShaderResourceView (larger EFB)");
+        view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        check(device_->CreateShaderResourceView(big_color_.Get(), &view, &big_color_unorm_),
+              "CreateShaderResourceView (larger EFB, UNORM)");
+        big.Format = DXGI_FORMAT_R24G8_TYPELESS;
+        big.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+        check(device_->CreateTexture2D(&big, nullptr, &big_depth_), "CreateTexture2D (larger EFB depth)");
+        view.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        check(device_->CreateShaderResourceView(big_depth_.Get(), &view, &big_depth_view_), "CreateShaderResourceView (larger depth)");
+        check(device_->CreateDepthStencilView(big_depth_.Get(), &dsv, dsv_.ReleaseAndGetAddressOf()), "CreateDepthStencilView (larger EFB)");
+        const auto ps_down = compile("ps_down", "ps_5_0");
+        check(device_->CreatePixelShader(ps_down->GetBufferPointer(), ps_down->GetBufferSize(), nullptr, &ps_down_),
+              "CreatePixelShader (EFB in its own size)");
+        drawn_ = true;
+    }
     // Zero both, as the description promises (Direct3D does not guarantee it).
     const float zero[4] = {0, 0, 0, 0};
     context_->ClearRenderTargetView(rtv_.Get(), zero);
@@ -740,7 +834,7 @@ ID3D11PixelShader* D3d11Backend::pixel_shader(const PixelShaderKey& key) {
 }
 
 void D3d11Backend::set_scissor(Rect rect) {
-    const D3D11_RECT r{rect.x, rect.y, rect.x + rect.width, rect.y + rect.height};
+    const D3D11_RECT r{rect.x * scale_, rect.y * scale_, (rect.x + rect.width) * scale_, (rect.y + rect.height) * scale_};
     context_->RSSetScissorRects(1, &r);
 }
 
@@ -883,8 +977,9 @@ void D3d11Backend::draw_vertices(const DrawState& state, std::size_t bytes, std:
         constants_uploaded_ = true;
     }
 
-    const D3D11_VIEWPORT vp{state.viewport.x,     state.viewport.y,         state.viewport.width,
-                            state.viewport.height, state.viewport.min_depth, state.viewport.max_depth};
+    const auto scale = static_cast<float>(scale_);
+    const D3D11_VIEWPORT vp{state.viewport.x * scale,      state.viewport.y * scale, state.viewport.width * scale,
+                            state.viewport.height * scale, state.viewport.min_depth, state.viewport.max_depth};
     context_->RSSetViewports(1, &vp);
     set_scissor(state.scissor);
     context_->OMSetRenderTargets(1, state.blend.logic_op ? rtv_uint_.GetAddressOf() : rtv_.GetAddressOf(), dsv_.Get());
@@ -922,9 +1017,10 @@ void D3d11Backend::clear_now(Rect rect, std::uint32_t rgba, std::uint32_t z, boo
     constants.depth = static_cast<float>(static_cast<double>(z & 0xFFFFFF) / 16777215.0);
     context_->UpdateSubresource(clear_constants_.Get(), 0, nullptr, &constants, 0, 0);
 
-    const D3D11_VIEWPORT vp{0, 0, static_cast<float>(kEfbWidth), static_cast<float>(kEfbHeight), 0, 1};
+    const D3D11_VIEWPORT vp{0, 0, static_cast<float>(kEfbWidth * scale_), static_cast<float>(kEfbHeight * scale_), 0, 1};
     context_->RSSetViewports(1, &vp);
     set_scissor(rect);
+    drawn_ = true;
     context_->OMSetRenderTargets(1, rtv_.GetAddressOf(), dsv_.Get());
     context_->OMSetDepthStencilState(depth_state(depth, D3D11_COMPARISON_ALWAYS, depth), 0);
     context_->OMSetBlendState(write_mask_state(color, alpha), nullptr, 0xFFFFFFFF);
@@ -935,6 +1031,33 @@ void D3d11Backend::clear_now(Rect rect, std::uint32_t rgba, std::uint32_t z, boo
     context_->PSSetConstantBuffers(0, 1, clear_constants_.GetAddressOf());
     invalidate_snapshots();
     context_->Draw(3, 0);
+}
+
+// Whoever reads the EFB as the console does calls this first, with nothing pending.
+void D3d11Backend::bring_down() {
+    if (scale_ == 1 || !drawn_) return;
+    drawn_ = false;
+    ClearConstants constants{};
+    constants.color[0] = static_cast<float>(scale_);
+    context_->UpdateSubresource(clear_constants_.Get(), 0, nullptr, &constants, 0, 0);
+    const D3D11_VIEWPORT vp{0, 0, static_cast<float>(kEfbWidth), static_cast<float>(kEfbHeight), 0, 1};
+    const D3D11_RECT all{0, 0, kEfbWidth, kEfbHeight};
+    context_->RSSetViewports(1, &vp);
+    context_->RSSetScissorRects(1, &all);
+    context_->OMSetRenderTargets(1, small_rtv_.GetAddressOf(), small_dsv_.Get());
+    context_->OMSetDepthStencilState(depth_state(true, D3D11_COMPARISON_ALWAYS, true), 0);
+    context_->OMSetBlendState(write_mask_state(true, true), nullptr, 0xFFFFFFFF);
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(vs_clear_.Get(), nullptr, 0);
+    context_->PSSetShader(ps_down_.Get(), nullptr, 0);
+    context_->PSSetConstantBuffers(0, 1, clear_constants_.GetAddressOf());
+    ID3D11ShaderResourceView* sources[]{big_color_unorm_.Get(), big_depth_view_.Get()};
+    context_->PSSetShaderResources(2, 2, sources);
+    context_->Draw(3, 0);
+    sources[0] = sources[1] = nullptr;
+    context_->PSSetShaderResources(2, 2, sources);
+    context_->OMSetRenderTargets(0, nullptr, nullptr);
 }
 
 void D3d11Backend::stage_pixels(bool depth, Rect area) {
@@ -951,8 +1074,15 @@ void D3d11Backend::stage_pixels(bool depth, Rect area) {
 
 std::span<const std::uint32_t> D3d11Backend::read_back(Rect rect, std::span<std::uint32_t> out, bool depth,
                                                        bool allow_view) {
-    wait();
+    std::span<const std::uint32_t> pixels;
+    draw_thread([&] { pixels = read_back_now(rect, out, depth, allow_view); });
+    return pixels;
+}
+
+std::span<const std::uint32_t> D3d11Backend::read_back_now(Rect rect, std::span<std::uint32_t> out, bool depth,
+                                                           bool allow_view) {
     submit();
+    bring_down();
     if (rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 || rect.width > kEfbWidth - rect.x ||
         rect.height > kEfbHeight - rect.y) {
         throw BackendError("EFB read of " + std::to_string(rect.width) + "x" + std::to_string(rect.height) + " at (" +
@@ -1027,8 +1157,15 @@ std::span<const std::uint32_t> D3d11Backend::read_back(Rect rect, std::span<std:
 
 bool D3d11Backend::read_xfb(Rect rect, std::span<std::uint8_t> dst, std::uint32_t stride,
                             float scale, float gamma, std::uint32_t filter_sum) {
-    wait();
+    bool done = false;
+    draw_thread([&] { done = read_xfb_now(rect, dst, stride, scale, gamma, filter_sum); });
+    return done;
+}
+
+bool D3d11Backend::read_xfb_now(Rect rect, std::span<std::uint8_t> dst, std::uint32_t stride,
+                                float scale, float gamma, std::uint32_t filter_sum) {
     submit();
+    bring_down();
     if (rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 || (rect.width & 1) ||
         rect.width > kEfbWidth - rect.x || rect.height > kEfbHeight - rect.y || !(scale > 0 && scale <= 256))
         return false;
@@ -1127,6 +1264,7 @@ std::uint32_t D3d11Backend::begin_xfb_copy(Rect rect, float gamma, std::uint32_t
     slot.fetching = false;
     post([this, params, &slot = std::as_const(slot)] {
         submit();
+        bring_down();
         context_->UpdateSubresource(copy_params_.Get(), 0, nullptr, &params, 0, 0);
         context_->OMSetRenderTargets(0, nullptr, nullptr);
         context_->CSSetConstantBuffers(1, 1, copy_params_.GetAddressOf());
@@ -1137,7 +1275,11 @@ std::uint32_t D3d11Backend::begin_xfb_copy(Rect rect, float gamma, std::uint32_t
         context_->Flush();
     });
     slot.picture_queued = false;
-    if (share_ && share_picture(slot, static_cast<int>(slot.height))) queue_picture(slot);
+    const int height = std::min(shown_height_, static_cast<int>(slot.height));
+    if (share_ && share_picture(slot, height, scale_)) {
+        if (scale_ == 1) queue_picture(slot);
+        else queue_big_picture(slot, params);
+    }
     return ticket;
 }
 
@@ -1163,8 +1305,43 @@ std::uint32_t D3d11Backend::begin_texture_copy(const TextureCopy& copy, Rect src
     slot.used = true;
     slot.fetching = false;
     slot.serial = std::size_t{slot.width} * slot.height <= kSmallCopy ? ++copy_serial_ : 0;
+    slot.big = scale_ > 1 && !slot.serial;  // the game reads the small ones itself
+    if (slot.big && !slot.big_view) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = slot.width * static_cast<UINT>(scale_);
+        desc.Height = slot.height * static_cast<UINT>(scale_);
+        desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32_UINT;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> image;
+        check(device_->CreateTexture2D(&desc, nullptr, &image), "CreateTexture2D (larger copy)");
+        check(device_->CreateShaderResourceView(image.Get(), nullptr, &slot.big_view), "CreateShaderResourceView (larger copy)");
+        check(device_->CreateUnorderedAccessView(image.Get(), nullptr, &slot.big_target), "CreateUnorderedAccessView (larger copy)");
+    }
+    if (slot.big) {
+        auto big = params;
+        big.x *= scale_;
+        big.y *= scale_;
+        big.width *= static_cast<UINT>(scale_);
+        big.height *= static_cast<UINT>(scale_);
+        big.top *= scale_;
+        big.bottom = big.bottom * scale_ + scale_ - 1;
+        big.right = kEfbWidth * scale_ - 1;
+        big.line = scale_;
+        post([this, big, target = slot.big_target] {
+            submit();
+            context_->UpdateSubresource(texture_copy_params_.Get(), 0, nullptr, &big, 0, 0);
+            context_->OMSetRenderTargets(0, nullptr, nullptr);
+            context_->CSSetConstantBuffers(2, 1, texture_copy_params_.GetAddressOf());
+            dispatch(cs_texture_.Get(), (big.width + 7) / 8, (big.height + 7) / 8, {big_color_view_.Get(), big_depth_view_.Get()},
+                     target.Get());
+        });
+    }
     post([this, params, &slot, serial = slot.serial] {
         submit();
+        bring_down();
         context_->UpdateSubresource(texture_copy_params_.Get(), 0, nullptr, &params, 0, 0);
         context_->OMSetRenderTargets(0, nullptr, nullptr);
         context_->CSSetConstantBuffers(2, 1, texture_copy_params_.GetAddressOf());
@@ -1232,17 +1409,17 @@ void D3d11Backend::read_copy(std::uint32_t ticket, std::span<std::uint32_t> out)
         std::copy_n(slot.few.begin(), out.size(), out.begin());
         return;
     }
-    wait();
-    read_slot(slot.staging.Get(), slot.width, slot.height, out);
+    draw_thread([&] { read_slot(slot.staging.Get(), slot.width, slot.height, out); });
 }
 
 TextureHandle D3d11Backend::copy_texture(std::uint32_t ticket, EfbCopyFormat copy, TextureFormat format, int w, int h) {
     auto& slot = used_slot(ticket);
     if (w <= 0 || h <= 0 || static_cast<UINT>(w) > slot.width || static_cast<UINT>(h) > slot.height) return {};
-    if (slot.texture_width != w || slot.texture_height != h) {
+    const auto scale = slot.big ? static_cast<UINT>(scale_) : 1u;
+    if (slot.texture_width != w || slot.texture_height != h || slot.texture_big != slot.big) {
         D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = static_cast<UINT>(w);
-        desc.Height = static_cast<UINT>(h);
+        desc.Width = static_cast<UINT>(w) * scale;
+        desc.Height = static_cast<UINT>(h) * scale;
         desc.MipLevels = desc.ArraySize = 1;
         desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
         desc.SampleDesc.Count = 1;
@@ -1266,9 +1443,11 @@ TextureHandle D3d11Backend::copy_texture(std::uint32_t ticket, EfbCopyFormat cop
         slot.texture_target = std::move(uav);
         slot.texture_width = w;
         slot.texture_height = h;
+        slot.texture_big = slot.big;
     }
-    const DecodeParams params{static_cast<UINT>(w), static_cast<UINT>(h), static_cast<UINT>(copy), static_cast<UINT>(format)};
-    post([this, params, source = slot.image_view, target = slot.texture_target] {
+    const DecodeParams params{static_cast<UINT>(w) * scale, static_cast<UINT>(h) * scale, static_cast<UINT>(copy),
+                              static_cast<UINT>(format)};
+    post([this, params, source = slot.big ? slot.big_view : slot.image_view, target = slot.texture_target] {
         submit();
         // A slot's last draw may have left its texture bound; a bound source cannot be a target.
         std::array<ID3D11ShaderResourceView*, 8> none{};
@@ -1280,14 +1459,20 @@ TextureHandle D3d11Backend::copy_texture(std::uint32_t ticket, EfbCopyFormat cop
     return slot.texture;
 }
 
-bool D3d11Backend::share_picture(CopySlot& slot, int height) {
-    const int width = static_cast<int>(slot.width) * 2;
+bool D3d11Backend::share_picture(CopySlot& slot, int height, int scale) {
+    const int width = static_cast<int>(slot.width) * 2 * scale;
+    height *= scale;
+    slot.picture_scale = scale;
+    if (height <= 0) return false;
     if (slot.picture.width == width && slot.picture.height == height) return slot.picture.handle != nullptr;
     // A device or format that cannot share gives no picture, which is not an error.
     if (!cs_show_) {
         const auto cs = compile("cs_show", "cs_5_0");
         check(device_->CreateComputeShader(cs->GetBufferPointer(), cs->GetBufferSize(), nullptr, &cs_show_),
               "CreateComputeShader (picture)");
+        const auto cs_efb = compile("cs_show_efb", "cs_5_0");
+        check(device_->CreateComputeShader(cs_efb->GetBufferPointer(), cs_efb->GetBufferSize(), nullptr, &cs_show_efb_),
+              "CreateComputeShader (picture of the EFB)");
         D3D11_BUFFER_DESC cb{};
         cb.ByteWidth = 16;
         cb.Usage = D3D11_USAGE_DEFAULT;
@@ -1334,13 +1519,36 @@ void D3d11Backend::queue_picture(CopySlot& slot) {
     });
 }
 
+// While the EFB still has it.
+void D3d11Backend::queue_big_picture(CopySlot& slot, CopyParams params) {
+    params.x *= static_cast<UINT>(scale_);
+    params.y *= static_cast<UINT>(scale_);
+    params.pairs = static_cast<UINT>(slot.picture.width);  // here, pixels
+    params.height = static_cast<UINT>(slot.picture.height);
+    slot.picture_queued = true;
+    slot.shown = post([this, params, target = slot.picture_target, lock = slot.picture_lock] {
+        submit();
+        if (lock->AcquireSync(0, 1000) != S_OK) throw BackendError("the window does not release the picture");
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+        context_->UpdateSubresource(copy_params_.Get(), 0, nullptr, &params, 0, 0);
+        context_->CSSetConstantBuffers(1, 1, copy_params_.GetAddressOf());
+        dispatch(cs_show_efb_.Get(), (params.pairs + 7) / 8, (params.height + 7) / 8, {big_color_view_.Get(), nullptr}, target.Get());
+        check(lock->ReleaseSync(0), "ReleaseSync (picture)");
+        context_->Flush();
+    });
+}
+
 SharedPicture D3d11Backend::show_copy(std::uint32_t ticket, int height) {
     auto& slot = used_slot(ticket);
     if (height <= 0 || static_cast<UINT>(height) > slot.height) return {};
     share_ = true;
-    const bool same = slot.picture_queued && slot.picture.height == height;
-    if (!share_picture(slot, height)) return {};
-    if (!same) queue_picture(slot);
+    shown_height_ = height;
+    // Made as the copy was, perhaps in the larger size; what is left of the copy has only its own.
+    const bool same = slot.picture_queued && slot.picture.height == height * slot.picture_scale;
+    if (!same) {
+        if (!share_picture(slot, height, 1)) return {};
+        queue_picture(slot);
+    }
     if (slot.shown) wait(slot.shown);
     return slot.picture;
 }
@@ -1417,8 +1625,8 @@ void D3d11Backend::release_texture(TextureHandle handle) noexcept {
 
 }  // namespace
 
-std::unique_ptr<Backend> make_d3d11_backend(bool warp, bool anisotropic, const std::filesystem::path& shader_cache) {
-    return std::make_unique<D3d11Backend>(warp, anisotropic, shader_cache);
+std::unique_ptr<Backend> make_d3d11_backend(bool warp, bool anisotropic, const std::filesystem::path& shader_cache, int scale) {
+    return std::make_unique<D3d11Backend>(warp, anisotropic, shader_cache, scale);
 }
 
 }  // namespace ezy::gc::gx

@@ -36,9 +36,14 @@ namespace ezy::gc::gx {
 //   and no per-channel mask): its pixel shader outputs the colour and, through SV_Depth, the
 //   depth; the blend write mask picks RGB and/or alpha, the depth test is ALWAYS with writes
 //   only when depth is cleared.
+// - Scale: with `scale` 2 to 4, the EFB drawn into has that many times the pixels each way, for
+//   sharper pictures than the console's. What the game reads (read_*, read_copy) still is
+//   640x528, the middle one of each group of pixels; copy_texture and show_copy give the larger
+//   size where the copy was made with it.
 // - Errors: any failed HRESULT throws BackendError with d3d11_error_message.
 [[nodiscard]] std::unique_ptr<Backend> make_d3d11_backend(bool warp, bool anisotropic = false,
-                                                         const std::filesystem::path& shader_cache = {});
+                                                         const std::filesystem::path& shader_cache = {},
+                                                         int scale = 1);
 
 // The message of a failed Direct3D call `call` (an HRESULT `hr`): the call and the HRESULT in
 // hex; for DXGI_ERROR_DEVICE_REMOVED and DXGI_ERROR_DEVICE_RESET (a lost device), also the

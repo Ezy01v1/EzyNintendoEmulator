@@ -198,7 +198,7 @@ int usage() {
     std::cerr << "Usage: ezy_gc_runner <disc.iso|.gcm> --fields N [--stats-every N]\n"
               << "       [--screenshot out.bmp [--screenshot-every N [--screenshot-from N]]]\n"
               << "       [--profile out.csv [--profile-from N]] [--gx-profile-from N]\n"
-              << "       [--trace N] [--dump-end] [--gx-warp] [--cpu-jit] [--gc-idle-skip] [--gc-dual-core] [--gc-async-copies] [--gc-anisotropic]\n"
+              << "       [--trace N] [--dump-end] [--gx-warp] [--cpu-jit] [--gc-idle-skip] [--gc-dual-core] [--gc-async-copies] [--gc-anisotropic] [--gc-scale 1-4]\n"
               << "       [--wav out.wav] [--tolerant] [--press field:button[+button...][:fields]]...\n"
               << "       buttons: a b x y z l r start up down left right, su sd sl sr (the stick), cu cd cl cr\n";
     return 2;
@@ -213,6 +213,7 @@ int main(int argc, char* argv[]) {
     std::string screenshot, profile_path, wav;
     std::vector<Press> presses;
     bool tolerant = false;
+    int scale = 1;
     bool dump_end = false, gx_warp = false, cpu_jit = false, idle_skip = false, threaded_gx = false, anisotropic = false;
     bool async_copies = false;
     for (int i = 2; i < argc; ++i) {
@@ -237,6 +238,8 @@ int main(int argc, char* argv[]) {
             cpu_jit = true;
         } else if (arg == "--gc-anisotropic") {
             anisotropic = true;
+        } else if (arg == "--gc-scale" && i + 1 < argc) {
+            if (!parse_int(argv[++i], scale) || scale < 1 || scale > 4) return usage();
         } else if (arg == "--gc-async-copies") {
             async_copies = true;
         } else if (arg == "--gc-dual-core") {
@@ -269,7 +272,7 @@ int main(int argc, char* argv[]) {
 
     std::unique_ptr<ezy::gc::gx::Backend> backend;
     try {
-        backend = ezy::gc::gx::make_d3d11_backend(gx_warp, anisotropic);
+        backend = ezy::gc::gx::make_d3d11_backend(gx_warp, anisotropic, {}, scale);
     } catch (const std::exception& e) {
         std::cerr << "The GX device could not be created: " << e.what() << '\n';
         return 1;

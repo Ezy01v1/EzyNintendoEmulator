@@ -68,10 +68,12 @@ struct Options {
     bool threaded_gx = false;
     bool async_copies = false;
     bool gc_anisotropic = false;
+    int gc_scale = 1;
     unsigned warmup = 0, benchmark = 0;
     std::string gc_field_log;
     std::string gc_shader_cache;  // empty: the user's folder; "off": none
     bool n64_vi_raw = false;
+    bool full_screen = false;
 };
 
 // Options after the ROM path. Game Boy: --model auto|dmg|cgb, --boot-rom <file>,
@@ -101,6 +103,15 @@ std::optional<Options> parse_options(int argc, char* argv[]) {
             }
         } else if (arg == "--gc-anisotropic") {
             options.gc_anisotropic = true;
+        } else if (arg == "--gc-scale" && i + 1 < argc) {
+            const std::string scale = argv[++i];
+            if (scale.size() != 1 || scale[0] < '1' || scale[0] > '4') {
+                std::cerr << "Expected --gc-scale 1 to 4\n";
+                return std::nullopt;
+            }
+            options.gc_scale = scale[0] - '0';
+            // The larger picture never goes through the console's memory.
+            if (options.gc_scale > 1) options.async_copies = true;
         } else if (arg == "--gc-async-copies") {
             options.async_copies = true;
         } else if (arg == "--gc-dual-core") {
@@ -109,6 +120,8 @@ std::optional<Options> parse_options(int argc, char* argv[]) {
             options.gc_idle_skip = true;
         } else if (arg == "--no-gc-idle-skip") {
             options.gc_idle_skip = false;
+        } else if (arg == "--full-screen") {
+            options.full_screen = true;
         } else if (arg == "--vi-raw") {
             options.n64_vi_raw = true;
         } else if (arg == "--model" && i + 1 < argc) {
@@ -169,10 +182,14 @@ std::unique_ptr<System> create_system(const char* path, std::span<const std::uin
 // Debugger shortcuts. Returns false when the app should quit.
 bool handle_shortcut(SDL_Scancode scancode, RunState& run) {
     switch (scancode) {
-        case SDL_SCANCODE_ESCAPE: return false;
+        case SDL_SCANCODE_ESCAPE:  // out of full screen first
+            if (!run.full_screen) return false;
+            run.full_screen = false;
+            break;
         case SDL_SCANCODE_P: run.paused = !run.paused; break;
         case SDL_SCANCODE_N: run.step_instruction = run.paused; break;
         case SDL_SCANCODE_F5: run.reset = true; break;
+        case SDL_SCANCODE_F11: run.full_screen = !run.full_screen; break;
         default: break;
     }
     return true;
@@ -190,12 +207,15 @@ int main(int argc, char* argv[]) {
                      "  --cpu-jit               N64/GameCube: enable the experimental CPU JIT\n"
                      "  --gc-anisotropic         GameCube: use 8x anisotropic filtering on linear textures\n"
                      "  --gc-async-copies        GameCube: keep EFB copies on the GPU until the game reads them (experimental)\n"
+                     "  --gc-scale N             GameCube: draw with N times (1 to 4) the console's resolution, best 3;\n"
+                     "                          includes --gc-async-copies\n"
                      "  --gc-dual-core           GameCube: run the graphics commands, vertices and drawing on their own threads\n"
                      "  --gc-benchmark N M       GameCube: time M field presentations after N warmup fields, then exit\n"
                      "  --gc-shader-cache <file|off>  GameCube: where compiled shaders are kept between runs\n"
                      "                          (default: gc-shaders.bin in the user's ezyemu folder)\n"
                      "  --gc-field-log <file>    GameCube: with --gc-benchmark, write where each field's time went as CSV\n"
                      "  --[no-]gc-idle-skip     GameCube: skip validated polling loops (default on)\n"
+                     "  --full-screen           start with only the picture, as large as it fits (F11)\n"
                      "  --vi-raw                N64: show the raw framebuffer instead of the VI's filtered\n"
                      "                          output (antialias, divot, gamma at 640x480)\n";
         return 1;
@@ -216,7 +236,7 @@ int main(int argc, char* argv[]) {
     if (gamecube) {
         if (options->threaded_gx) ezy::frontend::raise_process_priority();
         system = ezy::frontend::GameCubeSystem::create(argv[1], options->cpu_jit, options->gc_idle_skip, options->threaded_gx,
-                                                        options->gc_anisotropic, options->async_copies, shader_cache_path(options->gc_shader_cache));
+                                                        options->gc_anisotropic, options->async_copies, shader_cache_path(options->gc_shader_cache), options->gc_scale);
     } else if (const auto rom = read_file(argv[1])) {
         system = create_system(argv[1], *rom, std::move(*options));
     }
@@ -266,6 +286,7 @@ int main(int argc, char* argv[]) {
         }
 
         RunState run;
+        run.full_screen = options->full_screen;
         std::vector<std::uint32_t> pixels(
             static_cast<std::size_t>(system->screen_width() * system->screen_height()));
 
@@ -291,7 +312,7 @@ int main(int argc, char* argv[]) {
             field_log.emplace(options->gc_field_log, static_cast<ezy::frontend::GameCubeSystem&>(*system).machine());
         using Step = ezy::frontend::FieldLog;
         const auto mark = [&](Step::Step step) { if (field_log) field_log->mark(step); };
-        bool running = true;
+        bool running = true, is_full_screen = false;
         while (running) {
             bool advanced = false;
             SDL_Event event;
@@ -332,6 +353,12 @@ int main(int argc, char* argv[]) {
             accumulator = std::min(accumulator, kMaxCatchUpSeconds);
             previous = now;
 
+            if (run.full_screen != is_full_screen) {
+                is_full_screen = run.full_screen;
+                SDL_SetWindowFullscreen(window, is_full_screen);
+                if (is_full_screen) SDL_HideCursor();
+                else SDL_ShowCursor();
+            }
             if (run.reset) {
                 system->reset();
                 run.reset = false;

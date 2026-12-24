@@ -536,5 +536,85 @@ void compare_shown(bool warp) {
 }
 }  // namespace
 
+// With three times the pixels, the middle one of each nine is where the console has its only one.
+TEST_CASE("a larger EFB reads back as the console's, also through copies") {
+    const auto console = gx::make_d3d11_backend(true), large = gx::make_d3d11_backend(true, false, {}, 3);
+    std::vector<std::uint8_t> a(4 << 20), b(4 << 20);
+    gx::DeferredCopies copies(*large, b);
+    for (unsigned round = 0; round < 3; ++round) {
+        for (auto* backend : {console.get(), large.get()}) {
+            fill_efb(*backend, 40 + round);
+            backend->clear({37, 21, 101, 57}, 0x80402010, 0x123456, true, true, true);
+        }
+        std::vector<std::uint32_t> one(640 * 528), other(640 * 528);
+        console->read_color(kAll, one);
+        large->read_color(kAll, other);
+        CHECK((one == other));
+        console->read_depth(kAll, one);
+        large->read_depth(kAll, other);
+        // Interpolated over more pixels, in floats: the last bits of the 24 can differ.
+        std::int64_t most = 0;
+        for (std::size_t i = 0; i < one.size(); ++i) most = std::max(most, std::abs(std::int64_t{one[i]} - other[i]));
+        CHECK(most <= 4);
+
+        constexpr std::uint32_t at = 0x10760, stride = 1280;
+        REQUIRE(console->read_xfb(kAll, std::span(a).subspan(at), stride, 1.0f, 1.7f, 64));
+        copies.begin_copy();
+        REQUIRE(copies.defer_xfb(kAll, at, stride, 1.0f, 1.7f, 64));
+        copies.resolve_all();
+        CHECK((a == b));
+    }
+}
+
+TEST_CASE("a texture copy of a larger EFB is a larger texture of the same image") {
+    const auto large = gx::make_d3d11_backend(true, false, {}, 3);
+    // Left half red, right half blue, with the edge in the middle of a console pixel.
+    large->clear(kAll, 0xFF0000FF, 0, true, true, true);
+    gx::DrawState draw;
+    draw.pixel.stage[0].color = 0x08AFFF;  // the vertex colour
+    draw.pixel.stage[0].alpha = 0x08BFF0;
+    std::array<gx::ClipVertex, 6> v{};
+    constexpr float corners[6][2]{{0, 1}, {1, 1}, {0, -1}, {0, -1}, {1, 1}, {1, -1}};
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        v[i].pos[0] = corners[i][0] ? 1.0f : 2 * 100.5f / 640 - 1, v[i].pos[1] = corners[i][1], v[i].pos[3] = 1;
+        v[i].color[0][2] = v[i].color[0][3] = 1;
+    }
+    large->draw(draw, v);
+    gx::TextureCopy copy;
+    copy.format = EfbCopyFormat::RGBA8;
+    copy.efb_format = 1;
+    copy.filter = {0, 64, 0};
+    const auto ticket = large->begin_texture_copy(copy, {0, 0, 200, 80});
+    REQUIRE(ticket != 0);
+    // The console's size for the game...
+    std::vector<std::uint32_t> texels(200 * 80);
+    large->read_copy(ticket, texels);
+    CHECK((texels[99] & 0xFFFFFF) == 0x0000FF);
+    CHECK((texels[101] & 0xFFFFFF) == 0xFF0000);
+    // ...and three times that to draw with: the middle pixel of the texture, seen from 1:1, is
+    // still split where the edge was.
+    const auto texture = large->copy_texture(ticket, copy.format, TextureFormat::RGBA8, 200, 80);
+    REQUIRE(texture.id != 0);
+    const auto drawn = show(*large, texture, 200, 80);
+    CHECK((drawn[99] & 0xFFFFFF) == 0x0000FF);
+    CHECK((drawn[101] & 0xFFFFFF) == 0xFF0000);
+}
+
 TEST_CASE("a shown copy is the picture the VI decodes from MEM1") { compare_shown(true); }
 TEST_CASE("hardware: a shown copy is the picture the VI decodes from MEM1" * doctest::skip()) { compare_shown(false); }
+TEST_CASE("hardware: a shown copy of a larger EFB is as large" * doctest::skip()) {
+    const auto b = gx::make_d3d11_backend(false, false, {}, 3);
+    std::vector<std::uint8_t> ram(4 << 20);
+    gx::DeferredCopies copies(*b, ram);
+    for (int round = 0; round < 3; ++round) {
+        fill_efb(*b, 7);
+        copies.begin_copy();
+        REQUIRE(copies.defer_xfb({0, 0, 608, 448}, 0x10760, 1216, 1.0f, 1.0f, 64));
+        const auto picture = copies.show(0x10760, 1216, 608, 440);
+        REQUIRE(picture.handle != nullptr);
+        // The first copy was made before anybody wanted to see it.
+        CHECK(picture.width == (round ? 3 * 608 : 608));
+        CHECK(picture.height == (round ? 3 * 440 : 440));
+        copies.resolve_all();
+    }
+}

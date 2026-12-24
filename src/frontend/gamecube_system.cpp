@@ -82,12 +82,12 @@ std::uint8_t stick_byte(std::int16_t pad, bool keys_negative, bool keys_positive
 // The GX's device: Direct3D 11 on the graphics card, or WARP (Direct3D's software rasterizer,
 // always present on Windows 10/11) when the card's device cannot be created. A WARP failure
 // throws gx::BackendError.
-std::unique_ptr<gc::gx::Backend> make_gx_backend(bool anisotropic, const std::filesystem::path& shader_cache) {
+std::unique_ptr<gc::gx::Backend> make_gx_backend(bool anisotropic, const std::filesystem::path& shader_cache, int scale) {
     try {
-        return gc::gx::make_d3d11_backend(false, anisotropic, shader_cache);
+        return gc::gx::make_d3d11_backend(false, anisotropic, shader_cache, scale);
     } catch (const gc::gx::BackendError& e) {
         std::cerr << "Warning: " << e.what() << "; the GameCube GX falls back to WARP (software).\n";
-        return gc::gx::make_d3d11_backend(true, anisotropic, shader_cache);
+        return gc::gx::make_d3d11_backend(true, anisotropic, shader_cache, 1);
     }
 }
 
@@ -95,10 +95,10 @@ std::unique_ptr<gc::gx::Backend> make_gx_backend(bool anisotropic, const std::fi
 
 std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::path& disc, bool cpu_jit,
                                                        bool idle_skip, bool threaded_gx, bool anisotropic,
-                                                       bool async_copies, const std::filesystem::path& shader_cache) {
+                                                       bool async_copies, const std::filesystem::path& shader_cache, int scale) {
     std::unique_ptr<gc::GameCube> machine;
     try {
-        machine = gc::GameCube::create(disc, make_gx_backend(anisotropic, shader_cache));
+        machine = gc::GameCube::create(disc, make_gx_backend(anisotropic, shader_cache, scale));
     } catch (const gc::gx::BackendError& e) {
         std::cerr << "The GameCube GX device (Direct3D 11, hardware and WARP) could not be created: " << e.what() << '\n';
         return nullptr;
@@ -119,7 +119,7 @@ std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::pa
         return nullptr;
     }
     return std::unique_ptr<GameCubeSystem>(new GameCubeSystem(disc, std::move(machine), cpu_jit, idle_skip, threaded_gx, anisotropic,
-                                                                    async_copies, shader_cache));
+                                                                    async_copies, shader_cache, scale));
 }
 
 template <typename F>
@@ -160,7 +160,7 @@ void GameCubeSystem::step_instruction() {
 
 void GameCubeSystem::reset() {
     try {
-        if (auto machine = gc::GameCube::create(disc_, make_gx_backend(anisotropic_, shader_cache_))) {
+        if (auto machine = gc::GameCube::create(disc_, make_gx_backend(anisotropic_, shader_cache_, scale_))) {
             machine->set_tolerant(true);
             machine->set_cpu_jit(cpu_jit_);
             machine->set_idle_skip(idle_skip_);
