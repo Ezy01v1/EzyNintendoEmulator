@@ -224,11 +224,27 @@ float Ui::logo(float x, float y, float height, float progress) {
     return logo::kWidth * k;
 }
 
-void Ui::cover(const Game& game, const std::filesystem::path& path, const Box& b) {
+float Ui::cover_aspect(const Game& game, const std::filesystem::path& path) {
+    float w = 0, h = 0;
+    if (SDL_Texture* texture = picture(path); texture && SDL_GetTextureSize(texture, &w, &h) && h > 0) return std::clamp(w / h, 0.6F, 1.8F);
+    switch (game.console) {
+        case Console::N64: return 1.4F;
+        case Console::GameCube: case Console::Wii: return 0.71F;
+        default: return 1;
+    }
+}
+
+Box Ui::cover_box(const Game& game, const std::filesystem::path& path, const Box& b, bool bottom_left) {
+    const float aspect = cover_aspect(game, path), h = std::min(b.h, b.w / aspect), w = h * aspect;
+    return bottom_left ? Box{b.x, b.y + b.h - h, w, h} : Box{b.x + (b.w - w) / 2, b.y + (b.h - h) / 2, w, h};
+}
+
+void Ui::cover(const Game& game, const std::filesystem::path& path, const Box& box) {
+    const Box b = cover_box(game, path, box);
     const ImU32 accent = console_color(game.console), dark = mix(IM_COL32(12, 8, 10, 255), accent, 0.20F);
     fill(b, dark);
     if (SDL_Texture* texture = picture(path)) {
-        float w = 1, h = 1;
+        float w = 1, h = 1;  // a picture of an odd shape does not fill it
         SDL_GetTextureSize(texture, &w, &h);
         const float k = std::min(b.w / w, b.h / h);
         image(texture, {b.x + (b.w - w * k) / 2, b.y + (b.h - h * k) / 2, w * k, h * k});

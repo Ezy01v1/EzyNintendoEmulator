@@ -39,6 +39,7 @@ struct Settings {
     int game_volume = 80, menu_volume = 50;  // percent
     bool mute = false;
     int dead_zone = 15;  // percent
+    bool covers_online = true;  // looks for the covers that are missing
     bool animations = true, show_speed = false, full_screen = true;
     std::array<ButtonMap, kConsoles> buttons{kDefaultButtons, kDefaultButtons, kDefaultButtons, kDefaultButtons, kDefaultButtons};
     std::map<std::string, GameRecord> games;  // by the game's path in UTF-8

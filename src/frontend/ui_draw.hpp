@@ -84,7 +84,11 @@ public:
 
     // The logo in a box of this height; `progress` 0 to 1 assembles it. Returns its width.
     float logo(float x, float y, float height, float progress = 1);
-    // The chosen picture, or the drawn placeholder.
+    // The part of a box that a game's cover fills: whole, with the shape of its picture or, without
+    // one, of its console's boxes. In the middle, or at the bottom left.
+    [[nodiscard]] float cover_aspect(const Game& game, const std::filesystem::path& picture);
+    [[nodiscard]] Box cover_box(const Game& game, const std::filesystem::path& picture, const Box& box, bool bottom_left = false);
+    // The picture, or the drawn placeholder.
     void cover(const Game& game, const std::filesystem::path& picture, const Box& box);
     void chip(float x, float y, Console console);
     // A round pad button with its letter, or a small key for LB, RB, View and Menu. Returns the width.

@@ -96,6 +96,8 @@ Settings parse_settings(std::string_view text) {
             read_bool(value, settings.animations);
         } else if (key == "show_speed") {
             read_bool(value, settings.show_speed);
+        } else if (key == "covers_online") {
+            read_bool(value, settings.covers_online);
         } else if (key == "full_screen") {
             read_bool(value, settings.full_screen);
         } else if (key.starts_with("buttons")) {
@@ -120,6 +122,7 @@ std::string format_settings(const Settings& settings) {
     out += "dead_zone=" + std::to_string(settings.dead_zone) + '\n';
     out += "animations=" + std::to_string(settings.animations) + '\n';
     out += "show_speed=" + std::to_string(settings.show_speed) + '\n';
+    out += "covers_online=" + std::to_string(settings.covers_online) + '\n';
     out += "full_screen=" + std::to_string(settings.full_screen) + '\n';
     for (std::size_t console = 0; console < settings.buttons.size(); ++console) {
         out += "buttons" + std::to_string(console) + '=';

@@ -165,7 +165,11 @@ std::vector<App::Row> App::rows() {
             out.push_back({.label = "A\xC3\xB1" "adir carpeta", .help = "Tambi\xC3\xA9n se busca en sus subcarpetas",
                            .change = [this](int by) { if (by == 0) open_browser(); }, .text = "+"});
             out.push_back({.label = "Buscar juegos nuevos ahora", .help = "\xC3\x9Asalo despu\xC3\xA9s de copiar juegos a tus carpetas",
-                           .change = [this](int by) { if (by == 0) rescan(); },
+                           .change = [this](int by) {
+                               if (by != 0) return;
+                               ask_again_ = true;
+                               rescan();
+                           },
                            .enabled = !settings_.folders.empty(), .text = scanning_ ? "Buscando\xE2\x80\xA6" : ""});
             break;
         case 1:
@@ -213,6 +217,12 @@ std::vector<App::Row> App::rows() {
         default:
             toggle("Animaciones", "Movimiento suave de portadas y paneles", &Settings::animations);
             toggle("Mostrar velocidad", "Un porcentaje en la esquina mientras juegas; 100 % es la velocidad real", &Settings::show_speed);
+            out.push_back({.label = "Buscar portadas en internet", .help = "Descarga la car\xC3\xA1tula de cada juego una sola vez", .kind = Kind::Switch,
+                           .change = saved([this](int) {
+                               settings_.covers_online = !settings_.covers_online;
+                               look_for_covers();
+                           }),
+                           .on = settings_.covers_online});
             toggle("Abrir en pantalla completa", "Al abrir EzyNintendo", &Settings::full_screen);
             out.push_back({.label = "Acerca de EzyNintendo", .help = "Emulador de GB, GBC, GBA, N64 y GameCube", .kind = Kind::Info,
                            .enabled = false, .text = build_date()});

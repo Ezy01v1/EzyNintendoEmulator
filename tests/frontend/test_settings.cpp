@@ -15,6 +15,7 @@ TEST_CASE("settings survive being written and read") {
     s.game_volume = 35;
     s.mute = true;
     s.animations = false;
+    s.covers_online = false;
     assign(s.buttons[static_cast<std::size_t>(Console::N64)], PadButton::A, PadButton::X);
     auto& game = s.games["E:/Juegos \xC3\xB1/Pok\xC3\xA9mon.gbc"];
     game.last_played = 1'800'000'000;

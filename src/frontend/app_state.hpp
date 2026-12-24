@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "app.hpp"
+#include "cover_art.hpp"
 #include "game_session.hpp"
 #include "library.hpp"
 #include "settings.hpp"
@@ -114,6 +115,8 @@ private:
     void rescan();
     void take_scan();
     void refresh_games();
+    void look_for_covers();
+    void take_covers();
     [[nodiscard]] GameRecord record(const Game& game) const;
     GameRecord& edit_record(const Game& game);
     [[nodiscard]] std::filesystem::path cover_of(const Game& game) const;
@@ -121,6 +124,7 @@ private:
     [[nodiscard]] std::vector<const Game*> tab_games() const;
     [[nodiscard]] std::vector<const Game*> recent_games() const;
     [[nodiscard]] const Game* focused_game() const;
+    [[nodiscard]] Box grid_cell() const;  // only its size
     [[nodiscard]] int grid_columns() const;
     void act_library(Action action);
     void draw_background(std::optional<Console> console);
@@ -128,7 +132,7 @@ private:
     void draw_tabs();
     void draw_home();
     void draw_grid();
-    void draw_tile(const Game& game, const Box& box, bool focused, std::string_view key);
+    Box draw_tile(const Game& game, const Box& box, bool focused, std::string_view key);
     void draw_no_folder();
     void draw_no_games();
     [[nodiscard]] std::vector<Item> option_items();
@@ -202,6 +206,8 @@ private:
     Scan scan_;
     std::vector<Game> games_;                             // shown, favourites first
     std::map<std::filesystem::path, std::filesystem::path> beside_;  // images found next to games
+    std::map<std::filesystem::path, std::filesystem::path> downloaded_;
+    bool ask_again_ = false;  // for the covers that were missing the last time
     int tab_ = 0;                                         // 0 = all, then the consoles in order
     int home_row_ = 0, recent_focus_ = 0, all_focus_ = 0, grid_focus_ = 0, empty_focus_ = 0;
     std::optional<Game> chosen_;                          // of the options panel
@@ -236,6 +242,7 @@ private:
 
     // Last, so that they stop before what they write to goes away.
     std::jthread scanner_, counter_;
+    std::unique_ptr<CoverFetcher> covers_;  // none while capturing
 };
 
 }  // namespace ezy::frontend

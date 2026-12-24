@@ -23,9 +23,10 @@ namespace {
 
 constexpr double kBootSeconds = 1.3;
 constexpr double kSaveEverySeconds = 60;  // of play, so that a power cut loses little
-constexpr float kCard = 880, kCardHeight = 320, kSmall = 232, kGap = 28;  // "Seguir jugando"
-constexpr float kRowCover = 236, kRowPitch = 268, kRowTop = 610;           // "Todos los juegos"
-constexpr float kCell = 258, kCellPitch = 294, kGridTop = 236, kGridPitch = 364;
+constexpr float kCard = 880, kCardHeight = 320, kSmall = 200, kGap = 28;  // "Seguir jugando"
+constexpr float kRowCover = 236, kRowGap = 32, kRowTop = 610;              // "Todos los juegos"
+constexpr float kNarrow = 200;                                            // room for a title under a cover
+constexpr float kCellGap = 36, kGridTop = 236, kCaption = 106;
 constexpr int kKeyColumns = 8, kLetters = 37, kSpaceKey = 37, kEraseKey = 38;
 constexpr std::array<const char*, kLetters> kKeys = {
     "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "\xC3\x91", "O", "P", "Q", "R",
@@ -124,6 +125,7 @@ App::App(SDL_Window* window, SDL_Renderer* renderer, std::filesystem::path folde
     if (!folder_.empty()) {
         settings_path_ = folder_ / "interface.txt";
         settings_ = load_settings(settings_path_);
+        covers_ = std::make_unique<CoverFetcher>(folder_ / "covers");
     }
 }
 
@@ -195,6 +197,7 @@ void App::run() {
             handle(event);
         }
         take_scan();
+        take_covers();
         for (const Action action : nav_.take(now())) {
             if (!playing()) act(action);
         }
@@ -227,6 +230,7 @@ void App::run() {
         }
         render(true);
     }
+    SDL_HideWindow(window_);  // a download may take a moment to stop
     close_session();
     save();
 }
@@ -441,6 +445,7 @@ void App::take_scan() {
 void App::refresh_games() {
     games_.clear();
     beside_.clear();
+    downloaded_.clear();
     for (const Game& game : scan_.games) {
         if (record(game).hidden) continue;
         games_.push_back(game);
@@ -451,6 +456,8 @@ void App::refresh_games() {
             beside_[game.path] = image;
             break;
         }
+        std::error_code ec;
+        if (const auto file = cover_file(folder_ / "covers", game); covers_ && std::filesystem::exists(file, ec)) downloaded_[game.path] = file;
     }
     std::ranges::sort(games_, [this](const Game& a, const Game& b) {
         const bool x = record(a).favorite, y = record(b).favorite;
@@ -459,6 +466,23 @@ void App::refresh_games() {
     step(all_focus_, 0, static_cast<int>(games_.size()));
     step(recent_focus_, 0, static_cast<int>(recent_games().size()));
     step(grid_focus_, 0, static_cast<int>(tab_games().size()) + 1);
+    look_for_covers();
+}
+
+void App::look_for_covers() {
+    if (!covers_) return;
+    std::vector<Game> missing;
+    for (const Game& game : games_) {
+        if (!settings_.covers_online) break;
+        if (cover_of(game).empty() && (ask_again_ || !cover_known_missing(cover_file(folder_ / "covers", game)))) missing.push_back(game);
+    }
+    ask_again_ = false;
+    covers_->look_for(std::move(missing));
+}
+
+void App::take_covers() {
+    if (!covers_) return;
+    for (const Game& game : covers_->take()) downloaded_[game.path] = cover_file(folder_ / "covers", game);
 }
 
 GameRecord App::record(const Game& game) const {
@@ -471,8 +495,10 @@ GameRecord& App::edit_record(const Game& game) { return settings_.games[to_utf8(
 std::filesystem::path App::cover_of(const Game& game) const {
     if (const auto it = settings_.games.find(to_utf8(game.path)); it != settings_.games.end() && !it->second.cover.empty())
         return from_utf8(it->second.cover);
-    const auto it = beside_.find(game.path);
-    return it == beside_.end() ? std::filesystem::path{} : it->second;
+    for (const auto* images : {&beside_, &downloaded_}) {
+        if (const auto it = images->find(game.path); it != images->end()) return it->second;
+    }
+    return {};
 }
 
 std::filesystem::path App::shot_path(const Game& game) const {
@@ -516,7 +542,18 @@ const Game* App::focused_game() const {
     return pick(tab_games(), grid_focus_);
 }
 
-int App::grid_columns() const { return std::max(1, static_cast<int>((ui_.width() - 2 * Ui::kMargin + 36) / kCellPitch)); }
+// The shape of the console's boxes.
+Box App::grid_cell() const {
+    switch (static_cast<Console>(tab_ - 1)) {
+        case Console::N64: return {0, 0, 354, 254};
+        case Console::GameCube: case Console::Wii: return {0, 0, 236, 332};
+        default: return {0, 0, 258, 258};
+    }
+}
+
+int App::grid_columns() const {
+    return std::max(1, static_cast<int>((ui_.width() - 2 * Ui::kMargin + kCellGap) / (grid_cell().w + kCellGap)));
+}
 
 void App::act_library(Action action) {
     if (settings_.folders.empty()) {
@@ -696,7 +733,8 @@ void App::draw_tabs() {
     ui_.pad_button(left + total + 12, y + 28, "RB");
 }
 
-void App::draw_tile(const Game& game, const Box& box, bool focused, std::string_view key) {
+Box App::draw_tile(const Game& game, const Box& room, bool focused, std::string_view key) {
+    const Box box = ui_.cover_box(game, cover_of(game), room, true);
     const float grow = ui_.animate(key, focused ? 1.0F : 0.0F);
     const Box grown = box.grown(8 * grow);
     ui_.cover(game, cover_of(game), grown);
@@ -713,6 +751,7 @@ void App::draw_tile(const Game& game, const Box& box, bool focused, std::string_
         }
     }
     if (focused) launch_box_ = grown;
+    return box;
 }
 
 void App::draw_home() {
@@ -721,29 +760,35 @@ void App::draw_home() {
     ui_.text(Ui::kMargin, 150, played ? "Seguir jugando" : "Para empezar", Type::Strong, colors::kCream);
     float x = Ui::kMargin;
     constexpr float kTop = 206;
+    // The card gives up some of its width so that the others always fit.
+    std::vector<float> slots;
+    float others = 0;
+    for (const Game* game : recents) slots.push_back(std::max(kNarrow, kSmall * ui_.cover_aspect(*game, cover_of(*game))));
+    for (std::size_t i = 0; i < slots.size(); ++i) others += static_cast<int>(i) == recent_focus_ ? 0 : slots[i] + kGap;
+    const float widest = std::min(kCard, ui_.width() - 2 * Ui::kMargin - others);
     for (std::size_t i = 0; i < recents.size(); ++i) {
         const Game& game = *recents[i];
         const bool wide = static_cast<int>(i) == recent_focus_, focused = wide && home_row_ == 0;
         const float e = ui_.animate("wide" + std::to_string(i), wide ? 1.0F : 0.0F);
-        const float w = kSmall + (kCard - kSmall) * e, pad = 24 * e, cover = kSmall + 40 * e;
+        const float w = slots[i] + (widest - slots[i]) * e, pad = 24 * e, cover = kSmall + (kCardHeight - 48 - kSmall) * e;
         const Box card{x, kTop, w, kSmall + (kCardHeight - kSmall) * e};
-        const Box picture{x + pad, kTop + pad, cover, cover};
+        const Box picture{x + pad, kTop + pad, cover * ui_.cover_aspect(game, cover_of(game)), cover};
         ui_.fill(card, faded(colors::kPanel, e), 12);
         ui_.cover(game, cover_of(game), picture);
         ui_.focus_ring(card, focused ? e : 0, 12);
         if (focused) launch_box_ = picture;
         if (e > 0.5F) {
             ui_.set_alpha((e - 0.5F) * 2);
-            const float tx = picture.x + cover + 40, tw = x + w - tx - 24;
+            const float tx = picture.x + picture.w + 40, tw = x + w - tx - 24;
             ui_.chip(tx, kTop + 30, game.console);
             const float used = ui_.paragraph(tx, kTop + 86, tw, game.title, Type::Title, colors::kCream, 2);
-            ui_.text(tx, kTop + 92 + used, played_text(record(game), sample_ ? record(game).last_played : unix_now()), Type::Body, colors::kDim);
+            ui_.paragraph(tx, kTop + 92 + used, tw, played_text(record(game), sample_ ? record(game).last_played : unix_now()), Type::Body, colors::kDim, 1);
             if (focused) ui_.button({tx, kTop + 238, 190, 58}, "Jugar", true, "A");
             ui_.set_alpha(1);
         } else {
             ui_.set_alpha(1 - e * 2);
             ui_.circle(x + 7, kTop + kSmall + 33, 7, console_color(game.console));
-            ui_.paragraph(x + 24, kTop + kSmall + 16, kSmall - 24, game.title, Type::Body, colors::kCream, 2);
+            ui_.paragraph(x + 24, kTop + kSmall + 16, slots[i] - 24, game.title, Type::Body, colors::kCream, 2);
             ui_.set_alpha(1);
         }
         x += w + kGap;
@@ -752,11 +797,13 @@ void App::draw_home() {
     const auto all = tab_games();
     ui_.text(Ui::kMargin, 556, "Todos los juegos", Type::Strong, colors::kCream);
     ui_.text(ui_.width() - Ui::kMargin, 558, games_text(all.size()), Type::Body, colors::kFaint, Align::Right);
-    const float room = ui_.width() - 2 * Ui::kMargin, length = static_cast<float>(all.size()) * kRowPitch - (kRowPitch - kRowCover);
-    const float wanted = std::clamp(static_cast<float>(all_focus_) * kRowPitch - room * 0.55F, 0.0F, std::max(0.0F, length - room));
+    std::vector<float> lefts{0};  // one more than games: where the next one would be
+    for (const Game* game : all) lefts.push_back(lefts.back() + std::max(kNarrow, kRowCover * ui_.cover_aspect(*game, cover_of(*game))) + kRowGap);
+    const float room = ui_.width() - 2 * Ui::kMargin, length = lefts.back() - kRowGap;
+    const float wanted = std::clamp(lefts[static_cast<std::size_t>(all_focus_)] - room * 0.55F, 0.0F, std::max(0.0F, length - room));
     const float scroll = ui_.animate("row-scroll", wanted);
     for (std::size_t i = 0; i < all.size(); ++i) {
-        const Box box{Ui::kMargin + static_cast<float>(i) * kRowPitch - scroll, kRowTop, kRowCover, kRowCover};
+        const Box box{Ui::kMargin + lefts[i] - scroll, kRowTop, lefts[i + 1] - lefts[i] - kRowGap, kRowCover};
         if (box.x > ui_.width() || box.x + box.w < -20) continue;
         const bool focused = home_row_ == 1 && static_cast<int>(i) == all_focus_;
         draw_tile(*all[i], box, focused, "row" + std::to_string(i));
@@ -774,20 +821,22 @@ void App::draw_grid() {
         ui_.text(Ui::kMargin + title + 170, 162, "Los juegos de Wii todav\xC3\xAD" "a no funcionan.", Type::Body, colors::kDim);
 
     const int columns = grid_columns(), count = static_cast<int>(games.size()) + 1;
+    const Box cell = grid_cell();
+    const float pitch = cell.h + kCaption;
     const float rows = static_cast<float>((count - 1) / columns + 1), room = ui_.height() - 120 - kGridTop;
     const float row = static_cast<float>(grid_focus_ / columns);
-    const float scroll = ui_.animate("grid-scroll", std::clamp(row * kGridPitch - (room - kGridPitch), 0.0F, std::max(0.0F, rows * kGridPitch - room)));
+    const float scroll = ui_.animate("grid-scroll", std::clamp(row * pitch - (room - pitch), 0.0F, std::max(0.0F, rows * pitch - room)));
     ui_.clip({0, kGridTop - 24, ui_.width(), room + 24});
     for (int i = 0; i < count; ++i) {
-        const Box box{Ui::kMargin + static_cast<float>(i % columns) * kCellPitch,
-                      kGridTop + static_cast<float>(i / columns) * kGridPitch - scroll, kCell, kCell};
-        if (box.y > ui_.height() || box.y + kGridPitch < kGridTop - 24) continue;
+        const Box box{Ui::kMargin + static_cast<float>(i % columns) * (cell.w + kCellGap),
+                      kGridTop + static_cast<float>(i / columns) * pitch - scroll, cell.w, cell.h};
+        if (box.y > ui_.height() || box.y + pitch < kGridTop - 24) continue;
         const bool focused = i == grid_focus_;
         const std::string key = "grid" + std::to_string(i);
         if (i + 1 < count) {
             const Game& game = *games[static_cast<std::size_t>(i)];
-            draw_tile(game, box, focused, key);
-            if (console == Console::Wii) ui_.fill(box, IM_COL32(12, 8, 10, 150));
+            const Box drawn = draw_tile(game, box, focused, key);
+            if (console == Console::Wii) ui_.fill(drawn, IM_COL32(12, 8, 10, 150));
             ui_.paragraph(box.x, box.y + box.h + 18, box.w, game.title, Type::Body, focused ? colors::kCream : colors::kDim, 2);
         } else {
             const float grow = ui_.animate(key, focused ? 1.0F : 0.0F);
@@ -795,8 +844,8 @@ void App::draw_grid() {
             ui_.fill(grown, colors::kPanel);
             ui_.outline(grown, colors::kLine, 3);
             ui_.focus_ring(grown, grow);
-            ui_.folder_icon(box.x + box.w / 2 - 38, box.y + 74, 76, focused ? colors::kCream : colors::kFaint);
-            ui_.text(box.x + box.w / 2, box.y + 156, "A\xC3\xB1" "adir carpeta", Type::Body, colors::kDim, Align::Center);
+            ui_.folder_icon(box.x + box.w / 2 - 38, box.y + box.h / 2 - 55, 76, focused ? colors::kCream : colors::kFaint);
+            ui_.text(box.x + box.w / 2, box.y + box.h / 2 + 27, "A\xC3\xB1" "adir carpeta", Type::Body, colors::kDim, Align::Center);
         }
     }
     ui_.unclip();
