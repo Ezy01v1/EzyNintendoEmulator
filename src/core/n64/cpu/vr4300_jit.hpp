@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -42,8 +43,10 @@ struct GuestOffsets {
                   idle_candidate = 0;
 };
 
-// The VR4300 CPU JIT: compiles blocks of kernel-mode kseg0 code from direct RAM and runs
-// them in place of Vr4300::step(), with the same result instruction for instruction.
+// The VR4300 CPU JIT: compiles blocks of kernel-mode code from direct RAM and runs them in
+// place of Vr4300::step(), with the same result instruction for instruction. The code is in
+// kseg0 or, in kuseg, wherever the TLB maps it (GoldenEye 007 pages its code in from the
+// cartridge); a page the TLB misses is left to the interpreter, which raises the exception.
 // A block ends after a branch and its delay slot, before an OutOfBlock instruction, at
 // kMaxBlockInstructions, or at the end of its 4 KiB page or of direct RAM. A delay slot
 // is native or in place like any other instruction, except after BC1* (in place itself),
@@ -105,6 +108,9 @@ private:
     static std::uint32_t native_code_write(jit::Context* ctx, std::uint32_t paddr, std::uint32_t bytes) noexcept;
     void verify(const jit::Block& block) const;
     [[nodiscard]] std::uint32_t mode_key() const;
+    // Where the code at `pc` is in direct RAM, and its block key (`mode`, plus the virtual page
+    // when mapped: the block's branches and links depend on it). False: the interpreter's.
+    [[nodiscard]] bool locate(std::uint64_t pc, std::uint32_t mode, std::uint32_t& paddr, std::uint32_t& key);
     [[nodiscard]] bool kernel_mode() const;
     const jit::Block* compile(std::uint32_t paddr, std::uint32_t key);
     void retire(std::uint64_t cycles, std::uint64_t instructions, std::uint64_t until_compare);
@@ -115,6 +121,13 @@ private:
     jit::Context ctx_{};
     jit::PageBarrierView barrier_view_{};  // ctx_.barrier while the bus has one (execute())
     GuestOffsets offsets_;
+    // Recent translations of mapped code, by virtual page; valid for one TLB version and ASID.
+    struct MappedPage {
+        std::uint32_t virtual_page = ~0U, physical_page = 0;
+    };
+    std::array<MappedPage, 64> mapped_{};
+    std::uint32_t mapped_version_ = 0;
+    std::uint8_t mapped_asid_ = 0;
     bool available_ = false;
     bool check_ = false;
     bool code_changed_ = false;  // invalidate_ram() dropped a block since run() cleared it

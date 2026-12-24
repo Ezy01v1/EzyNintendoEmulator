@@ -68,12 +68,25 @@ const Block& BlockCache::insert(const Block& block, std::span<const BlockExit> e
     return *stored;
 }
 
+// Whether [begin, end) touches a word of a block inserted in `page` since its last invalidation.
+bool BlockCache::holds_code(std::uint32_t page, std::uint32_t begin, std::uint32_t end) const {
+    if (!top_[page]) return false;
+    const std::uint32_t base = page << CodePages::kPageShift;
+    const std::uint32_t first = begin > base ? (begin - base) >> 2 : 0;
+    const std::uint32_t last = std::min((end - 1 - base) >> 2, kSlots - 1);
+    for (std::uint32_t w = first; w <= last; ++w) {
+        if (top_[page][w] != nullptr || covered_[page][w] != 0) return true;
+    }
+    return false;
+}
+
 bool BlockCache::invalidate(std::uint32_t begin, std::uint32_t end) {
     if (end <= begin || top_.empty()) return false;
     const std::uint32_t last = std::min<std::uint32_t>((end - 1) >> CodePages::kPageShift,
                                                        static_cast<std::uint32_t>(top_.size()) - 1);
     bool dropped = false;
     for (std::uint32_t p = begin >> CodePages::kPageShift; p <= last; ++p) {
+        if (keep_untouched_ && !holds_code(p, begin, end)) continue;
         if (top_[p]) {
             const Block** slots = top_[p].get();
             for (std::uint32_t i = 0; i < kSlots; ++i) {
