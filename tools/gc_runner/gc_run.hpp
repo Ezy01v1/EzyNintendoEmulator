@@ -45,6 +45,7 @@ inline void print_stats(std::ostream& out, const gc::Stats& s) {
     for (std::size_t i = 0; i < gc::kGxCommandCount; ++i) out << ' ' << kCommands[i] << '=' << s.gx_commands_last_field[i];
     out << " | primitives " << s.gx_primitives_last_field << " vertices " << s.gx_vertices_last_field << " | DSP mails "
         << s.dsp_mails << '\n';
+    out.flush();  // so that whoever reads it can time it
 }
 
 // Goal 1's criterion over consecutive fields: the longest run in which every field had FIFO

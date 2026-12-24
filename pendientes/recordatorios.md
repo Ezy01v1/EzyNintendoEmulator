@@ -4,7 +4,7 @@ Este archivo es la memoria compartida del proyecto entre PCs y cuentas de Claude
 **Claude: léelo al empezar cada sesión y actualízalo al terminar** (qué se hizo, qué quedó pendiente).
 Responder siempre en español; código, commits y PRs en inglés.
 
-_Última actualización: 2026-12-23_
+_Última actualización: 2026-12-24_
 
 > **Perfil actualizado y SHADE (2026-11-15): nuevo atajo descartado.**
 > Con rectángulos constantes ya activos: 8258 muestras, 0 errores de captura;
@@ -1964,5 +1964,57 @@ Los consigue él; discos de GameCube en versión USA. En negrita, por dónde emp
 - **N64:** **Super Mario 64**, **Star Fox 64**, **Ocarina of Time**, GoldenEye
   007, Banjo-Kazooie, F-Zero X, Super Smash Bros., Paper Mario, Donkey Kong
   64, Wave Race 64.
-- Límites que ya se conocen en N64: solo se guarda EEPROM de 4 Kbit y Controller
-  Pak; faltan SRAM, FlashRAM y EEPROM de 16 Kbit, y las texturas RGBA32 y YUV.
+- N64 ya guarda en SRAM, FlashRAM, EEPROM de 4 y 16 Kbit y Controller Pak
+  (2026-12-24). Siguen faltando las texturas YUV y el Rumble Pak.
+
+### 2026-12-24 (madrugada) — Guardado de N64 y prueba de 12 juegos
+
+El usuario se fue a dormir y dejó 4 juegos de GBA, 5 de N64 y 3 de GameCube. Los
+zip se extrajeron junto a los originales, cada uno en su carpeta (los de GameCube
+eran 7z con nombre `.zip`). Ningún juego se probó a mano: todo con pulsaciones
+automáticas de los runners (`--press`, y `--save`/`--saves`/`--card`).
+
+**Hecho (rama `gc/indirect`):**
+- **N64, guardado:** `cart_save.*` (SRAM, FlashRAM) y `pif.*` (EEPROM de 16 Kbit,
+  Controller Pak, desafío del CIC 6105). El tipo sale del ID del cartucho.
+  Archivos junto a la ROM: `.eep`, `.sra`, `.fla`, `.mpk`.
+- **N64, arranque del CIC 6105:** Ocarina of Time y Donkey Kong 64 no arrancaban.
+  Faltaban el código del IPL2 en IMEM, dos registros y el tiempo de leer el
+  semáforo desde el RSP.
+- **N64, comparar denormales** ya no lanza excepción (Donkey Kong 64 se paraba al
+  entrar al menú). n64-systemtest pasa de 737 a **449 fallos** de 3721.
+- **N64, gráficos:** texturas RGBA32, rectángulos girados, «color on coverage»
+  (la línea diagonal de Mario 64), imágenes de 8 bits, rectángulos con
+  profundidad.
+- **N64, velocidad:** el JIT de CPU ejecuta código que pasa por la TLB (GoldenEye:
+  arranque 8 → 40 campos/s, jugando 5 → 15) y no recompila si solo cambian datos
+  de la misma página (Ocarina, 35 → 46). `--cpu-jit` queda activado por defecto.
+- **GB y GBA con mando** (antes solo teclado).
+- **GameCube:** modos analógicos del mando 0-7 (Luigi's Mansion no arrancaba),
+  ajuste de rango de la niebla (Twilight Princess dejaba dibujos fuera) y
+  coordenadas de relieve o emboss (Luigi's Mansion).
+
+**Resultado de cada juego:**
+| Juego | Hasta dónde llegó | Velocidad |
+|---|---|---|
+| Minish Cap, Metroid Fusion, Pokémon Emerald, Ultra Violet | intro y primeros minutos | 2x o más sin ventana |
+| Super Mario 64 | castillo | ~45-58 campos/s de 60 |
+| Star Fox 64 | intro de Corneria | ~45 |
+| Ocarina of Time | nombre, partida e inicio de la historia | ~35-50 |
+| Donkey Kong 64 | menú e intro | ~25-50 |
+| GoldenEye 007 | primera misión | ~10-15 |
+| Luigi's Mansion | paseando por la mansión | 100-160 % a 3x |
+| Smash Bros. Melee | combate completo | 110-140 % a 3x (54-90 % los primeros 10 s, al crear shaders) |
+| Twilight Princess | Link en Ordon, menús, partida creada | 110-140 % a 3x |
+
+Comprobado: Release 255/255, Debug 13/13 y las
+20 imágenes de la carrera de Mario Kart Double Dash idénticas.
+
+**Pendiente:**
+- [ ] **N64 más rápido:** es lo que más se nota. GoldenEye va al 20-25 %. El tiempo
+      se va en el RSP interpretado y en esperar al RDP por software; el camino es
+      HLE de F3D/F3DEX2 o un RDP en la GPU. El JIT del RSP apenas cambia nada.
+- [ ] N64: puntos de color en bordes (horizonte de Ocarina, borde de Mario 64).
+- [ ] Spider-Man (N64) se ve oscuro en textos y escenas; ya era así antes de hoy.
+- [ ] GameCube: lectura del EFB por la CPU (brillo del sol en Twilight Princess).
+- [ ] Que el usuario pruebe con su mando los 12 juegos, sobre todo sonido.

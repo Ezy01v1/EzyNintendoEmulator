@@ -56,7 +56,7 @@ foreach(rom IN LISTS EZY_PETERLEMON_ROMS)
 endforeach()
 
 # n64-systemtest through the CPU JIT. The runner exits 0 only when no base test fails, and
-# 737 of 3721 are known failures (same set as the interpreter), so the summary line is the
+# 449 of 3721 are known failures (same set as the interpreter), so the summary line is the
 # check: PASS_REGULAR_EXPRESSION replaces the exit code. A changed baseline (a fix, or a new
 # failure) must update the count here.
 if(EZY_N64_CPU_JIT AND EZY_HOST_X64 AND EXISTS ${EZY_N64_ROMS}/n64-systemtest.z64)
@@ -64,5 +64,5 @@ if(EZY_N64_CPU_JIT AND EZY_HOST_X64 AND EXISTS ${EZY_N64_ROMS}/n64-systemtest.z6
              COMMAND ezy_n64_runner ${EZY_N64_ROMS}/n64-systemtest.z64 --rdp-threaded --isviewer 60 --cpu-jit
              CONFIGURATIONS Release)
     set_tests_properties(n64_systemtest_cpu_jit PROPERTIES
-        PASS_REGULAR_EXPRESSION "Base: Failed 737 of 3721 tests" TIMEOUT 180)
+        PASS_REGULAR_EXPRESSION "Base: Failed 449 of 3721 tests" TIMEOUT 180)
 endif()

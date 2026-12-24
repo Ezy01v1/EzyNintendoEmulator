@@ -103,6 +103,17 @@ TEST_CASE("denormal operand raises unimplemented operation") {
     CHECK((f.cpu.cop1().fcr31() & kCauseE) != 0);
 }
 
+TEST_CASE("compares take denormal operands") {
+    CpuFixture f;
+    fpu_ready(f, true);
+    f.cpu.set_gpr(t0, 0x804C70A0);  // a pointer, as a single: a negative denormal
+    f.load({mtc1(t0, 1), mtc1(0, 2), fop(kS, 2, 1, 0, 0x32), cfc1(t1, 31), fop(kS, 2, 1, 0, 0x3C), cfc1(t2, 31)});
+    f.run(6);
+    CHECK((f.cpu.gpr(t1) & (1U << 23)) == 0);  // C.EQ.S: not zero
+    CHECK((f.cpu.gpr(t2) & (1U << 23)) != 0);  // C.LT.S: below it
+    CHECK((f.cpu.cop1().fcr31() & kCauseE) == 0);
+}
+
 TEST_CASE("CVT.W.S out of range raises unimplemented operation") {
     CpuFixture f;
     fpu_ready(f, true);

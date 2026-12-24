@@ -303,7 +303,7 @@ int run(int raw_argc, char* raw_argv[]) {
                      "Hold buttons: --hold NAME[+NAME...][@FIELD] (A B Z Start Up Down Left Right L R CU CD\n"
                      "         CL CR; from field FIELD, default 0; screenshot, series, dump-state, benchmark)\n"
                      "Press buttons: --press FIELD:NAME[+NAME...][:FIELDS], repeatable (the same names, and SU SD SL SR\n"
-                     "         for the stick; 6 fields unless told; screenshot and series)\n"
+                     "         for the stick; 6 fields unless told; screenshot, series and pc)\n"
                      "Saves: --saves <prefix> loads <prefix>.eep, .sra, .fla and .mpk and writes them back (series)\n"
                      "Screenshot options: --rdp-trace <out.bin> [--trace-from <field>]\n"
                      "Screenshot, series and benchmark: --vi-output (save the VI's filtered 640x480\n"
@@ -478,6 +478,7 @@ int run(int raw_argc, char* raw_argv[]) {
     if (mode == "--pc") {
         const int frames = argc > 3 ? std::atoi(args[3]) : 10;
         for (int i = 0; i < frames; ++i) {
+            press(i);
             n64->run_frame();
             std::printf("frame %3d  pc %016llX  cause %08llX  status %08llX  epc %016llX  badvaddr %016llX\n", i,
                         static_cast<unsigned long long>(n64->cpu().pc()),

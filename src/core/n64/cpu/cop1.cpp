@@ -5,7 +5,8 @@
 // differently from a plain IEEE unit (VR4300 manual, chapter 7, "FPU Exceptions"):
 //  - NaN or denormal operands of arithmetic, and denormal results unless FCR31.FS flushes
 //    them, raise the unimplemented operation exception (cause bit E). E is always enabled.
-//    Compares do handle NaNs (PeterLemon FPUCompare), with the pre-2008 MIPS encoding:
+//    Compares handle denormals (Donkey Kong 64 compares pointers left where a list's keys
+//    were) and NaNs (PeterLemon FPUCompare), the latter with the pre-2008 MIPS encoding:
 //    the top fraction bit *set* means signalling, so the default NaN is quiet.
 //  - Converting NaN, infinity or an out-of-range value to an integer is unimplemented too.
 //  - An enabled exception leaves the destination untouched and doesn't set the flags.
@@ -205,11 +206,9 @@ void Vr4300::execute_cop1(std::uint32_t instr) {
         bool unordered, less, equal, snan;
         if (is_s) {
             const float a = std::bit_cast<float>(src32(fs, fr)), b = std::bit_cast<float>(src32(ft, fr));
-            if (is_denormal(a) || is_denormal(b)) return unimplemented();
             unordered = std::isnan(a) || std::isnan(b), less = a < b, equal = a == b, snan = is_snan(a) || is_snan(b);
         } else {
             const double a = std::bit_cast<double>(src64(fs, fr)), b = std::bit_cast<double>(src64(ft, fr));
-            if (is_denormal(a) || is_denormal(b)) return unimplemented();
             unordered = std::isnan(a) || std::isnan(b), less = a < b, equal = a == b, snan = is_snan(a) || is_snan(b);
         }
         // Conditions 8-15 are the signalling ones: any NaN is invalid.
