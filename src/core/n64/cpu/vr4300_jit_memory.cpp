@@ -33,6 +33,7 @@ struct NativeAccess {
     unsigned bytes = 0;  // 0: not a native access
     bool store = false;
     Op extend = Op::Const;  // a load's sign extension (Sext8/16/32), Op::Const for none
+    bool fpu = false;       // to or from a COP1 register
 };
 
 NativeAccess native_access(std::uint32_t instr, bool allow_64bit) {
@@ -49,6 +50,10 @@ NativeAccess native_access(std::uint32_t instr, bool allow_64bit) {
         case 0x27: return allow_64bit ? NativeAccess{4, false, Op::Const} : NativeAccess{};  // LWU
         case 0x37: return allow_64bit ? NativeAccess{8, false, Op::Const} : NativeAccess{};  // LD
         case 0x3F: return allow_64bit ? NativeAccess{8, true} : NativeAccess{};              // SD
+        case 0x31: return {4, false, Op::Const, true};  // LWC1
+        case 0x35: return {8, false, Op::Const, true};  // LDC1
+        case 0x39: return {4, true, Op::Const, true};   // SWC1
+        case 0x3D: return {8, true, Op::Const, true};   // SDC1
         default: return {};
     }
 }
@@ -69,11 +74,23 @@ bool emit_memory(BlockBuilder& b, std::uint32_t instr) {
     const int rt = static_cast<int>((instr >> 16) & 31);
     const auto offset = static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int16_t>(instr & 0xFFFF)));
 
+    if (access.fpu) b.require_fpu();
     const Value vaddr = offset == 0 ? b.gpr(base) : ir.binary(Op::Add, b.gpr(base), b.i64(offset));
     const jit::ExitId before = b.exit_before();
     const Value paddr = ir.map_address(vaddr, access.bytes, access.store, before);
     ir.barrier(paddr, access.bytes, access.store, before);
 
+    if (access.fpu) {
+        const Type type = access.bytes == 4 ? Type::I32 : Type::I64;
+        const std::uint32_t reg = access.bytes == 4 ? b.fpr32(rt) : b.fpr64(rt);
+        if (!access.store) {
+            ir.store_guest(reg, ir.load_ram(type, paddr, access.bytes));
+            return true;
+        }
+        ir.store_ram(paddr, ir.load_guest(type, reg), access.bytes);
+        b.exit_after_if(ir.note_ram_write(paddr, access.bytes), 1);
+        return true;
+    }
     if (!access.store) {
         Value value = ir.load_ram(Type::I64, paddr, access.bytes);  // zero-extended
         if (access.extend != Op::Const) value = ir.convert(access.extend, Type::I64, value);

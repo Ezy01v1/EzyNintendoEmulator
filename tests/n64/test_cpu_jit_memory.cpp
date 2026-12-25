@@ -60,7 +60,7 @@ void run_to_stop(Twin& t, const std::vector<std::uint32_t>& w, std::uint32_t sta
 
 TEST_CASE("CPU JIT classifies the aligned loads and stores as native, the rest as memory") {
     for (const std::uint32_t w : {lb(8, 28, 0), lbu(8, 28, 0), lh(8, 28, 0), lhu(8, 28, 0), lw(8, 28, 0), sb(8, 28, 0),
-                                  sh(8, 28, 0), sw(8, 28, 0)}) {
+                                  sh(8, 28, 0), sw(8, 28, 0), lwc1(0, 28, 0)}) {
         CAPTURE(w);
         CHECK(classify(w, true) == Kind::Native);
         CHECK(classify(w, false) == Kind::Native);
@@ -71,7 +71,7 @@ TEST_CASE("CPU JIT classifies the aligned loads and stores as native, the rest a
         CHECK(classify(w, false) == Kind::Memory);
     }
     for (const std::uint32_t w : {lwl(8, 28, 0), lwr(8, 28, 0), sdl(8, 28, 0), sdr(8, 28, 0), ll(8, 28, 0),
-                                  sc(8, 28, 0), lwc1(0, 28, 0)}) {
+                                  sc(8, 28, 0)}) {
         CAPTURE(w);
         CHECK(classify(w, true) == Kind::Memory);
     }

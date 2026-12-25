@@ -1,5 +1,5 @@
 // VR4300 JIT: the branches as native code, with the interpreter's exact results
-// (Vr4300::branch and its callers in vr4300_ops.cpp):
+// (Vr4300::branch and its callers in vr4300_ops.cpp and cop1.cpp):
 //  - targets come from the virtual address of the delay slot (the block's);
 //  - the links (JAL, JALR, the REGIMM -AL forms) are the branch's address + 8, written
 //    after the compared or jumped-to register was read (JALR rd == rs jumps to the old
@@ -64,7 +64,7 @@ Test test_of(std::uint32_t instr) {
 }  // namespace
 
 bool emit_branch(BlockBuilder& b, std::uint32_t instr) {
-    if (!is_branch(instr) || (instr >> 26) == 0x11) return false;  // BC1* runs in place
+    if (!is_branch(instr)) return false;
     jit::IrBuilder& ir = b.ir();
     const std::uint32_t op = instr >> 26;
     const int rs = static_cast<int>((instr >> 21) & 31);
@@ -87,11 +87,20 @@ bool emit_branch(BlockBuilder& b, std::uint32_t instr) {
         return true;
     }
 
-    const bool likely = op >= 0x14 || (op == 0x01 && (rt & 2) != 0);
+    const bool likely = op >= 0x14 || ((op == 0x01 || op == 0x11) && (rt & 2) != 0);
     const auto offset = static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int16_t>(instr & 0xFFFF)));
     const std::uint64_t target = slot + (offset << 2);
-    const Test test = test_of(instr);
-    const Value s = b.gpr(rs);
+    Test test;
+    Value s;
+    if (op == 0x11) {  // BC1F BC1T: FCR31's condition bit against 0
+        b.require_fpu();
+        test.cond = (rt & 1) ? Cond::Ne : Cond::Eq;
+        s = ir.convert(jit::Op::Zext32, jit::Type::I64,
+                       ir.binary(jit::Op::And, ir.load_guest(jit::Type::I32, b.fcr31()), b.i32(Cop1::kCondition)));
+    } else {
+        test = test_of(instr);
+        s = b.gpr(rs);
+    }
     const Value t = test.two_regs ? b.gpr(rt) : b.i64(0);
     if (op == 0x01 && (rt & 0x10) != 0) b.set_gpr(31, b.i64(link));  // -AL: even when not taken
 

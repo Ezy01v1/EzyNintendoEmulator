@@ -63,6 +63,23 @@ void BlockBuilder::set_gpr(int index, jit::Value value) {
 
 jit::Value BlockBuilder::idle_candidate() { return ir_.load_guest(jit::Type::I64, offsets_.idle_candidate); }
 
+void BlockBuilder::require_fpu() {
+    if (fpu_checked_) return;
+    fpu_checked_ = true;
+    const jit::Value usable = ir_.binary(jit::Op::And, ir_.load_guest(jit::Type::I32, offsets_.status), i32(Cop0::kCU1));
+    exit_before_if(ir_.compare(jit::Cond::Eq, usable, i32(0)));
+}
+
+// As Cop1::read32() and read64() pick them. The host is little-endian.
+std::uint32_t BlockBuilder::fpr32(int reg) const {
+    const auto n = static_cast<std::uint32_t>(reg);
+    return offsets_.fpr + (fr_ ? 8 * n : 8 * (n & ~1U) + 4 * (n & 1));
+}
+
+std::uint32_t BlockBuilder::fpr64(int reg) const {
+    return offsets_.fpr + 8 * static_cast<std::uint32_t>(fr_ ? reg : reg & ~1);
+}
+
 void BlockBuilder::set_idle_candidate(jit::Value value) { ir_.store_guest(offsets_.idle_candidate, value); }
 
 jit::Value BlockBuilder::next_value() { return next_is_imm_ ? i64(next_imm_) : next_; }
@@ -205,6 +222,10 @@ Vr4300Jit::Vr4300Jit(Vr4300& cpu, CpuBus& bus, std::size_t code_budget)
     offsets_.in_delay_slot = offset_of(cpu, &cpu.in_delay_slot_);
     offsets_.branch_taken = offset_of(cpu, &cpu.branch_taken_);
     offsets_.idle_candidate = offset_of(cpu, &cpu.idle_candidate_);
+    offsets_.status = offset_of(cpu, &cpu.cop0_.raw(Cop0::kStatus));
+    offsets_.fpr = offset_of(cpu, cpu.cop1_.fprs());
+    offsets_.fcr31 = offset_of(cpu, &cpu.cop1_.fcr31_ref());
+    offsets_.fpu = reinterpret_cast<std::uint64_t>(&cpu.cop1_);
     ctx_.guest = reinterpret_cast<std::uint8_t*>(&cpu);
     ctx_.ram = bus.direct_ram();
     ctx_.ram_size = bus.direct_ram_size();
@@ -271,23 +292,27 @@ void Vr4300Jit::flush() {
     ++generation_;
 }
 
+// A block key: bits 0 and 20 mode_key(), bit 31 mapped code, bits 1-19 then its virtual page.
+namespace {
+constexpr std::uint32_t kFrKey = 0x00100000U;
+}
+
 bool Vr4300Jit::kernel_mode() const { return cpu_.mode() == Vr4300::Mode::Kernel; }
 
-// What the compiled code depends on besides the words: whether 64-bit ops are allowed.
-// CU1 and FR are left out on purpose: COP1 runs in place and the interpreter checks them
-// itself, while libultra flips CU1 between threads (on MK64 most compiles were replacements
-// of the same address for the other CU1 value). A native FPU must add them back, with
-// several keys per address so both variants stay cached.
-std::uint32_t Vr4300Jit::mode_key() const { return cpu_.allow_64bit_ops() ? 1U : 0U; }
+// What the compiled code depends on besides the words: whether 64-bit ops are allowed, and
+// Status.FR. CU1 is left out on purpose, and checked by the code: libultra flips it between
+// threads (on MK64 most compiles were replacements of the same address for the other value).
+std::uint32_t Vr4300Jit::mode_key() const {
+    return (cpu_.allow_64bit_ops() ? 1U : 0U) | ((cpu_.cop0_.status() & Cop0::kFR) != 0 ? kFrKey : 0U);
+}
 
 namespace {
 
-// A block key: bit 0 mode_key(), bit 31 mapped code, bits 1-19 then its virtual page.
-constexpr std::uint32_t kMappedKey = 0x80000000U;
+constexpr std::uint32_t kMappedKey = 0x80000000U, kPageKey = 0x000FFFFEU;
 
 std::uint64_t block_address(std::uint32_t paddr, std::uint32_t key) {
     if (!(key & kMappedKey)) return kKseg0 + paddr;
-    return (((key & ~kMappedKey) >> 1) << 12) | (paddr & 0xFFFU);
+    return (std::uint64_t{(key & kPageKey) >> 1} << 12) | (paddr & 0xFFFU);
 }
 
 }  // namespace
@@ -341,12 +366,10 @@ std::uint64_t Vr4300Jit::run(std::uint32_t instr, std::uint64_t flags, std::uint
     // Extra cycles: done + extra + remaining static = the block's static cycles + extra. If
     // that reaches the budget, leave now (only this instruction may overshoot it).
     if (cycles > 1 && ctx_.extra_cycles + static_cast<std::int64_t>(block_cycles) >= ctx_.budget) return kAfter;
-    // A branch-likely not taken skipped its delay slot: the block must not run it.
-    if ((flags & kFlagBranch) && !cpu_.branch_taken_) return kSkip;
     return kOk;
 }
 
-// A native instruction is emitted by emit_alu (an overflow leaves before it), emit_branch
+// A native instruction is emitted by emit_alu (an overflow leaves before it), emit_fpu, emit_branch
 // (a likely branch not taken leaves after it, its slot nullified) or emit_memory (an
 // access outside kseg0 RAM, unaligned, or that must wait for the renderer leaves before
 // it; a store that dropped compiled code leaves after it, kExitAfter). For an
@@ -354,7 +377,6 @@ std::uint64_t Vr4300Jit::run(std::uint32_t instr, std::uint64_t flags, std::uint
 // the block's static cycles), then leave if it says so:
 //   kBefore  -> {i}       it did not run (ExitBefore) or a host error interrupted it
 //   kAfter   -> {i+1}     exception, code change, or its extra cycles reached the budget
-//   kSkip    -> {i+1}     an in-place likely branch (BC1*L) skipped the slot: a normal end
 const jit::Block* Vr4300Jit::compile(std::uint32_t paddr, std::uint32_t key) {
     const auto started = std::chrono::steady_clock::now();
     ++generation_;  // a block may be replaced, or all of them dropped
@@ -411,17 +433,17 @@ const jit::Block* Vr4300Jit::compile(std::uint32_t paddr, std::uint32_t key) {
     std::uint32_t static_cycles = 0;
     for (std::uint32_t i = 0; i < n; ++i) {
         const std::uint32_t w = words[i];
-        // The slot of an in-place branch (BC1*) stays in place: only the CPU knows the
-        // next_pc_ that branch left.
-        const bool after_in_place_branch = i > 0 && is_branch(words[i - 1]) && native_cycles[i - 1] == 0;
-        if (!after_in_place_branch && classify(w, allow_64bit) == Kind::Native) {
-            native_cycles[i] = is_branch(w) || memory_access(w).bytes != 0 ? 1 : alu_cycles(w, allow_64bit);
+        if (classify(w, allow_64bit) == Kind::Native) {
+            native_cycles[i] = is_branch(w) || memory_access(w).bytes != 0 ? 1
+                               : (w >> 26) == 0x11                         ? fpu_cycles(w, allow_64bit)
+                                                                           : alu_cycles(w, allow_64bit);
         }
         static_cycles += native_cycles[i] != 0 ? native_cycles[i] : 1;
     }
 
     jit::IrBuilder b;
-    BlockBuilder builder(b, offsets_, block_address(paddr, key), allow_64bit, ctx_.ram_size);
+    BlockBuilder builder(b, offsets_, block_address(paddr, key), allow_64bit, (key & kFrKey) != 0,
+                         ctx_.ram_size);
     const auto is = [&](jit::Value r, Status st) {
         return b.compare(jit::Cond::Eq, r, b.constant(jit::Type::I64, st));
     };
@@ -432,21 +454,18 @@ const jit::Block* Vr4300Jit::compile(std::uint32_t paddr, std::uint32_t key) {
                 if (!emit_branch(builder, w)) throw std::logic_error("CPU JIT: a native branch has no emitter");
                 continue;  // emit_branch ended it
             }
-            if (!emit_memory(builder, w) && !emit_alu(builder, w)) {
+            if (!emit_memory(builder, w) && !emit_fpu(builder, w) && !emit_alu(builder, w)) {
                 throw std::logic_error("CPU JIT: a Native instruction has no emitter");
             }
             builder.end_native(native_cycles[i]);
             continue;
         }
         builder.sync();
-        // A native load or store left in place (the slot of BC1*) still needs the memory checks.
-        const std::uint64_t flags =
-            (memory_access(w).bytes != 0 ? kFlagMemory : 0) | (is_branch(w) ? kFlagBranch : 0);
+        const std::uint64_t flags = memory_access(w).bytes != 0 ? kFlagMemory : 0;
         const jit::Value r = b.call(&run_instruction, b.constant(jit::Type::I64, w),
                                     b.constant(jit::Type::I64, flags), b.constant(jit::Type::I64, static_cycles));
         b.exit_if(is(r, kBefore), builder.helper_exit(kExitBefore, false));
         b.exit_if(is(r, kAfter), builder.helper_exit(kExitAfter, true));
-        if (flags & kFlagBranch) b.exit_if(is(r, kSkip), builder.helper_exit(kExitNormal, true));
         builder.end_in_place();
     }
     builder.finish();

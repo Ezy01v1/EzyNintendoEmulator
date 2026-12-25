@@ -25,6 +25,8 @@ public:
     [[nodiscard]] std::uint64_t fpr_bits(int index) const { return fpr_[static_cast<std::size_t>(index)]; }
     void set_fpr_bits(int index, std::uint64_t value) { fpr_[static_cast<std::size_t>(index)] = value; }
 
+    [[nodiscard]] const std::uint64_t* fprs() const { return fpr_.data(); }  // for native code
+
     [[nodiscard]] std::uint32_t read32(int reg, bool fr) const;
     void write32(int reg, std::uint32_t value, bool fr);
     [[nodiscard]] std::uint64_t read64(int reg, bool fr) const;

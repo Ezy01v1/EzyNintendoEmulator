@@ -16,12 +16,13 @@ namespace ezy::n64 {
 // How a block treats an instruction (vr4300_jit_decode.cpp):
 //   Native      translated to IR: the integer ALU (vr4300_jit_alu.cpp), the 64-bit ops
 //               only when allow_64bit (else InPlace: the interpreter raises RI); every
-//               branch but BC1* (vr4300_jit_branch.cpp); LB LBU LH LHU LW SB SH SW, and
-//               LWU LD SD only when allow_64bit (vr4300_jit_memory.cpp), which leave the
-//               block before themselves unless they are aligned kseg0 accesses inside
-//               direct RAM that the threaded RDP's barrier lets through
-//   InPlace     Vr4300::execute_in_place, called from the block (BC1* included)
-//   Memory      any other load or store (LWL..SDR, LL/SC, COP1, the 64-bit ones without
+//               branch (vr4300_jit_branch.cpp); most of COP1 (vr4300_jit_fpu.cpp); LB LBU
+//               LH LHU LW SB SH SW LWC1 LDC1 SWC1 SDC1, and LWU LD SD only when allow_64bit
+//               (vr4300_jit_memory.cpp), which leave the block before themselves unless
+//               they are aligned cached accesses inside direct RAM that the threaded RDP's
+//               barrier lets through
+//   InPlace     Vr4300::execute_in_place, called from the block
+//   Memory      any other load or store (LWL..SDR, LL/SC, the 64-bit ones without
 //               allow_64bit): Vr4300::execute_memory_in_place, which exits before it
 //               unless it is a kernel-mode kseg0/kseg1 access inside direct RAM
 //   OutOfBlock  COP0: the block ends before it and Vr4300::step() runs it
@@ -32,6 +33,9 @@ enum class Kind : std::uint8_t { Native, InPlace, Memory, OutOfBlock };
 // The static cycles of an integer ALU instruction under this mode (1; MULT/MULTU 6;
 // DMULT/DMULTU 9), 0 if it is not one (vr4300_jit_alu.cpp). Native branches take 1.
 [[nodiscard]] std::uint32_t alu_cycles(std::uint32_t instr, bool allow_64bit);
+// The static cycles of a COP1 instruction that runs natively, 0 if it is not one or is one of
+// its branches, loads and stores (vr4300_jit_fpu.cpp).
+[[nodiscard]] std::uint32_t fpu_cycles(std::uint32_t instr, bool allow_64bit);
 // Whether a load or store runs natively under this mode (vr4300_jit_memory.cpp).
 [[nodiscard]] bool is_native_memory(std::uint32_t instr, bool allow_64bit);
 
@@ -40,7 +44,8 @@ inline constexpr unsigned kMaxBlockInstructions = 64;
 // Byte offsets of Vr4300 members from Context::guest (= &cpu), for native code.
 struct GuestOffsets {
     std::uint32_t gpr = 0, hi = 0, lo = 0, pc = 0, next_pc = 0, in_delay_slot = 0, branch_taken = 0,
-                  idle_candidate = 0;
+                  idle_candidate = 0, status = 0, fpr = 0, fcr31 = 0;
+    std::uint64_t fpu = 0;  // the Cop1's host address, for its functions
 };
 
 // The VR4300 CPU JIT: compiles blocks of kernel-mode code from direct RAM and runs them in
@@ -49,8 +54,7 @@ struct GuestOffsets {
 // cartridge); a page the TLB misses is left to the interpreter, which raises the exception.
 // A block ends after a branch and its delay slot, before an OutOfBlock instruction, at
 // kMaxBlockInstructions, or at the end of its 4 KiB page or of direct RAM. A delay slot
-// is native or in place like any other instruction, except after BC1* (in place itself),
-// whose slot stays in place too.
+// is native or in place like any other instruction.
 class Vr4300Jit {
 public:
     // Registers itself as the bus's code watch (CpuBus::set_code_watch) until destroyed.
@@ -94,9 +98,9 @@ public:
 
 private:
     // What a helper tells its block (the value Helper returns).
-    enum Status : std::uint64_t { kOk, kAfter, kBefore, kSkip };
+    enum Status : std::uint64_t { kOk, kAfter, kBefore };
     // Helper flags (second argument).
-    static constexpr std::uint64_t kFlagMemory = 1, kFlagBranch = 2;
+    static constexpr std::uint64_t kFlagMemory = 1;
 
     // The Helper every block calls: runs one instruction in place; block_cycles is the
     // block's static cycle count, for the budget check.
