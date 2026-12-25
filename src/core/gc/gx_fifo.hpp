@@ -9,6 +9,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <thread>
 #include <utility>
@@ -167,7 +168,10 @@ public:
     // earlier commands, as on the console.)
     // A game can also let a whole frame pile up behind a breakpoint and then set the CP reading.
     // The Gekko goes on meanwhile: poll() lets the thread have it still for a copy or a token, and
-    // brings the interrupt at the end.
+    // brings the interrupt at the end. The CP's read pointer and distance then tell how far the
+    // thread is, without waiting for it: a game looks at them for room before each batch. They
+    // do wait when little room is left, or when it asks over and over and writes nothing in between.
+    // Nor does it wait to answer the interrupt of a token or a draw done in that frame.
     void start_thread(std::span<const std::uint8_t> mem1);
     void stop_thread();
     // Until every command written so far is done. Throws what one threw.
@@ -283,6 +287,8 @@ private:
     };
 
     std::uint16_t cp_read16(std::uint32_t offset);
+    // Half of the read pointer or the distance as the thread reads, if that is a good answer.
+    std::optional<std::uint16_t> read_meanwhile(std::uint32_t offset);
     void cp_write16(std::uint32_t offset, std::uint16_t value);
     std::uint16_t pe_read16(std::uint32_t offset);
     void pe_write16(std::uint32_t offset, std::uint16_t value);
@@ -324,6 +330,9 @@ private:
     [[nodiscard]] std::uint16_t cp_status() const;
     void update_cp_irq();
     void update_pe_irq();
+    // The guest is answering the PE while the thread reads on. What the PE says only changes
+    // while the Gekko is stopped.
+    [[nodiscard]] bool answering_pe() const { return worker_ && worker_->reading && (token_signal_ || finish_signal_); }
 
     Pi& pi_;
     std::span<std::uint8_t> mem1_;
@@ -366,6 +375,16 @@ private:
         std::uint64_t written = 0;                 // the Gekko's: completed, submitted or not
         std::uint64_t bursts = 0;                  // of those, the bursts
         std::uint32_t unread = 0;                  // while `reading`: the most the FIFO can hold
+        std::uint32_t wptr = 0;                    // and where the pipe writes
+        // The distance and the read pointer the guest last saw meanwhile, and in which burst.
+        // Whoever has read half of one gets the other half of the same.
+        struct Seen {
+            std::uint32_t value = 0;
+            std::uint64_t written = 0;
+            int half_left = -1;
+            unsigned times = 0;  // it has asked in that burst
+        };
+        std::array<Seen, 2> seen;
         bool reading = false;                      // set going by start_reading(); its end is still to be seen
         bool holding = false;                      // the thread's: it has the gate
         std::uint64_t given = 0;                   // the Gekko's copy of `submitted`
@@ -374,6 +393,7 @@ private:
         alignas(64) std::atomic<std::uint64_t> submitted{0};
         std::atomic<std::uint64_t> bursts_given{0};
         alignas(64) std::atomic<std::uint64_t> done{0};
+        std::atomic<std::uint32_t> read_to{0};     // the block of the FIFO with the command it runs
         std::atomic<bool> waiting{false};          // the Gekko is in sync()
         std::atomic<int> gate{kOpen};              // the thread wants the Gekko to stop, and it has
         std::exception_ptr failure;                // with it nothing more runs

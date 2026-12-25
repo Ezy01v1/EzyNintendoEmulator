@@ -34,7 +34,8 @@ constexpr std::uint16_t kStOverflow = 1u << 0, kStUnderflow = 1u << 1, kStReadId
 constexpr std::uint16_t kLoMask = 0xFFE0, kHiMask = 0x03FF;
 constexpr std::uint32_t kAddressMask = 0x03FFFFE0;
 constexpr std::uint32_t kCpStatus = 0x00, kCpCtrl = 0x02, kCpClear = 0x04, kCpPerfSelect = 0x06,
-                        kCpFifoFirst = 0x20, kCpFifoLast = 0x3E, kCpDistanceHi = 0x32;
+                        kCpFifoFirst = 0x20, kCpFifoLast = 0x3E, kCpDistance = 0x30, kCpDistanceHi = 0x32,
+                        kCpRptr = 0x38;
 
 // PE (Dolphin's PixelEngine.h): CTRL bits and registers.
 constexpr std::uint16_t kPeTokenEnable = 1u << 0, kPeFinishEnable = 1u << 1, kPeTokenAck = 1u << 2,
@@ -250,6 +251,8 @@ bool spin(Ready ready) {
     return false;
 }
 constexpr std::uint64_t kStop = ~std::uint64_t{0};
+// Asking this often where the CP is, with nothing written in between, is waiting for it.
+constexpr unsigned kPolls = 64;
 constexpr std::uint64_t kSubmitBursts = 16, kMaxBehind = 1024;
 
 bool needs_sync(std::uint8_t reg) { return reg == kBpDrawDone || reg == kBpToken || reg == kBpTokenInt || reg == kBpCopy; }
@@ -319,6 +322,7 @@ void GxFifo::notice_burst() {
     if (w.reading) {
         // This burst waits behind the breakpoint. Only a FIFO that fills up concerns the Gekko.
         w.unread += kBurst;
+        w.wptr = next_block(w.wptr, base_, end_);
         if (w.written - w.given >= kSubmitBursts) submit();
         if (w.unread <= hi_mark_) return poll();
         sync();
@@ -388,6 +392,8 @@ void GxFifo::start_reading() {
     auto& w = *worker_;
     update_cp_irq();  // as it is before anything is read
     w.unread = distance_;
+    w.wptr = wptr_;
+    w.read_to.store(rptr_, std::memory_order_relaxed);
     w.reading = true;
     ++w.written;
     submit();
@@ -427,7 +433,9 @@ std::uint32_t GxFifo::address_of(const Source& source, std::size_t offset) const
 void GxFifo::run_commands(std::span<const std::uint8_t> data, const Source& source, std::size_t& pos) {
     auto counted = [this](GxCommand kind) { ++counters_.commands[static_cast<std::size_t>(kind)]; };
     pos = 0;
+    const bool tell = on_worker && !source.list;
     while (pos < data.size()) {
+        if (tell) worker_->read_to.store(address_of(source, pos) & ~(kBurst - 1), std::memory_order_release);
         const std::uint8_t* p = data.data() + pos;
         const std::size_t left = data.size() - pos;
         const std::uint8_t op = p[0];
@@ -690,7 +698,35 @@ std::uint32_t& GxFifo::fifo_register(std::uint32_t offset) {
     }
 }
 
+std::optional<std::uint16_t> GxFifo::read_meanwhile(std::uint32_t offset) {
+    const std::uint32_t reg = offset & ~3u;
+    if (!worker_ || (offset & 1) || (reg != kCpDistance && reg != kCpRptr)) return {};
+    auto& w = *worker_;
+    auto& seen = w.seen[reg == kCpRptr];
+    const int half = offset & 2 ? 1 : 0;
+    const auto answer = [&] { return static_cast<std::uint16_t>(half ? seen.value >> 16 : seen.value); };
+    if (seen.half_left == half && seen.written == w.written) {
+        seen.half_left = -1;
+        return answer();
+    }
+    seen.half_left = -1;
+    if (seen.written != w.written) seen.times = 0;
+    if (!w.reading || seen.times >= kPolls || w.done.load(std::memory_order_acquire) == w.given) return {};
+    if (end_ < base_ || w.wptr < base_ || w.wptr > end_) return {};
+    const std::uint32_t size = end_ - base_ + kBurst;
+    const auto back = [&](std::uint32_t bytes) { return base_ + (w.wptr - base_ + size - bytes) % size; };
+    std::uint32_t rptr = w.read_to.load(std::memory_order_acquire);
+    if (rptr < base_ || rptr > end_ || w.unread >= size) return {};
+    std::uint32_t distance = (w.wptr - rptr + size) % size;
+    // It can be at the rest of a command that began before.
+    if (distance > w.unread || distance == 0) rptr = back(distance = w.unread);
+    if (distance > size - size / 4) return {};
+    seen = {reg == kCpRptr ? rptr : distance, w.written, 1 - half, seen.times + 1};
+    return answer();
+}
+
 std::uint16_t GxFifo::cp_read16(std::uint32_t offset) {
+    if (const auto early = read_meanwhile(offset)) return *early;
     sync();
     wait_loaded();  // these registers also tell how far the GX is
     if (offset == kCpStatus) return cp_status();
@@ -706,6 +742,7 @@ std::uint16_t GxFifo::cp_read16(std::uint32_t offset) {
 
 void GxFifo::cp_write16(std::uint32_t offset, std::uint16_t value) {
     sync();
+    if (worker_) worker_->seen = {};
     if (offset == kCpCtrl) {
         cp_ctrl_ = value & kCtrlBits;
         // Turning reading on (or a breakpoint off) reads what waits.
@@ -747,7 +784,7 @@ void GxFifo::update_pe_irq() {
 }
 
 std::uint16_t GxFifo::pe_read16(std::uint32_t offset) {
-    sync();
+    if (!answering_pe()) sync();
     if (offset <= kPeConfigLast && !(offset & 1)) return pe_config_[offset / 2];
     if (offset == kPeCtrl) return pe_ctrl_;
     if (offset == kPeToken) return pe_token_;
@@ -755,7 +792,7 @@ std::uint16_t GxFifo::pe_read16(std::uint32_t offset) {
 }
 
 void GxFifo::pe_write16(std::uint32_t offset, std::uint16_t value) {
-    sync();
+    if (offset != kPeCtrl || !answering_pe()) sync();
     if (offset <= kPeConfigLast && !(offset & 1)) {
         pe_config_[offset / 2] = value;  // Z/alpha configuration: stored, no effect (drawing only)
         return;
