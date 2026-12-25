@@ -207,6 +207,7 @@ bool matches_code(const std::uint32_t* code, unsigned words, const std::uint8_t*
 // What a block is compiled for, besides its physical address.
 constexpr std::uint32_t kFullRam = 1;   // DBATs map the last 8 MiB too
 constexpr std::uint32_t kUnlinked = 2;  // it may run at any effective address
+constexpr std::uint32_t kSplit = 4;     // it ends before the first instruction that needs a unit
 
 class GekkoBlock {
 public:
@@ -317,6 +318,7 @@ public:
             const auto d = 32u + (xo >> 5);
             if ((xo & 31) == 23 && (d <= 45 || (d >= 48 && d <= 55)))
                 return memory(word, offset, d, true);
+            if (xo == 983) return memory(word, offset, 52, true, true);  // stfiwx
             if (xo == 1014) return zero(word, offset, false);
             if (xo == 146) { // mtmsr
                 flush_gprs();
@@ -335,6 +337,8 @@ public:
     }
 
     bool complete() const { return branched_; }
+    // What the instructions so far need of the processor's state.
+    std::uint32_t requirements() const { return requirements_; }
     std::span<const jit::BlockExit> exits() const { return exits_; }
     // Per exit: the next PC it leaves for, relative to the block (kStoredPc: in GekkoState::pc),
     // or kNoLink where the instruction at that PC has to be interpreted.
@@ -473,7 +477,8 @@ private:
         return ir_.add_exit((offset / 4) | pc_tag);
     }
 
-    bool memory(std::uint32_t word, std::uint32_t offset, std::uint32_t form, bool indexed) {
+    // `raw`: a stfiwx, an indexed stfs of the register's low word as it is.
+    bool memory(std::uint32_t word, std::uint32_t offset, std::uint32_t form, bool indexed, bool raw = false) {
         const auto opcode = form & ~1u;
         const bool multiple = opcode == 46;
         const bool update = !multiple && (form & 1) != 0;
@@ -519,6 +524,7 @@ private:
         if (is_store && !multiple) {
             Value value;
             if (is_double) value = ir_.load_guest(Type::I64, fpr_offset(rd(word)));
+            else if (raw) value = ir_.load_guest(Type::I32, fpr_offset(rd(word)));
             else if (floating_point) {
                 const auto format = !paired ? jit::SingleStore::Scalar :
                                     bytes == 4 ? jit::SingleStore::First : jit::SingleStore::Pair;
@@ -917,8 +923,8 @@ GekkoJit::Translation& GekkoJit::translate(std::uint32_t physical, std::uint32_t
     const auto line = physical >> Mem1Writes::line_shift, last = (physical + 4 * block->words - 1) >> Mem1Writes::line_shift;
     std::fill_n(code_lines_ + line, last - line + 1, std::uint8_t{1});
     const auto number = linked ? number_of(physical) : 0;  // compile() may have dropped them all
-    auto& t = linked ? linked_[number] : unlinked_[std::uint64_t{key} << 32 | physical];
-    t = {block->code.data(), block->fn, block->words, needs, physical, true};
+    auto& t = linked ? linked_[number] : unlinked_[std::uint64_t{key & ~kSplit} << 32 | physical];
+    t = {block->code.data(), block->fn, block->words, needs, physical, true, (key & kSplit) != 0};
     // run_chain() steps through cache loops without running them.
     if (linked) targets_[number] = t.fn && !(needs & kCacheLoop) ? reinterpret_cast<std::uintptr_t>(t.fn) : dispatcher_.miss;
     return t;
@@ -933,12 +939,17 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key, s
     std::memcpy(words.data(), ram_.data() + physical, count * sizeof(words[0]));
 
     const bool linked = !(key & kUnlinked);
-    GekkoBlock builder(std::min((key & kFullRam) ? kFullRamSize : kFastRamSize, static_cast<std::uint32_t>(ram_.size())),
-                       physical, !linked, system_call);
-    std::uint32_t compiled = 0;
+    const auto block_ram = std::min((key & kFullRam) ? kFullRamSize : kFastRamSize, static_cast<std::uint32_t>(ram_.size()));
+    GekkoBlock builder(block_ram, physical, !linked, system_call);
+    std::uint32_t compiled = 0, before_units = 0;  // the instructions that need no unit
     while (compiled < count && builder.emit(instruction_word(words[compiled]), compiled * 4u)) {
         ++compiled;
+        if (!(builder.requirements() & ~kNeedsRam)) before_units = compiled;
         if (builder.complete()) break;
+    }
+    if ((key & kSplit) && before_units != 0 && before_units != compiled) {
+        builder = GekkoBlock(block_ram, physical, !linked, system_call);
+        for (compiled = 0; compiled < before_units; ++compiled) builder.emit(instruction_word(words[compiled]), compiled * 4u);
     }
 
     // Remember fallback PCs as well as the blocks admitted by the caller.
@@ -1128,7 +1139,10 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
         // Only cold transitions need the separate visit table.
         if (!trace && total && !known && !ready(start)) break;
         const bool current = known && (linked || same_code(*t));
-        if (!current) t = &translate(physical, key);
+        if (!current) t = &translate(physical, t && t->split ? key | kSplit : key);
+        // The OS switches the FPU off in the threads that have not used it. What comes before the
+        // first floating-point instruction, which may not even run, does not have to wait for it.
+        if (t->fn && !t->split && (t->requirements & unavailable & ~kNeedsRam)) t = &translate(physical, key | kSplit);
         // Links must not come back here before the next cooldown ends.
         const auto cool_down = [&](std::uint32_t pc, Translation& failed) {
             if (trace) return;

@@ -1387,13 +1387,21 @@ TEST_CASE("Gekko JIT shifts, sign extension, multiply and privileged cache hints
         cpu.set_xer(Gekko::kXerSo | Gekko::kXerCa);
         ref.state() = cpu.state();
         for (unsigned i = 0; i < code.size(); ++i) ref.step();
-        REQUIRE(jit.run(cpu, 16) == code.size());
+        // Whole the first time, in two pieces after the part below.
+        auto ran = jit.run(cpu, 16);
+        if (ran != code.size()) ran += jit.run(cpu, 16);
+        REQUIRE(ran == code.size());
         CHECK(cpu.state().gpr == ref.state().gpr);
         CHECK(cpu.xer() == ref.xer());
         CHECK(cpu.cr() == ref.cr());
         cpu.set_pc(0x3000);
+        // In user mode only what comes before the privileged instruction runs.
         cpu.set_msr(Gekko::kMsrPr);
+        CHECK(jit.run(cpu, 16) == 5);
+        CHECK(cpu.pc() == 0x3014);
         CHECK(jit.run(cpu, 16) == 0);
+        cpu.set_msr(0);
+        CHECK(jit.run(cpu, 16) == 2);
     }
 }
 
@@ -1845,4 +1853,59 @@ TEST_CASE("inline floating-point operations match the interpreter for every kind
         REQUIRE(cpu.fpscr() == ref.fpscr());
         REQUIRE(cpu.cr() == ref.cr());
     }
+}
+
+TEST_CASE("Gekko JIT runs a block up to the first instruction whose unit is switched off") {
+    if (!GekkoJit::available()) return;
+    // The OS leaves the FPU off in a thread until it uses it. The branch skips the only use.
+    for (const bool tracked : {false, true}) {
+        CAPTURE(tracked);
+        Memory ram;
+        GekkoJit jit(ram.mem1(), 1, tracked);
+        Gekko cpu(ram);
+        cpu.set_msr(Gekko::kMsrDr | Gekko::kMsrIr);
+        for (const auto [upper, lower] : {std::pair{spr::kDbat0u, spr::kDbat0l}, std::pair{spr::kIbat0u, spr::kIbat0l}}) {
+            cpu.set_spr(upper, 0x800001FFu);
+            cpu.set_spr(lower, 2);
+        }
+        std::uint32_t at = 0x3000;
+        for (const auto word : {li(3, 1), li(4, 2), fadd(1, 2, 3), li(5, 3), b(0)}) ram.write32(at, word), at += 4;
+        const auto run = [&](std::uint32_t pc) {
+            cpu.set_pc(pc);
+            std::uint32_t last = 0;
+            return jit.run_chain(cpu, 3, last);
+        };
+        cpu.set_ps(2, 1.5, 0);
+        cpu.set_ps(3, 2.0, 0);
+        CHECK(run(0x80003000) == 2);
+        CHECK(cpu.pc() == 0x80003008);
+        CHECK(cpu.gpr(4) == 2);
+        CHECK(run(0x80003008) == 0);  // step() raises the exception
+        CHECK(cpu.pc() == 0x80003008);
+        // With the FPU on everything runs again.
+        cpu.set_msr(Gekko::kMsrDr | Gekko::kMsrIr | Gekko::kMsrFp);
+        CHECK(run(0x80003000) >= 2);
+        if (cpu.pc() == 0x80003008) CHECK(run(0x80003008) > 0);
+        CHECK(cpu.ps0(1) == 3.5);
+    }
+}
+
+TEST_CASE("Gekko JIT stores the low word of a register with stfiwx") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram);
+    cpu.set_msr(Gekko::kMsrFp | Gekko::kMsrDr);
+    cpu.set_spr(spr::kDbat0u, 0x800001FFu);
+    cpu.set_spr(spr::kDbat0l, 2);
+    cpu.set_gpr(4, 0x80004000u);
+    cpu.set_gpr(5, 8);
+    cpu.set_ps(1, std::bit_cast<double>(0xFFF80000DEADBEEFULL), 0);
+    ram.write32(0x3000, x_form(31, 1, 4, 5, 983));
+    ram.write32(0x3004, x_form(31, 1, 0, 4, 983));
+    cpu.set_pc(0x3000);
+    REQUIRE(jit.run(cpu, 2) == 2);
+    CHECK(ram.read32(0x4008) == 0xDEADBEEF);
+    CHECK(ram.read32(0x4000) == 0xDEADBEEF);
+    CHECK(ram.read32(0x400C) == 0);
 }
