@@ -25,6 +25,7 @@ public:
         using Function = std::uint32_t (*)(std::uint32_t* gpr, std::uint8_t* dmem, RspSimd* vector);
         Function function = nullptr;
         std::uint32_t instructions = 0;
+        bool repeatable = false;  // it writes no memory and no vector register
     };
 
     explicit RspJit(bool deny_execution = false, std::size_t code_budget = 16 * 1024 * 1024);

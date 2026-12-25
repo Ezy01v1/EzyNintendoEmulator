@@ -1,5 +1,6 @@
 #include "n64/rsp_jit.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -343,6 +344,10 @@ struct RspJit::Impl {
         }
         bytes += size;
         block.instructions = static_cast<std::uint32_t>(key.words.size());
+        block.repeatable = std::all_of(key.words.begin(), key.words.end(), [](std::uint32_t word) {
+            const unsigned op = word >> 26;
+            return op < 0x10 || (op >= 0x20 && op <= 0x27);  // no COP2, no store
+        });
         ++stats.compiled_blocks;
         return block;
     }

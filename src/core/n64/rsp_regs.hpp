@@ -27,6 +27,8 @@ public:
     [[nodiscard]] RspJit::Stats jit_stats() const { return jit_ ? jit_->stats() : RspJit::Stats{}; }
     // Iterations of DMA wait loops jumped over by run() (diagnostics; not in save states).
     [[nodiscard]] std::uint64_t skipped_dma_wait_iterations() const { return skipped_dma_wait_iterations_; }
+    // The same for every other loop that waits.
+    [[nodiscard]] std::uint64_t skipped_wait_rounds() const { return skipped_wait_rounds_; }
     [[nodiscard]] const std::uint8_t* mem() const { return mem_.data(); } // inspection only
     [[nodiscard]] std::uint8_t read_memory8(std::uint32_t address) const { return mem_[address & 0x1FFF]; }
     void write_memory(std::uint32_t address, std::span<const std::uint8_t> bytes);
@@ -116,7 +118,7 @@ private:
     VectorUnit vector_;
     std::unique_ptr<RspJit> jit_;
     std::uint64_t jit_generation_ = ~std::uint64_t{0};
-    std::uint64_t skipped_dma_wait_iterations_ = 0;
+    std::uint64_t skipped_dma_wait_iterations_ = 0, skipped_wait_rounds_ = 0;
 };
 
 }  // namespace ezy::n64

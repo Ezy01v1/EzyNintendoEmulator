@@ -13,6 +13,47 @@ namespace {
 bool stalls(std::uint32_t word) { return (word & 0xFFE0FFFF) == 0x40003800; }
 constexpr std::uint64_t kStalledCycles = 6;
 
+// What an instruction left to the interpreter does to a loop that waits for something.
+// MFC0 of a register that only an event, the CPU or the RSP's own MTC0 changes:
+// SP_STATUS, SP_DMA_FULL, SP_DMA_BUSY, DPC_START, DPC_END, DPC_CURRENT, DPC_STATUS.
+bool polls(std::uint32_t word) {
+    if ((word & 0xFFE007FF) != 0x40000000) return false;
+    const unsigned rd = (word >> 11) & 31;
+    return (rd >= 4 && rd <= 6) || (rd >= 8 && rd <= 11);
+}
+
+// It changes nothing but general registers and the PC, and always in the same way.
+bool repeatable(std::uint32_t word) {
+    const unsigned op = word >> 26;
+    if (op == 0) return (word & 63) != 0x0D;  // not BREAK
+    return op < 0x10 || (op >= 0x20 && op <= 0x27) || polls(word);
+}
+
+// Finds a loop that waits: the RSP is again as it was, having only done repeatable things. Until
+// something outside it happens it will go round in the same time. Compares with one earlier
+// visit, kept for 1, 2, 4... visits (Brent's algorithm), so that loops of any length are found.
+struct WaitLoop {
+    std::array<std::uint32_t, 32> gpr{};
+    std::uint32_t pc = 0, next_pc = 0;
+    bool short_step = false;
+    std::uint64_t when = 0;
+    unsigned visits = 0, limit = 0;  // limit 0: nothing kept
+
+    void forget() { limit = 0; }
+    // The time the loop takes, or 0.
+    std::uint64_t visit(const std::array<std::uint32_t, 32>& now_gpr, std::uint32_t now_pc, std::uint32_t now_next_pc,
+                        bool now_short_step, std::uint64_t now) {
+        if (limit != 0 && pc == now_pc && next_pc == now_next_pc && short_step == now_short_step && gpr == now_gpr) {
+            return now - when;
+        }
+        if (limit == 0 || ++visits == limit) {
+            gpr = now_gpr, pc = now_pc, next_pc = now_next_pc, short_step = now_short_step, when = now;
+            visits = 0, limit = limit == 0 ? 1 : limit * 2;
+        }
+        return 0;
+    }
+};
+
 }  // namespace
 
 void RspRegs::step(Mi& mi, Rdp& rdp, Scheduler& scheduler, std::uint64_t when) {
@@ -43,6 +84,7 @@ void RspRegs::step(Mi& mi, Rdp& rdp, Scheduler& scheduler, std::uint64_t when) {
 // stop_on_line, returning that step's time.
 std::optional<std::uint64_t> RspRegs::run(Mi& mi, Rdp& rdp, Scheduler& scheduler, std::uint64_t when,
                                           bool stop_on_line) {
+    WaitLoop loop;
     for (;;) {
         if (sp_status_ & kHalt) return std::nullopt;
 #if EZY_N64_RSP_JIT
@@ -63,6 +105,7 @@ std::optional<std::uint64_t> RspRegs::run(Mi& mi, Rdp& rdp, Scheduler& scheduler
                 when += cycles(block.instructions);
                 short_step_ ^= (block.instructions & 1) != 0;
                 jit_->ran(block.instructions);
+                if (!block.repeatable) loop.forget();
                 if (when >= limit) {
                     scheduler.schedule(EventType::RspStep, when);
                     return std::nullopt;
@@ -81,6 +124,21 @@ std::optional<std::uint64_t> RspRegs::run(Mi& mi, Rdp& rdp, Scheduler& scheduler
             if (skip_dma_wait(word, pc, when, limit) && when >= limit) {
                 scheduler.schedule(EventType::RspStep, when);
                 return std::nullopt;
+            }
+        }
+        // Any other wait, such as for room in the RDP's list (Donkey Kong 64): jumps over the
+        // rounds that end before anything else happens.
+        if (!repeatable(word)) {
+            loop.forget();
+        } else if (polls(word) && !(sp_status_ & kSingleStep) && !(stop_on_line && mi.line())) {
+            if (const std::uint64_t round = loop.visit(gpr_, sp_pc_, next_pc_, short_step_, when)) {
+                const std::uint64_t limit = std::min(scheduler.now() + 1, scheduler.others_bound());
+                if (when < limit) {
+                    const std::uint64_t rounds = (limit - 1 - when) / round;
+                    when += rounds * round;
+                    skipped_wait_rounds_ += rounds;
+                }
+                loop.forget();
             }
         }
         sp_pc_ = next_pc_ & kPcMask;
