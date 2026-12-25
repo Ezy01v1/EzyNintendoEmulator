@@ -72,7 +72,8 @@ public:
     // cycles_until_compare()). Retires Count/Random (retire_many) itself.
     // instructions == 0: the caller runs cpu.step(). Throws std::runtime_error in check
     // mode when a block no longer matches RAM, before running it.
-    Result execute(std::uint64_t event_budget);
+    // It also stops after the block that reaches `soft_budget`.
+    Result execute(std::uint64_t event_budget, std::uint64_t soft_budget = ~std::uint64_t{0});
     // Drops the blocks over [begin, end). The bus's code watch calls it for every write
     // over compiled code (CpuBus::note_ram_write), stores run in place included: a block
     // whose own store drops code leaves right after it (CodeChanged). Native stores call
@@ -128,6 +129,16 @@ private:
     std::array<MappedPage, 64> mapped_{};
     std::uint32_t mapped_version_ = 0;
     std::uint8_t mapped_asid_ = 0;
+    // The blocks last run, by PC: most jumps go where one went a moment ago. An entry of an older
+    // generation is empty: blocks dropped or replaced, another mode, TLB contents or ASID.
+    struct Recent {
+        std::uint64_t pc = 0;
+        const jit::Block* block = nullptr;
+        std::uint64_t generation = 0;
+    };
+    std::array<Recent, 4096> recent_{};
+    std::uint64_t generation_ = 1;
+    std::uint32_t recent_mode_ = 0;
     bool available_ = false;
     bool check_ = false;
     bool code_changed_ = false;  // invalidate_ram() dropped a block since run() cleared it

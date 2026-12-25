@@ -1065,7 +1065,7 @@ private:
 
     void step() {
         const auto type = any_type();
-        switch (rng_.below(17)) {
+        switch (rng_.below(18)) {
             case 0: keep(constant(type), type); break;
             case 1: {
                 const auto offset = slot(rng_.below(16)) + (type == Type::I32 ? 4 * rng_.below(2) : 0);
@@ -1108,6 +1108,14 @@ private:
             case 14: {
                 const auto at = paddr();
                 b_.barrier(at, bytes(Type::I64), rng_.chance(50), side_exit());
+                break;
+            }
+            case 16: {
+                // A window address or a low page that Context::address_map may have, sometimes
+                // misaligned or beyond both.
+                const auto at = b_.convert(Op::Zext32, Type::I64, b_.binary(Op::And, pick(Type::I32), b_.constant(Type::I32, rng_.chance(80) ? 0x3FF8 : 0x3FFF)));
+                const auto base = b_.constant(Type::I64, rng_.chance(50) ? 0xFFFFFFFF80000000ULL : 0x7F000000ULL);
+                keep(b_.map_address(b_.binary(Op::Add, base, at), bytes(Type::I64), rng_.chance(50), side_exit()), Type::I32);
                 break;
             }
             case 15: keep(b_.note_ram_write(paddr(), bytes(Type::I64)), Type::I32); break;
@@ -1299,6 +1307,20 @@ private:
                     }
                     break;
                 }
+                case Op::MapAddress: {
+                    const std::uint64_t from_window = v(inst.a) - 0xFFFFFFFF80000000ULL;
+                    auto paddr = static_cast<std::uint32_t>(from_window);
+                    bool found = from_window < ctx_.ram_size;
+                    if (!found && v(inst.a) < 0x80000000ULL) {
+                        const auto page = static_cast<std::uint32_t>(v(inst.a) >> 12);
+                        const auto& entry = ctx_.address_map[page % kAddressMapEntries];
+                        found = ((inst.imm & 1) ? entry.writable : entry.readable) == page;
+                        paddr = static_cast<std::uint32_t>(v(inst.a)) + entry.delta;
+                    }
+                    if (!found || paddr % inst.aux) return leave(static_cast<ExitId>(inst.imm >> Inst::kBarrierExitShift), exit);
+                    v(inst.result) = paddr;
+                    break;
+                }
                 case Op::Barrier:
                     if (barrier_waits(inst)) return leave(static_cast<ExitId>(inst.imm >> Inst::kBarrierExitShift), exit);
                     break;
@@ -1345,7 +1367,12 @@ TEST_CASE("random IR blocks match the reference interpreter" * doctest::skip(!kN
     probe.writers[1] = 1;
     probe.slot_sequence[1] = 5;
     probe.completed_seen = 4;
+    // 0x7F000 is there for reads and writes, 0x7F001 for reads.
+    std::vector<AddressMapEntry> map(kAddressMapEntries);
+    map[0x7F000 % kAddressMapEntries] = {0x7F000, 0x7F000, 0x1000U - 0x7F000000U};
+    map[0x7F001 % kAddressMapEntries] = {0x7F001, ~0U, 0U - 0x7F001000U};
     for (auto* m : {&fast, &reference}) {
+        m->ctx.address_map = map.data();
         m->code_pages[1] = 1;
         m->ctx.code_write = &parity_write;
         m->ctx.barrier = &probe.view;

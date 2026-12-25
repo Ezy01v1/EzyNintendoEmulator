@@ -253,7 +253,7 @@ private:
                 case Op::StoreRam: ram_ = true; ctx_ |= abi_.marks.generations != 0; break;
                 case Op::LoadChecked: ram_ = ctx_ = true; calls_ |= block_.access_check(inst).far; break;
                 case Op::StoreChecked: ram_ = ctx_ = calls_ = true; break;
-                case Op::LoadContext: case Op::StoreContext: case Op::Barrier: ctx_ = true; break;
+                case Op::LoadContext: case Op::StoreContext: case Op::Barrier: case Op::MapAddress: ctx_ = true; break;
                 case Op::FloatMath: case Op::FloatOrder: guest_ = ctx_ = calls_ = true; break;
                 case Op::NoteRamWrite: case Op::Call: ctx_ = calls_ = true; break;
                 default: break;
@@ -533,6 +533,7 @@ private:
             case Op::LoadChecked: load_checked(inst, p); return true;
             case Op::StoreRam: store_ram(inst, p); return true;
             case Op::StoreChecked: store_checked(inst, p); return true;
+            case Op::MapAddress: map_address(inst, p); return true;
             case Op::Barrier: barrier(inst, p); return true;
             case Op::NoteRamWrite: note_ram_write(inst, p); return true;
             case Op::WidenSingles: widen_singles(inst, p); return true;
@@ -887,6 +888,41 @@ private:
             }
         }
         store_value(x86::ptr(ram_base(), at), v, inst.aux);
+    }
+
+    // edx = the physical address; rax, rcx and r8 = scratch.
+    void map_address(const Inst& inst, std::uint32_t p) {
+        const bool write = (inst.imm & 1) != 0;
+        const auto v = use(inst.a, p).r64();
+        const auto slow = a_.new_label();
+        const auto found = a_.new_label();
+        a_.mov(x86::rdx, v);
+        a_.sub(x86::rdx, Imm(-2147483648LL));  // from the window's start
+        a_.mov(x86::ecx, x86::dword_ptr(kCtx, field(offsetof(Context, ram_size))));
+        a_.cmp(x86::rdx, x86::rcx);
+        a_.jb(found);
+        a_.mov(x86::rax, v);
+        a_.shr(x86::rax, 31);
+        a_.jnz(slow);
+        a_.mov(x86::ecx, v.r32());
+        a_.shr(x86::ecx, 12);
+        a_.mov(x86::eax, x86::ecx);
+        a_.and_(x86::eax, Imm(kAddressMapEntries - 1));
+        a_.shl(x86::eax, 4);
+        a_.add(x86::rax, x86::qword_ptr(kCtx, field(offsetof(Context, address_map))));
+        a_.cmp(x86::ecx, x86::dword_ptr(x86::rax, field(write ? offsetof(AddressMapEntry, writable)
+                                                             : offsetof(AddressMapEntry, readable))));
+        a_.jne(slow);
+        a_.mov(x86::edx, v.r32());
+        a_.add(x86::edx, x86::dword_ptr(x86::rax, field(offsetof(AddressMapEntry, delta))));
+        a_.bind(found);
+        if (inst.aux > 1) {
+            a_.test(x86::edx, Imm(inst.aux - 1));
+            a_.jnz(slow);
+        }
+        jump_site(slow, static_cast<ExitId>(inst.imm >> Inst::kBarrierExitShift));
+        const auto d = def(inst, p);
+        a_.mov(d.r32(), x86::edx);
     }
 
     // The renderer's memory barrier, with no call: the block leaves through the barrier's

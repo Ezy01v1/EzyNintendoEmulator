@@ -12,7 +12,7 @@ namespace {
 std::uint32_t jump_target(const Inst& inst) {
     switch (inst.op) {
         case Op::GuardRam: case Op::LoadChecked: case Op::StoreChecked: case Op::ExitIf: case Op::Exit: return static_cast<std::uint32_t>(inst.imm);
-        case Op::Barrier: return static_cast<std::uint32_t>(inst.imm >> Inst::kBarrierExitShift);
+        case Op::Barrier: case Op::MapAddress: return static_cast<std::uint32_t>(inst.imm >> Inst::kBarrierExitShift);
         default: return kNever;
     }
 }

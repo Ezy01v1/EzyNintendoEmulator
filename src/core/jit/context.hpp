@@ -30,6 +30,16 @@ struct GatherBuffer {
     std::uint8_t data[kSize]{};
 };
 
+// Recent translations of a guest's virtual pages, direct-mapped by page number, for
+// IrBuilder::map_address. The owner empties it when a translation may have changed.
+struct AddressMapEntry {
+    std::uint32_t readable = ~0U, writable = ~0U;  // the virtual page (address >> 12) it is for
+    std::uint32_t delta = 0;                       // physical - virtual, modulo 2^32
+    std::uint32_t unused = 0;
+};
+static_assert(sizeof(AddressMapEntry) == 16);
+inline constexpr std::uint32_t kAddressMapEntries = 512;
+
 // What every compiled block receives as its only argument. The pointers (guest, ram,
 // code_pages) must not change while a block runs: the block may keep them in registers.
 struct Context {
@@ -38,6 +48,7 @@ struct Context {
     std::uint32_t ram_size;
     const std::uint8_t* code_pages;      // one byte per 4 KiB of ram, nonzero: holds compiled code
     const PageBarrierView* barrier;      // nullptr: no barrier
+    const AddressMapEntry* address_map;  // kAddressMapEntries of them; needed by map_address()
     std::int64_t budget;                 // cycles the current block may still use (strict)
     std::int64_t extra_cycles;           // dynamic cycles added by helpers in this block
     void* user;                          // the front-end

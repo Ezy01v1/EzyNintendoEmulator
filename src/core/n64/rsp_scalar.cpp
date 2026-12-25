@@ -45,30 +45,32 @@ std::optional<std::uint64_t> RspRegs::run(Mi& mi, Rdp& rdp, Scheduler& scheduler
                                           bool stop_on_line) {
     for (;;) {
         if (sp_status_ & kHalt) return std::nullopt;
-        if (jit_active() && !(sp_status_ & kSingleStep) &&
-            next_pc_ == ((sp_pc_ + 4) & kPcMask) && when < scheduler.others_bound()) {
+#if EZY_N64_RSP_JIT
+        // A block runs if all of its steps would: the last one is due and before every other event.
+        if (jit_active() && !(sp_status_ & kSingleStep) && !(stop_on_line && mi.line()) &&
+            next_pc_ == ((sp_pc_ + 4) & kPcMask)) {
             if (jit_generation_ != imem_generation_) {
                 jit_->invalidate();
                 jit_generation_ = imem_generation_;
             }
-            const auto limit = std::min(scheduler.now() + 1, scheduler.others_bound());
-            RspJitView view{gpr_.data(),mem_.data(),&sp_pc_,&next_pc_,&short_step_,this,&RspRegs::jit_vector,
-                           vector_.registers_.data()};
-            RspJitRun native{when,limit,stop_on_line && mi.line() ? 1U : ~std::uint32_t{0},0};
-            jit_->run(view,std::span(mem_).subspan<0x1000,0x1000>(),native);
-            if (native.retired != 0) {
-                if (stop_on_line && mi.line()) {
-                    scheduler.schedule(EventType::RspStep,native.when);
-                    return when; // MI was already set at entry; exactly one retired.
-                }
-                if (native.when > scheduler.now() || native.when >= scheduler.others_bound()) {
-                    scheduler.schedule(EventType::RspStep,native.when);
+            const std::uint64_t limit = std::min(scheduler.now() + 1, scheduler.others_bound());
+            const RspJit::Block& block = jit_->find(sp_pc_, std::span(mem_).subspan<0x1000, 0x1000>());
+            // Steps take two and one cycles in turn.
+            const auto cycles = [this](std::uint32_t steps) { return std::uint64_t{steps / 2} * 3 + (steps % 2 ? (short_step_ ? 1 : 2) : 0); };
+            if (block.function && when + cycles(block.instructions - 1) < limit) {
+                sp_pc_ = block.function(gpr_.data(), mem_.data(), &vector_) & kPcMask;
+                next_pc_ = (sp_pc_ + 4) & kPcMask;
+                when += cycles(block.instructions);
+                short_step_ ^= (block.instructions & 1) != 0;
+                jit_->ran(block.instructions);
+                if (when >= limit) {
+                    scheduler.schedule(EventType::RspStep, when);
                     return std::nullopt;
                 }
-                when = native.when;
                 continue;
             }
         }
+#endif
         if (jit_) jit_->record_fallback();
         const std::uint32_t pc = sp_pc_ & kPcMask;
         const std::uint8_t* imem = mem_.data() + 0x1000 + pc;

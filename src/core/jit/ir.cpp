@@ -197,6 +197,17 @@ void IrBuilder::store_checked(Value paddr, Value value, unsigned bytes, const Ac
           .imm = imm});
 }
 
+Value IrBuilder::map_address(Value vaddr, unsigned bytes, bool write, ExitId slow) {
+    check_exit(slow);
+    if (region_ != kBody) fail("jit IR: an exit region cannot jump");
+    if (use(vaddr) != Type::I64) fail("jit IR: a virtual address is I64");
+    check_bytes(Type::I64, bytes);
+    auto& info = exits_[slow];
+    info.first_jump = std::min(info.first_jump, static_cast<std::uint32_t>(body_.size()));
+    const std::uint64_t flags = (write ? 1U : 0U) | (std::uint64_t{slow} << Inst::kBarrierExitShift);
+    return define({.op = Op::MapAddress, .type = Type::I32, .aux = static_cast<std::uint8_t>(bytes), .a = vaddr.id, .imm = flags});
+}
+
 void IrBuilder::barrier(Value paddr, unsigned bytes, bool write, ExitId slow) {
     check_exit(slow);
     if (region_ != kBody) fail("jit IR: an exit region cannot jump");

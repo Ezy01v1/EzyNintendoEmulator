@@ -36,9 +36,10 @@ void set_default_rdp_mode(RdpMode mode) { default_mode.store(mode, std::memory_o
 
 bool Rdp::enable_threaded(std::span<std::uint8_t> rdram, unsigned bands) {
     if (worker_) return true;
-    // One band per four hardware threads: more bands slow the emulation thread down (on a
-    // 4-core/8-thread i7-4790, MK64's race: 1 band 34.6 fps, 2 bands 41.1, 3 39.0, 4 35.8).
-    if (bands == 0) bands = std::clamp(std::thread::hardware_concurrency() / 4, 1U, 4U);
+    // Most of the cores, but with two hardware threads to a core more of them only slow the
+    // emulation thread down (on a 4-core/8-thread i7-4790, Super Mario 64 outside the castle: 1
+    // band 32 fields/s, 2 bands 57, 3 69, 4 67; Star Fox 64: 65, 74, 70, 56).
+    if (bands == 0) bands = std::clamp(std::thread::hardware_concurrency() * 3 / 8, 1U, 4U);
     rebuild_memory_state();
     worker_ram_ = rdram;
     bands_.clear();
@@ -234,27 +235,33 @@ void Rdp::step(Mi& mi, Scheduler& scheduler, std::span<std::uint8_t> rdram,
                std::span<const std::uint8_t, 0x1000> dmem, std::uint64_t when) {
     if ((status_ & (kFreeze | kFlush)) || current_ >= end_) return;
     update_counters(when);
+    unsigned taken = 0;
+    for (; taken < burst_ && current_ < end_ && !(status_ & (kFreeze | kFlush)); ++taken) {
+        fetch_word(mi, rdram, dmem);
+        current_ += 8;
+    }
+    schedule_word(scheduler, when + (taken - 1) * kWordCycles);
+}
+
+void Rdp::fetch_word(Mi& mi, std::span<std::uint8_t> rdram, std::span<const std::uint8_t, 0x1000> dmem) {
     if (words_to_skip_ && !trace_) {
         --words_to_skip_;
-    } else {
-        std::uint64_t word = 0;
-        const bool xbus = (status_ & kXbus) != 0;
-        const std::size_t address = xbus ? current_ & 0xFF8 : current_;
-        const std::span<const std::uint8_t> source = xbus ? std::span<const std::uint8_t>(dmem)
-                                                          : std::span<const std::uint8_t>(rdram);
-        if (address + 8 <= source.size()) {
-            if (!xbus) prepare_memory(static_cast<std::uint32_t>(address), 8, false);
-            for (unsigned i = 0; i < 8; ++i) word = (word << 8) | source[address + i];
-        }
-        if (words_to_skip_) {  // only fetched to trace it
-            trace_->push_back(word);
-            --words_to_skip_;
-        } else {
-            consume_word(word, mi, rdram);
-        }
+        return;
     }
-    current_ += 8;
-    schedule_word(scheduler, when);
+    std::uint64_t word = 0;
+    const bool xbus = (status_ & kXbus) != 0;
+    const std::size_t address = xbus ? current_ & 0xFF8 : current_;
+    const std::span<const std::uint8_t> source = xbus ? std::span<const std::uint8_t>(dmem) : std::span<const std::uint8_t>(rdram);
+    if (address + 8 <= source.size()) {
+        if (!xbus) prepare_memory(static_cast<std::uint32_t>(address), 8, false);
+        for (unsigned i = 0; i < 8; ++i) word = (word << 8) | source[address + i];
+    }
+    if (words_to_skip_) {  // only fetched to trace it
+        trace_->push_back(word);
+        --words_to_skip_;
+    } else {
+        consume_word(word, mi, rdram);
+    }
 }
 
 void Rdp::submit_words(std::span<const std::uint64_t> words, Mi& mi, std::span<std::uint8_t> rdram,

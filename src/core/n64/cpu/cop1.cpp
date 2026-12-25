@@ -19,6 +19,16 @@
 
 #include "n64/cpu/vr4300.hpp"
 
+// On x86-64 the rounding mode and the exception flags are the SSE unit's MXCSR, read and written
+// in place: the <cfenv> functions also go through the x87 unit and take most of the time of an
+// addition.
+#if defined(_M_X64) || defined(__x86_64__)
+#define EZY_N64_MXCSR 1
+#include <smmintrin.h>
+#else
+#define EZY_N64_MXCSR 0
+#endif
+
 #if defined(_MSC_VER)
 #pragma fenv_access(on)
 #endif
@@ -57,6 +67,63 @@ constexpr std::uint64_t kDefaultNanD = 0x7FF7FFFFFFFFFFFFULL;
 // Extra cycles (VR4300 manual, "FPU Instruction Execution Cycles": latency - 1).
 constexpr int kAddExtra = 2, kMulSExtra = 4, kMulDExtra = 7, kDivSExtra = 28, kDivDExtra = 57, kCvtExtra = 4;
 
+#if EZY_N64_MXCSR
+
+constexpr unsigned kMxcsrDefault = 0x1F80;  // to nearest, every exception masked, no flags
+
+// FCR31's modes (nearest, zero, up, down) in MXCSR's order (nearest, down, up, zero).
+constexpr unsigned mxcsr(std::uint32_t rm) { return kMxcsrDefault | ((rm & 1) ? (rm ^ 2) : rm) << 13; }
+
+// Runs fn under the guest rounding mode and returns its value plus the host flags.
+template <typename F>
+auto with_rounding(std::uint32_t rm, std::uint32_t& cause, F fn) {
+    _mm_setcsr(mxcsr(rm));
+    const auto result = fn();
+    const unsigned flags = _mm_getcsr();
+    if (rm != 0) _mm_setcsr(kMxcsrDefault);
+    // MXCSR: invalid, denormal, division by zero, overflow, underflow, inexact.
+    cause |= (flags >> 5 & 1) | (flags >> 3 & 2) | (flags >> 1 & 4) | (flags << 1 & 8) | (flags << 4 & 16);
+    return result;
+}
+
+float add(float a, float b) { return _mm_cvtss_f32(_mm_add_ss(_mm_set_ss(a), _mm_set_ss(b))); }
+float subtract(float a, float b) { return _mm_cvtss_f32(_mm_sub_ss(_mm_set_ss(a), _mm_set_ss(b))); }
+float multiply(float a, float b) { return _mm_cvtss_f32(_mm_mul_ss(_mm_set_ss(a), _mm_set_ss(b))); }
+float divide(float a, float b) { return _mm_cvtss_f32(_mm_div_ss(_mm_set_ss(a), _mm_set_ss(b))); }
+float square_root(float a) { return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(a))); }
+double add(double a, double b) { return _mm_cvtsd_f64(_mm_add_sd(_mm_set_sd(a), _mm_set_sd(b))); }
+double subtract(double a, double b) { return _mm_cvtsd_f64(_mm_sub_sd(_mm_set_sd(a), _mm_set_sd(b))); }
+double multiply(double a, double b) { return _mm_cvtsd_f64(_mm_mul_sd(_mm_set_sd(a), _mm_set_sd(b))); }
+double divide(double a, double b) { return _mm_cvtsd_f64(_mm_div_sd(_mm_set_sd(a), _mm_set_sd(b))); }
+double square_root(double a) { return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(a))); }
+
+double round_to(double v, std::uint32_t rm) {
+    const __m128d x = _mm_set_sd(v);
+    switch (rm & 3) {
+        case 0: return _mm_cvtsd_f64(_mm_round_sd(x, x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        case 1: return _mm_cvtsd_f64(_mm_round_sd(x, x, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
+        case 2: return _mm_cvtsd_f64(_mm_round_sd(x, x, _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC));
+        default: return _mm_cvtsd_f64(_mm_round_sd(x, x, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC));
+    }
+}
+
+#else
+
+template <typename T> T add(T a, T b) { return a + b; }
+template <typename T> T subtract(T a, T b) { return a - b; }
+template <typename T> T multiply(T a, T b) { return a * b; }
+template <typename T> T divide(T a, T b) { return a / b; }
+template <typename T> T square_root(T a) { return std::sqrt(a); }
+
+double round_to(double v, std::uint32_t rm) {
+    switch (rm & 3) {
+        case 0: return std::nearbyint(v);  // the default (nearest even) host mode
+        case 1: return std::trunc(v);
+        case 2: return std::ceil(v);
+        default: return std::floor(v);
+    }
+}
+
 int host_rounding(std::uint32_t rm) {
     switch (rm & 3) {
         case 1: return FE_TOWARDZERO;
@@ -88,23 +155,27 @@ auto with_rounding(std::uint32_t rm, std::uint32_t& cause, F fn) {
     return result;
 }
 
-template <typename T>
-bool is_denormal(T v) { return std::fpclassify(v) == FP_SUBNORMAL; }
+#endif
+
+bool is_nan(float v) { return (std::bit_cast<std::uint32_t>(v) & 0x7FFFFFFF) > 0x7F800000; }
+bool is_nan(double v) { return (std::bit_cast<std::uint64_t>(v) & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL; }
+bool is_denormal(float v) { return (std::bit_cast<std::uint32_t>(v) & 0x7FFFFFFF) - 1 < 0x007FFFFF; }
+bool is_denormal(double v) { return (std::bit_cast<std::uint64_t>(v) & 0x7FFFFFFFFFFFFFFFULL) - 1 < 0x000FFFFFFFFFFFFFULL; }
 
 // MIPS (pre-2008) signalling NaN: the top fraction bit is set.
-bool is_snan(float v) { return std::isnan(v) && (std::bit_cast<std::uint32_t>(v) & 0x00400000) != 0; }
-bool is_snan(double v) { return std::isnan(v) && (std::bit_cast<std::uint64_t>(v) & 0x0008000000000000ULL) != 0; }
+bool is_snan(float v) { return is_nan(v) && (std::bit_cast<std::uint32_t>(v) & 0x00400000) != 0; }
+bool is_snan(double v) { return is_nan(v) && (std::bit_cast<std::uint64_t>(v) & 0x0008000000000000ULL) != 0; }
 
 // Operand check shared by arithmetic and conversions: NaN or denormal -> E.
 template <typename T>
 std::uint32_t check_operand(T v) {
-    return (is_denormal(v) || std::isnan(v)) ? kE : 0;
+    return (is_denormal(v) || is_nan(v)) ? kE : 0;
 }
 
 // Result fix-ups: NaN -> default NaN, denormal -> flush (FS) or E.
 template <typename T>
 T fix_result(T v, std::uint32_t& cause, bool flush) {
-    if (std::isnan(v)) {
+    if (is_nan(v)) {
         if constexpr (sizeof(T) == 4) return std::bit_cast<float>(kDefaultNanS);
         else return std::bit_cast<double>(kDefaultNanD);
     }
@@ -206,10 +277,10 @@ void Vr4300::execute_cop1(std::uint32_t instr) {
         bool unordered, less, equal, snan;
         if (is_s) {
             const float a = std::bit_cast<float>(src32(fs, fr)), b = std::bit_cast<float>(src32(ft, fr));
-            unordered = std::isnan(a) || std::isnan(b), less = a < b, equal = a == b, snan = is_snan(a) || is_snan(b);
+            unordered = is_nan(a) || is_nan(b), less = a < b, equal = a == b, snan = is_snan(a) || is_snan(b);
         } else {
             const double a = std::bit_cast<double>(src64(fs, fr)), b = std::bit_cast<double>(src64(ft, fr));
-            unordered = std::isnan(a) || std::isnan(b), less = a < b, equal = a == b, snan = is_snan(a) || is_snan(b);
+            unordered = is_nan(a) || is_nan(b), less = a < b, equal = a == b, snan = is_snan(a) || is_snan(b);
         }
         // Conditions 8-15 are the signalling ones: any NaN is invalid.
         const int cond = funct & 15;
@@ -262,17 +333,11 @@ void Vr4300::execute_cop1(std::uint32_t instr) {
         const bool to_l = funct == 0x25 || (funct >= 0x08 && funct <= 0x0B);
         const std::uint32_t mode = (funct == 0x24 || funct == 0x25) ? rm : static_cast<std::uint32_t>(funct & 3);
         // Mode numbering: ROUND = nearest (0), TRUNC = zero (1), CEIL = +inf (2), FLOOR = -inf (3).
-        if (std::isnan(src) || std::isinf(src) || (is_s ? is_denormal(static_cast<float>(src)) : is_denormal(src))) {
+        if (is_nan(src) || std::isinf(src) || (is_s ? is_denormal(static_cast<float>(src)) : is_denormal(src))) {
             return unimplemented();
         }
         cycles_ += kCvtExtra;
-        double rounded = 0;
-        switch (mode) {
-            case 0: rounded = std::nearbyint(src); break;  // the default (nearest even) host mode
-            case 1: rounded = std::trunc(src); break;
-            case 2: rounded = std::ceil(src); break;
-            default: rounded = std::floor(src); break;
-        }
+        const double rounded = round_to(src, mode);
         const double limit = to_l ? 9007199254740992.0 : 2147483648.0;  // 2^53 / 2^31
         if (to_l ? (rounded >= limit || rounded <= -limit) : (rounded >= limit || rounded < -limit)) {
             return unimplemented();
@@ -310,11 +375,11 @@ void Vr4300::execute_cop1(std::uint32_t instr) {
         if (cause & kE) return a;
         T r = with_rounding(rm, cause, [&]() -> T {
             switch (funct) {
-                case 0x00: return a + b;
-                case 0x01: return a - b;
-                case 0x02: return a * b;
-                case 0x03: return a / b;
-                case 0x04: return std::sqrt(a);
+                case 0x00: return add(a, b);
+                case 0x01: return subtract(a, b);
+                case 0x02: return multiply(a, b);
+                case 0x03: return divide(a, b);
+                case 0x04: return square_root(a);
                 case 0x05: return std::fabs(a);
                 default: return -a;  // NEG
             }

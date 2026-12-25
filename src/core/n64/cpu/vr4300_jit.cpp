@@ -230,7 +230,9 @@ std::uint32_t Vr4300Jit::native_code_write(jit::Context* ctx, std::uint32_t padd
     // cross the native frame.
     try {
         // What CpuBus::note_ram_write -> on_code_write does; the store's range is within a page.
-        return self.cache_.invalidate(paddr, paddr + bytes) ? 1 : 0;
+        if (!self.cache_.invalidate(paddr, paddr + bytes)) return 0;
+        ++self.generation_;
+        return 1;
     } catch (...) {
         self.error_ = std::current_exception();
         return 1;  // leave: execute() rethrows it
@@ -246,7 +248,7 @@ Vr4300Jit::Stats Vr4300Jit::stats() const {
 }
 
 void Vr4300Jit::invalidate_ram(std::uint32_t begin, std::uint32_t end) {
-    if (cache_.invalidate(begin, end)) code_changed_ = true;
+    if (cache_.invalidate(begin, end)) code_changed_ = true, ++generation_;
 }
 
 void Vr4300Jit::verify(const jit::Block& block) const {
@@ -264,7 +266,10 @@ void Vr4300Jit::verify(const jit::Block& block) const {
     }
 }
 
-void Vr4300Jit::flush() { cache_.flush(); }
+void Vr4300Jit::flush() {
+    cache_.flush();
+    ++generation_;
+}
 
 bool Vr4300Jit::kernel_mode() const { return cpu_.mode() == Vr4300::Mode::Kernel; }
 
@@ -293,13 +298,11 @@ bool Vr4300Jit::locate(std::uint64_t pc, std::uint32_t mode, std::uint32_t& padd
         key = mode;
         return std::uint64_t{paddr} + 4 <= bus_.direct_ram_size();
     }
-    // kuseg. With ERL set it is not mapped, nor cached.
+    // kuseg. With ERL set it is not mapped, nor cached (and recent_ has none of it: only an
+    // exception sets ERL, at an address outside kuseg, and only ERET, which leaves the JIT, or
+    // MTC0, which does too, clears it).
     if (pc >= 0x80000000ULL || (cpu_.cop0_.status() & Cop0::kERL) != 0) return false;
-    const auto asid = static_cast<std::uint8_t>(cpu_.cop0_.read(Cop0::kEntryHi));
-    if (mapped_version_ != cpu_.tlb_.version() || mapped_asid_ != asid) {
-        mapped_.fill({});
-        mapped_version_ = cpu_.tlb_.version(), mapped_asid_ = asid;
-    }
+    const std::uint8_t asid = mapped_asid_;  // execute() keeps mapped_ up to date
     const auto virtual_page = static_cast<std::uint32_t>(pc >> 12);
     MappedPage& page = mapped_[virtual_page % mapped_.size()];
     if (page.virtual_page != virtual_page) {
@@ -354,6 +357,7 @@ std::uint64_t Vr4300Jit::run(std::uint32_t instr, std::uint64_t flags, std::uint
 //   kSkip    -> {i+1}     an in-place likely branch (BC1*L) skipped the slot: a normal end
 const jit::Block* Vr4300Jit::compile(std::uint32_t paddr, std::uint32_t key) {
     const auto started = std::chrono::steady_clock::now();
+    ++generation_;  // a block may be replaced, or all of them dropped
     if (cache_.arena_bytes() > cache_.code().budget()) cache_.flush();
 
     const std::uint32_t page_end = (paddr | 0xFFFU) + 1;
@@ -473,7 +477,7 @@ void Vr4300Jit::retire(std::uint64_t cycles, std::uint64_t instructions, std::ui
     if (cycles >= until_compare) cpu_.cop0_.raw(Cop0::kCause) |= Cop0::kIP7;
 }
 
-Vr4300Jit::Result Vr4300Jit::execute(std::uint64_t event_budget) {
+Vr4300Jit::Result Vr4300Jit::execute(std::uint64_t event_budget, std::uint64_t soft_budget) {
     Result result;
     // The interpreter takes these steps: an interrupt, a delay slot, other modes.
     if (!available_ || cpu_.branch_taken_ || cpu_.next_pc_ != cpu_.pc_ + 4 || cpu_.interrupt_pending() ||
@@ -483,6 +487,13 @@ Vr4300Jit::Result Vr4300Jit::execute(std::uint64_t event_budget) {
     const std::uint64_t until_compare = cpu_.cycles_until_compare();
     const std::uint64_t limit = std::min(event_budget, until_compare);
     const std::uint32_t mode = mode_key();
+    const auto asid = static_cast<std::uint8_t>(cpu_.cop0_.read(Cop0::kEntryHi));
+    if (mode != recent_mode_ || mapped_version_ != cpu_.tlb_.version() || mapped_asid_ != asid) {
+        ++generation_;
+        recent_mode_ = mode;
+        mapped_.fill({});
+        mapped_version_ = cpu_.tlb_.version(), mapped_asid_ = asid;
+    }
     // The renderer's barrier view: a threaded RDP may come or go between calls.
     if (const auto view = bus_.barrier_view()) {
         barrier_view_ = *view;
@@ -490,23 +501,29 @@ Vr4300Jit::Result Vr4300Jit::execute(std::uint64_t event_budget) {
     } else {
         ctx_.barrier = nullptr;
     }
+    ctx_.address_map = cpu_.address_map();  // no instruction of a block changes the TLB
     bool line_latched = false;
     std::exception_ptr failure;
     try {
         for (;;) {
             const std::uint64_t pc = cpu_.pc_;
-            if (pc & 3) break;  // a JR to an unaligned target: step()'s fetch raises AdEL
-            std::uint32_t paddr = 0, key = 0;
-            if (!locate(pc, mode, paddr, key)) break;
-            const jit::Block* block = cache_.find(paddr, key);
+            Recent& recent = recent_[(pc >> 2) % recent_.size()];
+            const jit::Block* block = recent.pc == pc && recent.generation == generation_ ? recent.block : nullptr;
+            if (block == nullptr) {
+                if (pc & 3) break;  // a JR to an unaligned target: step()'s fetch raises AdEL
+                std::uint32_t paddr = 0, key = 0;
+                if (!locate(pc, mode, paddr, key)) break;
+                block = cache_.find(paddr, key);
             // An arbitrary resume (after a stop for the budget or an event) inside a compiled
             // block: compiling here would build a near-duplicate; the interpreter steps on until
             // a jump lands somewhere. A jump (in_delay_slot_ still set) may be a loop head.
-            if (block == nullptr && !cpu_.in_delay_slot_ && cache_.covered(paddr)) {
-                ++stats_.resume_skips;
-                break;
+                if (block == nullptr && !cpu_.in_delay_slot_ && cache_.covered(paddr)) {
+                    ++stats_.resume_skips;
+                    break;
+                }
+                if (block == nullptr) block = compile(paddr, key);
+                recent = {pc, block, generation_};
             }
-            if (block == nullptr) block = compile(paddr, key);
             if (check_) verify(*block);
             if (block->fn == nullptr) {
                 if (classify(block->code[0], true) == Kind::OutOfBlock) ++stats_.out_of_block;
@@ -534,6 +551,7 @@ Vr4300Jit::Result Vr4300Jit::execute(std::uint64_t event_budget) {
                 if (exit.kind == kExitBefore) ++stats_.exits_before;
                 break;
             }
+            if (result.cycles >= soft_budget) break;
             // At an idle loop: stop so N64::step() can skip it in one go (that batches past
             // the RSP, RDP and SP DMA events, which dispatching this block would not).
             if (cpu_.pc_ == cpu_.idle_candidate_ && cpu_.idle_loop_cycles() != 0) break;

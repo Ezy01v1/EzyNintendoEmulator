@@ -16,12 +16,6 @@ RspRegs::RspRegs(RspMode mode) {
 }
 RspRegs::~RspRegs()=default;
 
-void RspRegs::jit_vector(void* opaque,std::uint32_t word) noexcept {
-    auto& rsp=*static_cast<RspRegs*>(opaque);
-    if((word>>26)==0x12) rsp.vector_.execute(word,rsp.gpr_[(word>>16)&31]);
-    else rsp.vector_.access_memory(word,rsp.gpr_[(word>>21)&31],std::span(rsp.mem_).first<0x1000>());
-}
-
 void RspRegs::write_memory(std::uint32_t address, std::span<const std::uint8_t> bytes) {
     bool imem = false;
     for (const auto byte : bytes) {

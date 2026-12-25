@@ -1,10 +1,13 @@
 #include "n64/rsp_jit.hpp"
 
-#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <unordered_map>
 #include <utility>
+#include <vector>
+
+#include "n64/rsp_simd.hpp"
 
 #if EZY_N64_RSP_JIT
 #include <asmjit/x86.h>
@@ -12,333 +15,387 @@
 
 namespace ezy::n64 {
 
-struct RspJit::Impl {
-    Stats stats;
-    bool enabled = false;
-    std::size_t budget = 0, bytes = 0;
 #if EZY_N64_RSP_JIT
-    using Function = void (*)(RspJitView*, RspJitRun*);
-    struct Entry { Function function = nullptr; bool attempted = false; };
-    asmjit::JitRuntime runtime;
-    std::array<Entry, 1024> entries{};
-    // PC is part of the identity because native blocks materialize PC/next-PC.
-    // Keep all bytes the compiler could inspect, including the terminating opcode.
+namespace {
+
+using namespace asmjit;
+
+constexpr std::uint32_t kPcMask = 0xFFC;
+constexpr unsigned kMaxInstructions = 64;
+
+struct Errors final : ErrorHandler {
+    bool failed = false;
+    void handle_error(Error, const char*, BaseEmitter*) override { failed = true; }
+};
+
+// The accesses that go around the end of DMEM.
+std::uint32_t load_around(const std::uint8_t* dmem, std::uint32_t address, std::uint32_t width) noexcept {
+    std::uint32_t value = 0;
+    for (std::uint32_t i = 0; i < width; ++i) value = (value << 8) | dmem[(address + i) & 0xFFF];
+    return value;
+}
+void store_around(std::uint8_t* dmem, std::uint32_t address, std::uint32_t value, std::uint32_t width) noexcept {
+    for (std::uint32_t i = 0; i < width; ++i) dmem[(address + i) & 0xFFF] = static_cast<std::uint8_t>(value >> (8 * (width - 1 - i)));
+}
+void move_vector(RspSimd* vector, std::uint32_t word, std::uint32_t* scalar) noexcept { vector->execute(word, *scalar); }
+
+enum class Kind { Plain, Branch, Other };
+
+Kind classify(std::uint32_t word) {
+    const unsigned rt = (word >> 16) & 31;
+    switch (word >> 26) {
+        case 0x00:
+            switch (word & 63) {
+                case 0x00: case 0x02: case 0x03: case 0x04: case 0x06: case 0x07:
+                case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27:
+                case 0x2A: case 0x2B: return Kind::Plain;
+                case 0x08: case 0x09: return Kind::Branch;
+                default: return Kind::Other;
+            }
+        case 0x01: return rt == 0 || rt == 1 || rt == 16 || rt == 17 ? Kind::Branch : Kind::Other;
+        case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: return Kind::Branch;
+        case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
+        case 0x12:
+        case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: case 0x27:
+        case 0x28: case 0x29: case 0x2B:
+        case 0x32: case 0x3A: return Kind::Plain;
+        default: return Kind::Other;
+    }
+}
+
+// Emits one block. rbx = the registers, rsi = DMEM, rdi = the vector unit, r12d = the next PC once
+// a branch has decided it; the rest is scratch.
+class Emitter {
+public:
+    explicit Emitter(x86::Assembler& a) : a_(a) {}
+
+    void block(std::uint32_t pc, const std::vector<std::uint32_t>& words) {
+        a_.push(x86::rbx), a_.push(x86::rsi), a_.push(x86::rdi), a_.push(x86::r12);
+        a_.sub(x86::rsp, Imm(40));
+        a_.mov(x86::rbx, x86::rcx), a_.mov(x86::rsi, x86::rdx), a_.mov(x86::rdi, x86::r8);
+        bool branched = false;
+        for (std::size_t i = 0; i < words.size(); ++i) {
+            const auto at = static_cast<std::uint32_t>(pc + 4 * i);
+            if (classify(words[i]) == Kind::Branch) branch(words[i], at), branched = true;
+            else plain(words[i]);
+        }
+        if (branched) a_.mov(x86::eax, x86::r12d);
+        else a_.mov(x86::eax, Imm((pc + 4 * words.size()) & kPcMask));
+        a_.add(x86::rsp, Imm(40));
+        a_.pop(x86::r12), a_.pop(x86::rdi), a_.pop(x86::rsi), a_.pop(x86::rbx);
+        a_.ret();
+    }
+
+private:
+    static x86::Mem gpr(unsigned index) { return x86::dword_ptr(x86::rbx, static_cast<std::int32_t>(4 * index)); }
+
+    template <class Function>
+    void call(Function* function) {
+        a_.mov(x86::rax, Imm(reinterpret_cast<std::uint64_t>(function)));
+        a_.call(x86::rax);
+    }
+
+    void branch(std::uint32_t word, std::uint32_t pc) {
+        const unsigned op = word >> 26, rs = (word >> 21) & 31, rt = (word >> 16) & 31;
+        const std::uint32_t link = (pc + 8) & kPcMask;
+        if (op == 0) {  // JR, JALR
+            a_.mov(x86::r12d, gpr(rs));
+            a_.and_(x86::r12d, Imm(kPcMask));
+            const unsigned rd = (word >> 11) & 31;
+            if ((word & 63) == 0x09 && rd != 0) a_.mov(gpr(rd), Imm(link));
+            return;
+        }
+        if (op == 2 || op == 3) {
+            if (op == 3) a_.mov(gpr(31), Imm(link));
+            a_.mov(x86::r12d, Imm((word << 2) & kPcMask));
+            return;
+        }
+        const auto offset = static_cast<std::uint32_t>(static_cast<std::int16_t>(word));
+        a_.mov(x86::eax, gpr(rs));
+        if (op == 1 && (rt & 16)) a_.mov(gpr(31), Imm(link));
+        a_.mov(x86::r12d, Imm(link));
+        a_.mov(x86::ecx, Imm((pc + 4 + offset * 4) & kPcMask));
+        if (op == 4 || op == 5) a_.cmp(x86::eax, gpr(rt));
+        else a_.test(x86::eax, x86::eax);
+        switch (op) {
+            case 1: (rt & 1) ? a_.cmovns(x86::r12d, x86::ecx) : a_.cmovs(x86::r12d, x86::ecx); break;
+            case 4: a_.cmove(x86::r12d, x86::ecx); break;
+            case 5: a_.cmovne(x86::r12d, x86::ecx); break;
+            case 6: a_.cmovle(x86::r12d, x86::ecx); break;
+            default: a_.cmovg(x86::r12d, x86::ecx); break;
+        }
+    }
+
+    void plain(std::uint32_t word) {
+        const unsigned op = word >> 26;
+        if (op == 0) return special(word);
+        if (op < 0x10) return immediate(word);
+        if (op == 0x12) return vector(word);
+        if (op == 0x32 || op == 0x3A) return vector_memory(word);
+        memory(word);
+    }
+
+    void special(std::uint32_t word) {
+        const unsigned rs = (word >> 21) & 31, rt = (word >> 16) & 31, rd = (word >> 11) & 31, shift = (word >> 6) & 31;
+        const unsigned function = word & 63;
+        if (rd == 0) return;
+        if (function < 8) {
+            a_.mov(x86::eax, gpr(rt));
+            if (function >= 4) a_.mov(x86::ecx, gpr(rs));  // the host masks the amount to 5 bits too
+            switch (function) {
+                case 0: a_.shl(x86::eax, Imm(shift)); break;
+                case 2: a_.shr(x86::eax, Imm(shift)); break;
+                case 3: a_.sar(x86::eax, Imm(shift)); break;
+                case 4: a_.shl(x86::eax, x86::cl); break;
+                case 6: a_.shr(x86::eax, x86::cl); break;
+                default: a_.sar(x86::eax, x86::cl); break;
+            }
+            a_.mov(gpr(rd), x86::eax);
+            return;
+        }
+        if (function >= 0x2A) {
+            a_.xor_(x86::ecx, x86::ecx);
+            a_.mov(x86::eax, gpr(rs));
+            a_.cmp(x86::eax, gpr(rt));
+            function == 0x2A ? a_.setl(x86::cl) : a_.setb(x86::cl);
+            a_.mov(gpr(rd), x86::ecx);
+            return;
+        }
+        a_.mov(x86::eax, gpr(rs));
+        switch (function) {
+            case 0x20: case 0x21: a_.add(x86::eax, gpr(rt)); break;
+            case 0x22: case 0x23: a_.sub(x86::eax, gpr(rt)); break;
+            case 0x24: a_.and_(x86::eax, gpr(rt)); break;
+            case 0x25: a_.or_(x86::eax, gpr(rt)); break;
+            case 0x26: a_.xor_(x86::eax, gpr(rt)); break;
+            default: a_.or_(x86::eax, gpr(rt)); a_.not_(x86::eax); break;
+        }
+        a_.mov(gpr(rd), x86::eax);
+    }
+
+    void immediate(std::uint32_t word) {
+        const unsigned op = word >> 26, rs = (word >> 21) & 31, rt = (word >> 16) & 31;
+        const auto extended = static_cast<std::int32_t>(static_cast<std::int16_t>(word));
+        const std::uint32_t low = word & 0xFFFF;
+        if (rt == 0) return;
+        if (op == 0x0F) {
+            a_.mov(gpr(rt), Imm(low << 16));
+            return;
+        }
+        if (op == 0x0A || op == 0x0B) {
+            a_.xor_(x86::ecx, x86::ecx);
+            a_.cmp(gpr(rs), Imm(extended));
+            op == 0x0A ? a_.setl(x86::cl) : a_.setb(x86::cl);
+            a_.mov(gpr(rt), x86::ecx);
+            return;
+        }
+        a_.mov(x86::eax, gpr(rs));
+        switch (op) {
+            case 0x08: case 0x09: a_.add(x86::eax, Imm(extended)); break;
+            case 0x0C: a_.and_(x86::eax, Imm(low)); break;
+            case 0x0D: a_.or_(x86::eax, Imm(low)); break;
+            default: a_.xor_(x86::eax, Imm(low)); break;
+        }
+        a_.mov(gpr(rt), x86::eax);
+    }
+
+    void memory(std::uint32_t word) {
+        const unsigned op = word >> 26, rs = (word >> 21) & 31, rt = (word >> 16) & 31;
+        const auto offset = static_cast<std::int32_t>(static_cast<std::int16_t>(word));
+        const bool store = op >= 0x28;
+        const std::uint32_t width = (op & 3) == 0 ? 1 : (op & 3) == 1 ? 2 : 4;
+        if (!store && rt == 0) return;
+        a_.mov(x86::edx, gpr(rs));
+        if (offset != 0) a_.add(x86::edx, Imm(offset));
+        a_.and_(x86::edx, Imm(0xFFF));
+        const auto around = a_.new_label(), done = a_.new_label();
+        if (width > 1) {
+            a_.cmp(x86::edx, Imm(0x1000 - width));
+            a_.ja(around);
+        }
+        const auto at = [&](std::uint32_t size) { return x86::Mem(x86::rsi, x86::rdx, 0, 0, size); };
+        if (store) {
+            a_.mov(x86::eax, gpr(rt));
+            if (width == 4) a_.bswap(x86::eax), a_.mov(at(4), x86::eax);
+            if (width == 2) a_.rol(x86::ax, Imm(8)), a_.mov(at(2), x86::ax);
+            if (width == 1) a_.mov(at(1), x86::al);
+        } else {
+            if (width == 4) a_.mov(x86::eax, at(4)), a_.bswap(x86::eax);
+            if (width == 2) a_.movzx(x86::eax, at(2)), a_.rol(x86::ax, Imm(8));
+            if (width == 1) op == 0x20 ? a_.movsx(x86::eax, at(1)) : a_.movzx(x86::eax, at(1));
+        }
+        if (width > 1) {
+            a_.jmp(done);
+            a_.bind(around);
+            a_.mov(x86::rcx, x86::rsi);
+            if (store) {
+                a_.mov(x86::r8d, gpr(rt)), a_.mov(x86::r9d, Imm(width));
+                call(&store_around);
+            } else {
+                a_.mov(x86::r8d, Imm(width));
+                call(&load_around);
+            }
+            a_.bind(done);
+        }
+        if (store) return;
+        if (op == 0x21) a_.movsx(x86::eax, x86::ax);
+        a_.mov(gpr(rt), x86::eax);
+    }
+
+    void vector(std::uint32_t word) {
+        if (word & (1U << 25)) {
+            a_.mov(x86::rcx, x86::rdi);
+            a_.mov(x86::edx, Imm(word));
+            call(RspSimd::alu_op(word));
+            return;
+        }
+        const unsigned rt = (word >> 16) & 31;
+        a_.mov(x86::rcx, x86::rdi);
+        a_.mov(x86::edx, Imm(word));
+        a_.lea(x86::r8, gpr(rt));
+        call(&move_vector);
+        if (rt == 0) a_.mov(gpr(0), Imm(0));
+    }
+
+    void vector_memory(std::uint32_t word) {
+        a_.mov(x86::rcx, x86::rdi);
+        a_.mov(x86::edx, Imm(word));
+        a_.mov(x86::r8d, gpr((word >> 21) & 31));
+        a_.mov(x86::r9, x86::rsi);
+        call(RspSimd::memory_op(word));
+    }
+
+    x86::Assembler& a_;
+};
+
+}  // namespace
+
+struct RspJit::Impl {
+    // What a block was compiled from: its PC (branches depend on it) and its words, or the word
+    // that no block can start with.
     struct Key {
-        unsigned pc = 0;
-        std::array<std::uint8_t, 128> code{};
+        std::uint32_t pc = 0;
+        std::vector<std::uint32_t> words;
         bool operator==(const Key&) const = default;
     };
     struct Hash {
         std::size_t operator()(const Key& key) const noexcept {
-            std::size_t hash = 14695981039346656037ULL;
-            for (auto byte : key.code) hash = (hash ^ byte) * 1099511628211ULL;
-            return (hash ^ key.pc) * 1099511628211ULL;
+            std::uint64_t hash = 14695981039346656037ULL ^ key.pc;
+            for (const auto word : key.words) hash = (hash ^ word) * 1099511628211ULL;
+            return static_cast<std::size_t>(hash ^ hash >> 29);
         }
     };
-    std::unordered_map<Key, Function, Hash> translations;
 
-    struct Errors final : asmjit::ErrorHandler {
-        bool failed = false;
-        void handle_error(asmjit::Error, const char*, asmjit::BaseEmitter*) override { failed = true; }
-    };
+    Stats stats;
+    bool enabled = false;
+    std::size_t budget = 0, bytes = 0;
+    JitRuntime runtime;
+    std::array<const Block*, 1024> entries{};
+    std::unordered_map<Key, Block, Hash> blocks;
+    Block none;
 
     void flush() {
-        // The pinned allocator's soft reset can retain tree links from freed
-        // executable blocks. A full flush must discard allocator metadata too.
-        runtime.reset(asmjit::ResetPolicy::kHard);
         entries = {};
-        translations.clear();
+        blocks.clear();
+        // A soft reset of the pinned allocator can keep links to freed blocks.
+        runtime.reset(ResetPolicy::kHard);
         bytes = 0;
-        ++stats.invalidations;
         ++stats.cache_flushes;
     }
 
-    static bool supported(std::uint32_t word) {
-        const auto op = word >> 26;
-        if (op == 0) {
-            switch (word & 63) {
-                case 0: case 2: case 3: case 4: case 6: case 7:
-                case 0x20: case 0x21: case 0x22: case 0x23: case 0x24:
-                case 0x25: case 0x26: case 0x27: case 0x2A: case 0x2B: return true;
-                default: return false;
+    Key wanted;  // kept for its storage
+
+    const Key& read(std::uint32_t pc, std::span<const std::uint8_t, 4096> imem) {
+        const auto word = [&](std::uint32_t at) {
+            return std::uint32_t{imem[at]} << 24 | std::uint32_t{imem[at + 1]} << 16 | std::uint32_t{imem[at + 2]} << 8 | imem[at + 3];
+        };
+        Key& key = wanted;
+        key.pc = pc, key.words.clear();
+        for (std::uint32_t at = pc; at < 4096 && key.words.size() < kMaxInstructions; at += 4) {
+            const std::uint32_t w = word(at);
+            const Kind kind = classify(w);
+            if (kind == Kind::Other) break;
+            if (kind == Kind::Branch) {
+                if (at + 4 < 4096 && classify(word(at + 4)) == Kind::Plain) key.words.push_back(w), key.words.push_back(word(at + 4));
+                break;
             }
+            key.words.push_back(w);
         }
-        return (op >= 8 && op <= 15) || op == 0x12 ||
-               (op >= 0x20 && op <= 0x25 && op != 0x22) || op == 0x27 ||
-               op == 0x28 || op == 0x29 || op == 0x2B || op == 0x32 || op == 0x3A;
+        return key;
     }
 
-    Function compile(unsigned pc, std::span<const std::uint8_t,4096> imem) {
-        using namespace asmjit;
-        const auto word_at = [&](unsigned at) {
-            return (std::uint32_t{imem[at]} << 24) | (imem[at+1] << 16) | (imem[at+2] << 8) | imem[at+3];
-        };
-        if (!supported(word_at(pc))) return nullptr;
-        const auto started = std::chrono::steady_clock::now();
+    Block compile(const Key& key) {
         CodeHolder code;
         Errors errors;
-        if (static_cast<unsigned>(code.init(runtime.environment(), runtime.cpu_features())) != 0) {
-            enabled = false; return nullptr;
-        }
+        if (static_cast<unsigned>(code.init(runtime.environment(), runtime.cpu_features())) != 0) return {};
         code.set_error_handler(&errors);
-        x86::Compiler cc(&code);
-        auto* function = cc.add_func(FuncSignature::build<void,RspJitView*,RspJitRun*>());
-        if (!function) { enabled = false; return nullptr; }
-        auto view = cc.new_gp_ptr(), run = cc.new_gp_ptr();
-        function->set_arg(0,view); function->set_arg(1,run);
-        auto gpr = cc.new_gp_ptr(), dmem = cc.new_gp_ptr();
-        auto pc_ptr = cc.new_gp_ptr(), next_ptr = cc.new_gp_ptr(), phase_ptr = cc.new_gp_ptr();
-        cc.mov(gpr,x86::qword_ptr(view,offsetof(RspJitView,gpr)));
-        cc.mov(dmem,x86::qword_ptr(view,offsetof(RspJitView,dmem)));
-        cc.mov(pc_ptr,x86::qword_ptr(view,offsetof(RspJitView,pc)));
-        cc.mov(next_ptr,x86::qword_ptr(view,offsetof(RspJitView,next_pc)));
-        cc.mov(phase_ptr,x86::qword_ptr(view,offsetof(RspJitView,phase)));
-        auto when = cc.new_gp64(), limit = cc.new_gp64();
-        auto retired = cc.new_gp32(), maximum = cc.new_gp32(), phase = cc.new_gp32();
-        cc.mov(when,x86::qword_ptr(run,offsetof(RspJitRun,when)));
-        cc.mov(limit,x86::qword_ptr(run,offsetof(RspJitRun,limit)));
-        cc.mov(retired,x86::dword_ptr(run,offsetof(RspJitRun,retired)));
-        cc.mov(maximum,x86::dword_ptr(run,offsetof(RspJitRun,maximum)));
-        cc.movzx(phase,x86::byte_ptr(phase_ptr));
-        const auto exit = cc.new_label();
-        const auto load = [&](unsigned reg) {
-            auto value = cc.new_gp32();
-            if (reg == 0) cc.xor_(value,value);
-            else cc.mov(value,x86::dword_ptr(gpr,reg*4));
-            return value;
-        };
-        const auto store = [&](unsigned reg, const x86::Gp& value) {
-            if (reg != 0) cc.mov(x86::dword_ptr(gpr,reg*4),value);
-        };
-        const auto vector_helper = [&](std::uint32_t word) {
-            auto helper=cc.new_gp_ptr(), opaque=cc.new_gp_ptr();
-            cc.mov(helper,x86::qword_ptr(view,offsetof(RspJitView,vector_helper)));
-            // A missing thunk is a safe early exit, never a null native call.
-            cc.test(helper,helper); cc.jz(exit);
-            cc.mov(opaque,x86::qword_ptr(view,offsetof(RspJitView,opaque)));
-            InvokeNode* call = nullptr;
-            cc.invoke(Out(call),helper,FuncSignature::build<void,void*,std::uint32_t>());
-            if (!call) { enabled=false; return false; }
-            call->set_arg(0,opaque); call->set_arg(1,Imm(word));
-            cc.mov(limit,x86::qword_ptr(run,offsetof(RspJitRun,limit)));
-            cc.mov(maximum,x86::dword_ptr(run,offsetof(RspJitRun,maximum)));
-            cc.movzx(phase,x86::byte_ptr(phase_ptr));
-            return true;
-        };
-        for (unsigned n=0, at=pc; n<32 && at<4096; ++n,at+=4) {
-            const auto word = word_at(at);
-            if (!supported(word)) break;
-            cc.cmp(when,limit); cc.jae(exit);
-            cc.cmp(retired,maximum); cc.jae(exit);
-            const unsigned op=word>>26, rs=(word>>21)&31, rt=(word>>16)&31;
-            const auto immediate=static_cast<std::int32_t>(static_cast<std::int16_t>(word));
-            if ((op==0x32 || op==0x3A) && ((word>>11)&31)<=3) {
-                const unsigned width=1U<<((word>>11)&31), element=(word>>7)&15;
-                const bool writing=op==0x3A;
-                const int offset=(static_cast<int>(word&63)-static_cast<int>(word&64))*static_cast<int>(width);
-                auto vpr=cc.new_gp_ptr();
-                const auto helper=cc.new_label(), done=cc.new_label();
-                cc.mov(vpr,x86::qword_ptr(view,offsetof(RspJitView,vpr)));
-                cc.test(vpr,vpr); cc.jz(helper);
-                auto address=load(rs);
-                if(offset) cc.add(address,offset);
-                const unsigned count=writing?width:std::min(width,16-element);
-                if(count>=2 && !(element&1) && element+count<=16) {
-                    // Whole host lanes can move in words/dwords. At a DMEM wrap
-                    // boundary, use the byte path below instead of overreading.
-                    const auto byte_path=cc.new_label();
-                    auto index=cc.new_gp32();
-                    cc.mov(index,address); cc.and_(index,4095);
-                    cc.cmp(index,4096-count); cc.ja(byte_path);
-                    for(unsigned byte=0;byte<count;) {
-                        const unsigned chunk=count-byte>=4?4:2;
-                        const unsigned vector_offset=rt*16+element+byte;
-                        auto value=cc.new_gp32();
-                        if(writing) {
-                            if(chunk==4) cc.mov(value,x86::dword_ptr(vpr,vector_offset));
-                            else cc.movzx(value,x86::word_ptr(vpr,vector_offset));
-                        } else {
-                            if(chunk==4) cc.mov(value,x86::dword_ptr(dmem,index.r64()));
-                            else cc.movzx(value,x86::word_ptr(dmem,index.r64()));
-                        }
-                        if(chunk==4) { cc.bswap(value); cc.ror(value,16); }
-                        else cc.ror(value.r16(),8);
-                        if(writing) {
-                            if(chunk==4) cc.mov(x86::dword_ptr(dmem,index.r64()),value);
-                            else cc.mov(x86::word_ptr(dmem,index.r64()),value.r16());
-                        } else {
-                            if(chunk==4) cc.mov(x86::dword_ptr(vpr,vector_offset),value);
-                            else cc.mov(x86::word_ptr(vpr,vector_offset),value.r16());
-                        }
-                        byte+=chunk;
-                        if(byte<count) cc.add(index,chunk);
-                    }
-                    cc.jmp(done);
-                    cc.bind(byte_path);
-                }
-                for(unsigned byte=0;byte<width && (writing || element+byte<16);++byte) {
-                    auto index=cc.new_gp32(), value=cc.new_gp32();
-                    cc.mov(index,address); if(byte) cc.add(index,byte); cc.and_(index,4095);
-                    // Vector bytes are big-endian within uint16 lanes on little-endian x64.
-                    const unsigned vbyte=rt*16+(((element+byte)&15)^1);
-                    if(writing) {
-                        cc.movzx(value,x86::byte_ptr(vpr,vbyte));
-                        cc.mov(x86::byte_ptr(dmem,index.r64()),value.r8());
-                    } else {
-                        cc.movzx(value,x86::byte_ptr(dmem,index.r64()));
-                        cc.mov(x86::byte_ptr(vpr,vbyte),value.r8());
-                    }
-                }
-                cc.jmp(done);
-                cc.bind(helper);
-                if(!vector_helper(word)) return nullptr;
-                cc.bind(done);
-            } else if (op==0x12 || op==0x32 || op==0x3A) {
-                if(!vector_helper(word)) return nullptr;
-            } else if (op==0) {
-                const unsigned fn=word&63, rd=(word>>11)&31, shift=(word>>6)&31;
-                auto a=load(rs), b=load(rt);
-                if (fn<=7) {
-                    if (fn==0) cc.shl(b,shift);
-                    if (fn==2) cc.shr(b,shift);
-                    if (fn==3) cc.sar(b,shift);
-                    if (fn==4) cc.shl(b,a);
-                    if (fn==6) cc.shr(b,a);
-                    if (fn==7) cc.sar(b,a);
-                    store(rd,b);
-                } else {
-                    switch(fn) {
-                        case 0x20: case 0x21: cc.add(a,b); break;
-                        case 0x22: case 0x23: cc.sub(a,b); break;
-                        case 0x24: cc.and_(a,b); break;
-                        case 0x25: cc.or_(a,b); break;
-                        case 0x26: cc.xor_(a,b); break;
-                        case 0x27: cc.or_(a,b); cc.not_(a); break;
-                        case 0x2A: cc.cmp(a,b); cc.setl(a.r8()); cc.movzx(a,a.r8()); break;
-                        case 0x2B: cc.cmp(a,b); cc.setb(a.r8()); cc.movzx(a,a.r8()); break;
-                        default: break;
-                    }
-                    store(rd,a);
-                }
-            } else if (op>=8 && op<=15) {
-                auto a=load(rs);
-                switch(op) {
-                    case 8: case 9: cc.add(a,immediate); break;
-                    case 10: cc.cmp(a,immediate); cc.setl(a.r8()); cc.movzx(a,a.r8()); break;
-                    case 11: cc.cmp(a,immediate); cc.setb(a.r8()); cc.movzx(a,a.r8()); break;
-                    case 12: cc.and_(a,word&0xFFFF); break;
-                    case 13: cc.or_(a,word&0xFFFF); break;
-                    case 14: cc.xor_(a,word&0xFFFF); break;
-                    case 15: cc.mov(a,(word&0xFFFF)<<16); break;
-                    default: break;
-                }
-                store(rt,a);
-            } else {
-                const bool writing=op==0x28 || op==0x29 || op==0x2B;
-                const unsigned width=(op==0x20 || op==0x24 || op==0x28) ? 1
-                                    : (op==0x21 || op==0x25 || op==0x29) ? 2 : 4;
-                auto address=load(rs), value=writing ? load(rt) : cc.new_gp32();
-                cc.add(address,immediate);
-                if (!writing) cc.xor_(value,value);
-                for(unsigned byte=0;byte<width;++byte) {
-                    auto index=cc.new_gp32(), part=cc.new_gp32();
-                    cc.mov(index,address); if(byte) cc.add(index,byte); cc.and_(index,4095);
-                    if(writing) {
-                        cc.mov(part,value);
-                        if(width-1-byte) cc.shr(part,(width-1-byte)*8);
-                        cc.mov(x86::byte_ptr(dmem,index.r64()),part.r8());
-                    } else {
-                        if(byte) cc.shl(value,8);
-                        cc.movzx(part,x86::byte_ptr(dmem,index.r64())); cc.or_(value,part);
-                    }
-                }
-                if (!writing) {
-                    if(op==0x20) cc.movsx(value,value.r8());
-                    if(op==0x21) cc.movsx(value,value.r16());
-                    store(rt,value);
-                }
-            }
-            cc.mov(x86::dword_ptr(gpr),0);
-            cc.mov(x86::dword_ptr(pc_ptr),(at+4)&0xFFC);
-            cc.mov(x86::dword_ptr(next_ptr),(at+8)&0xFFC);
-            auto delta=cc.new_gp32(); cc.mov(delta,2); cc.sub(delta,phase);
-            cc.add(when,delta.r64()); cc.xor_(phase,1); cc.inc(retired);
-            cc.mov(x86::byte_ptr(phase_ptr),phase.r8());
-            cc.mov(x86::qword_ptr(run,offsetof(RspJitRun,when)),when);
-            cc.mov(x86::dword_ptr(run,offsetof(RspJitRun,retired)),retired);
+        x86::Assembler a(&code);
+        Emitter(a).block(key.pc, key.words);
+        const auto size = code.code_size();
+        if (errors.failed || size > budget) {
+            enabled = false;
+            return {};
         }
-        cc.bind(exit); cc.end_func();
-        const auto error=cc.finalize();
-        if(errors.failed || static_cast<unsigned>(error)!=0) { enabled=false; return nullptr; }
-        const auto size=code.code_size();
-        if(size>budget) { enabled=false; return nullptr; }
-        if(bytes+size>budget) flush();
-        Function result=nullptr;
-        if(static_cast<unsigned>(runtime.add(&result,&code))!=0) { enabled=false; return nullptr; }
-        bytes+=size;
+        Block block;
+        if (static_cast<unsigned>(runtime.add(&block.function, &code)) != 0) {
+            enabled = false;
+            return {};
+        }
+        bytes += size;
+        block.instructions = static_cast<std::uint32_t>(key.words.size());
         ++stats.compiled_blocks;
-        stats.compile_ns+=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now()-started).count());
-        return result;
+        return block;
     }
-#endif
+
+    const Block& find(std::uint32_t pc, std::span<const std::uint8_t, 4096> imem) {
+        const Block*& entry = entries[pc / 4];
+        if (entry) return *entry;
+        const Key& key = read(pc, imem);
+        if (key.words.empty()) return *(entry = &none);
+        if (const auto found = blocks.find(key); found != blocks.end()) {
+            ++stats.reused_blocks;
+            return *(entry = &found->second);
+        }
+        const auto started = std::chrono::steady_clock::now();
+        if (bytes >= budget) flush();
+        const Block block = compile(key);
+        stats.compile_ns += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+        if (!block.function) return none;
+        entry = &blocks.emplace(key, block).first->second;
+        return *entry;
+    }
 };
 
-RspJit::RspJit(bool deny_execution,std::size_t code_budget) : impl_(std::make_unique<Impl>()) {
-    impl_->budget=code_budget;
-#if EZY_N64_RSP_JIT
-    impl_->enabled=!deny_execution;
-#else
-    (void)deny_execution;
-#endif
+RspJit::RspJit(bool deny_execution, std::size_t code_budget) : impl_(std::make_unique<Impl>()) {
+    impl_->budget = code_budget;
+    impl_->enabled = !deny_execution;
 }
-RspJit::~RspJit()=default;
 bool RspJit::available() const { return impl_->enabled; }
+const RspJit::Block& RspJit::find(std::uint32_t pc, std::span<const std::uint8_t, 4096> imem) { return impl_->find(pc & kPcMask, imem); }
 void RspJit::invalidate() {
-#if EZY_N64_RSP_JIT
-    // Detach this generation's fast lookup table. Historical translations are
-    // selected again by exact content, never by a stale PC or hash alone.
     impl_->entries = {};
     ++impl_->stats.invalidations;
-#endif
 }
+void RspJit::ran(std::uint32_t instructions) { impl_->stats.native_instructions += instructions; }
 void RspJit::record_fallback() { ++impl_->stats.fallback_instructions; }
 RspJit::Stats RspJit::stats() const { return impl_->stats; }
-void RspJit::run(RspJitView& view,std::span<const std::uint8_t,4096> imem,RspJitRun& run) {
-    run.retired=0;
-#if EZY_N64_RSP_JIT
-    if(!available() || *view.pc>=4096 || (*view.pc&3)!=0 || run.when>=run.limit || run.maximum==0) return;
-    Impl::Function function=nullptr;
-    try {
-        const auto index=*view.pc/4;
-        if(!impl_->entries[index].attempted) {
-            Impl::Key key;
-            key.pc=*view.pc;
-            std::copy_n(imem.begin()+key.pc,std::min<std::size_t>(key.code.size(),4096-key.pc),key.code.begin());
-            Impl::Function compiled=nullptr;
-            if(const auto found=impl_->translations.find(key); found!=impl_->translations.end()) {
-                compiled=found->second;
-                ++impl_->stats.reused_blocks;
-            } else {
-                compiled=impl_->compile(*view.pc,imem);
-                // Unsupported entry opcodes stay in the per-generation table;
-                // don't accumulate unbounded metadata without executable code.
-                if(compiled) impl_->translations.emplace(std::move(key),compiled);
-            }
-            // compile may flush the table; assign only after it returns.
-            impl_->entries[index]={compiled,true};
-        }
-        function=impl_->entries[index].function;
-    } catch (...) {
-        impl_->enabled=false;
-        impl_->flush();
-        return;
-    }
-    if(function) function(&view,&run);
-    impl_->stats.native_instructions+=run.retired;
-#else
-    (void)view; (void)imem;
-#endif
-}
 
-} // namespace ezy::n64
+#else
+
+struct RspJit::Impl {
+    Block none;
+};
+RspJit::RspJit(bool, std::size_t) : impl_(std::make_unique<Impl>()) {}
+bool RspJit::available() const { return false; }
+const RspJit::Block& RspJit::find(std::uint32_t, std::span<const std::uint8_t, 4096>) { return impl_->none; }
+void RspJit::invalidate() {}
+void RspJit::ran(std::uint32_t) {}
+void RspJit::record_fallback() {}
+RspJit::Stats RspJit::stats() const { return {}; }
+
+#endif
+
+RspJit::~RspJit() = default;
+
+}  // namespace ezy::n64

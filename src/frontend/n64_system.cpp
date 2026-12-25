@@ -139,13 +139,16 @@ namespace {
 // RDP (checked on MK64), ~15 % faster on a 4-core PC. N64 falls back to synchronous if
 // the thread cannot start.
 constexpr n64::RdpMode kFrontendRdpMode = n64::RdpMode::Threaded;
+// About ten microseconds: more gains nothing (measured on seven games, 64 to 4000 cycles).
+constexpr std::uint64_t kCpuLead = 1000;
 
 // Audio tasks of known microcodes run at a high level (MK64: same RDRAM bytes as the RSP
 // over 1858 tasks, ~18 % faster). Unknown ones still run on the RSP. Graphics HLE only on
 // request (--gfx-hle) until it has been played enough.
 std::unique_ptr<n64::N64> create_n64(std::span<const std::uint8_t> rom, bool gfx_hle, bool cpu_jit) {
-    auto n64 = n64::N64::create(rom, {}, kFrontendRdpMode);
+    auto n64 = n64::N64::create(rom, {}, kFrontendRdpMode, n64::RspMode::Jit);
     if (n64) {
+        n64->set_cpu_lead(kCpuLead);
         n64->bus().set_audio_hle(true);
         n64->bus().set_gfx_hle(gfx_hle);
         if (cpu_jit && !n64->set_cpu_mode(n64::CpuMode::Jit)) {

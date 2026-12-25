@@ -1,11 +1,12 @@
 // VR4300 JIT: the aligned loads and stores as native code, with the interpreter's exact
 // results (Vr4300::load/store and execute_load_store in vr4300.cpp):
 //  - vaddr = base + the sign-extended offset, in 64 bits;
-//  - only kseg0 inside direct RAM, aligned, runs natively: the CPU JIT runs kernel-mode
-//    code only, where kseg0 is paddr = vaddr - 0xFFFFFFFF80000000, cached (no extra
-//    cycles), and an aligned access never crosses a 4 KiB page. Anything else (kseg1, MMIO,
-//    the TLB segments, an address error) leaves the block before the instruction, which
-//    the interpreter then runs (and raises its exception);
+//  - only an aligned access to cached direct RAM runs natively, in kseg0 (the CPU JIT runs
+//    kernel-mode code only, where it is paddr = vaddr - 0xFFFFFFFF80000000) or in a page of
+//    kuseg that Vr4300::address_map() has (GoldenEye 007 keeps its data there); an aligned
+//    access never crosses a 4 KiB page. Anything else (kseg1, MMIO, a page seen for the first
+//    time, an address error) leaves the block before the instruction, which the interpreter
+//    then runs (raising its exception, or adding the page to the map);
 //  - the threaded RDP's barrier comes first, inline and call-free (nothing without a
 //    barrier view): when Vr4300::load/store's guard_memory() would have to look further
 //    (the page has a newer packet than completed_seen, or the renderer failed), the block
@@ -20,18 +21,13 @@
 // LL/LLD; they stay in place and set it themselves, so native loads leave it alone.
 #include "n64/cpu/vr4300_jit_builder.hpp"
 
-#include <algorithm>
-
 namespace ezy::n64 {
 
 namespace {
 
-using jit::Cond;
 using jit::Op;
 using jit::Type;
 using jit::Value;
-
-constexpr std::uint64_t kKseg0 = 0xFFFFFFFF80000000ULL;
 
 struct NativeAccess {
     unsigned bytes = 0;  // 0: not a native access
@@ -73,15 +69,9 @@ bool emit_memory(BlockBuilder& b, std::uint32_t instr) {
     const int rt = static_cast<int>((instr >> 16) & 31);
     const auto offset = static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int16_t>(instr & 0xFFFF)));
 
-    // paddr = vaddr - kseg0 = base + (offset - kseg0), in 64 bits; it must be at most RAM's
-    // end - bytes (one unsigned compare also rejects every address outside kseg0's 512 MiB),
-    // and aligned.
-    const std::uint64_t end = std::min<std::uint64_t>(b.ram_size(), 0x20000000);
-    const Value from_kseg0 = ir.binary(Op::Add, b.gpr(base), b.i64(offset - kKseg0));
-    const Value paddr = ir.convert(Op::Trunc, Type::I32, from_kseg0);
+    const Value vaddr = offset == 0 ? b.gpr(base) : ir.binary(Op::Add, b.gpr(base), b.i64(offset));
     const jit::ExitId before = b.exit_before();
-    ir.exit_if(ir.compare(Cond::GeU, from_kseg0, b.i64(end - access.bytes + 1)), before);
-    if (access.bytes > 1) ir.exit_if(ir.binary(Op::And, paddr, b.i32(access.bytes - 1)), before);  // misaligned
+    const Value paddr = ir.map_address(vaddr, access.bytes, access.store, before);
     ir.barrier(paddr, access.bytes, access.store, before);
 
     if (!access.store) {

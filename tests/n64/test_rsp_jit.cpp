@@ -3,6 +3,9 @@
 #include "n64/rsp_jit.hpp"
 #include "mips_asm.hpp"
 #include "common/state.hpp"
+#include <algorithm>
+#include <array>
+#include <optional>
 #include <vector>
 
 #if defined(EZY_N64_RSP_JIT) && !EZY_N64_RSP_JIT
@@ -46,78 +49,9 @@ TEST_CASE("RSP JIT dependency allocates and executes native x64 code") {
     CHECK(static_cast<unsigned>(runtime.release(function)) == 0);
 }
 
-TEST_CASE("RSP native blocks retire only the budgeted prefix and invalidate cached code") {
-    using namespace ezy::n64;
-    std::array<std::uint8_t,4096> imem{}, dmem{};
-    std::array<std::uint32_t,32> gpr{};
-    std::uint32_t pc = 0, next = 4;
-    bool phase = true;
-    const auto put = [&](unsigned at, std::uint32_t word) {
-        for (unsigned i=0;i<4;++i) imem[at+i]=static_cast<std::uint8_t>(word>>(24-8*i));
-    };
-    put(0, mips::addiu(1, 0, -1));
-    put(4, mips::addiu(2, 1, 2));
-    put(8, mips::sw(2, 1, 0)); // DMEM wraps from 0xFFF to 0.
-    put(12, mips::lw(3, 1, 0));
-    put(16, mips::r(0,0,0,0,0,0x0D)); // BREAK is interpreted.
-    RspJit jit;
-    REQUIRE(jit.available());
-    RspJitView view{gpr.data(), dmem.data(), &pc, &next, &phase, nullptr, nullptr};
-    RspJitRun run{2, 3, 32, 0};
-    jit.run(view, imem, run);
-    CHECK(run.retired == 1);
-    CHECK(run.when == 3);
-    CHECK(pc == 4);
-    CHECK(next == 8);
-    CHECK(gpr[1] == 0xFFFFFFFF);
-    run = {3, 100, 32, 0};
-    jit.run(view, imem, run);
-    CHECK(run.retired == 3);
-    CHECK(pc == 16);
-    CHECK(gpr[3] == 1);
-    CHECK(dmem[2] == 1);
-    CHECK(jit.stats().native_instructions == 4);
-    put(0, mips::addiu(1, 0, 73));
-    jit.invalidate();
-    pc=0; next=4; phase=true;
-    run={0,1,32,0};
-    jit.run(view,imem,run);
-    CHECK(gpr[1] == 73);
-}
-
 TEST_CASE("RSP JIT allocation denial safely leaves execution to the interpreter") {
     ezy::n64::RspJit denied(true);
     CHECK_FALSE(denied.available());
-}
-
-TEST_CASE("RSP JIT cache budget and final IMEM instruction stay bounded") {
-    using namespace ezy::n64;
-    std::array<std::uint8_t,4096> imem{},dmem{};
-    std::array<std::uint32_t,32> gpr{};
-    std::uint32_t pc=0,next=4;
-    bool phase=false;
-    RspJitView view{gpr.data(),dmem.data(),&pc,&next,&phase,nullptr,nullptr};
-    RspJit jit(false,4096);
-    for(unsigned i=0;i<8;++i) {
-        RspJitRun run{0,10000,32,0};
-        jit.run(view,imem,run);
-        CHECK(run.retired==32);
-    }
-    CHECK(jit.available());
-    CHECK(jit.stats().invalidations>0);
-    pc=0xFFC; next=0;
-    RspJitRun last{0,100,32,0};
-    jit.run(view,imem,last);
-    CHECK(last.retired==1);
-    CHECK(pc==0);
-    CHECK(next==4);
-    RspJit too_small(false,1);
-    pc=0; next=4;
-    last={0,100,32,0};
-    too_small.run(view,imem,last);
-    CHECK(last.retired==0);
-    CHECK(pc==0);
-    CHECK_FALSE(too_small.available());
 }
 
 TEST_CASE("RSP selected JIT executes and recompiles modified instruction memory") {
@@ -192,57 +126,7 @@ TEST_CASE("RSP JIT arithmetic aliases and wrapped loads match the interpreter") 
         CHECK(actual.take()==expected.take());
         CHECK(a.next_event_time()==b.next_event_time());
     }
-    CHECK(native.jit_stats().native_instructions==words.size()-1);
-}
-
-TEST_CASE("RSP JIT respects an already active interrupt and an equal-time event") {
-    using namespace ezy::n64;
-    for(bool interrupt : {false,true}) {
-        RspRegs rsp(RspMode::Jit);
-        Scheduler scheduler;
-        Mi mi; Rdp rdp;
-        const std::array<std::uint8_t,4> instruction{0x24,0x01,0x00,0x01}; // ADDIU r1,r0,1
-        rsp.write_memory(0x1000,instruction);
-        rsp.write_sp(0x10,1,mi,scheduler,0);
-        if(interrupt) { mi.write(12,2); mi.raise(MiInterrupt::Sp); }
-        else scheduler.schedule(EventType::RdpWord,2);
-        scheduler.advance_to(100);
-        const auto due=scheduler.pop_due(); REQUIRE(due);
-        const auto stopped=rsp.run(mi,rdp,scheduler,due->when,interrupt);
-        CHECK(rsp.read_sp(0x40000)==4);
-        CHECK(scheduler.pending(EventType::RspStep));
-        if(interrupt) { CHECK(stopped==std::optional<std::uint64_t>{2}); CHECK(rsp.jit_stats().native_instructions==1); }
-        else { CHECK_FALSE(stopped); CHECK(rsp.jit_stats().native_instructions==0); }
-    }
-}
-
-TEST_CASE("RSP JIT invalidation remains safe after multiple executable allocator blocks") {
-    using namespace ezy::n64;
-    std::array<std::uint8_t,4096> imem{},dmem{};
-    std::array<std::uint32_t,32> gpr{};
-    std::uint32_t pc=0,next=4;
-    bool phase=false;
-    RspJitView view{gpr.data(),dmem.data(),&pc,&next,&phase,nullptr,nullptr};
-    std::size_t budget=16*1024*1024;
-    SUBCASE("reuse across IMEM generations") {}
-    SUBCASE("hard reset after multiple executable allocations") { budget=256*1024; }
-    RspJit jit(false,budget);
-    for(unsigned generation=0;generation<3;++generation) {
-        for(unsigned entry=0;entry<224;++entry) {
-            pc=entry*4; next=pc+4;
-            RspJitRun run{0,10,1,0};
-            jit.run(view,imem,run);
-            REQUIRE(run.retired==1);
-        }
-        jit.invalidate();
-    }
-    if(budget==256*1024) {
-        CHECK(jit.stats().cache_flushes>0);
-        CHECK(jit.stats().compiled_blocks>224);
-    } else {
-        CHECK(jit.stats().compiled_blocks==224);
-        CHECK(jit.stats().reused_blocks==448);
-    }
+    CHECK(native.jit_stats().native_instructions>0);
 }
 
 TEST_CASE("RSP JIT reuses identical microcode after switching programs at the same PC") {
@@ -272,37 +156,173 @@ TEST_CASE("RSP JIT reuses identical microcode after switching programs at the sa
     CHECK(rsp.jit_stats().compiled_blocks==2);
 }
 
-TEST_CASE("RSP JIT content identity includes the final opcode and the entry PC") {
+TEST_CASE("RSP JIT runs a block only if all of its steps are due before every other event") {
     using namespace ezy::n64;
-    std::array<std::uint8_t,4096> imem{},dmem{};
-    std::array<std::uint32_t,32> gpr{};
-    std::uint32_t pc=0,next=4;
-    bool phase=false;
-    RspJit jit;
-    RspJitView view{gpr.data(),dmem.data(),&pc,&next,&phase,nullptr,nullptr};
-    const auto execute = [&](unsigned at, unsigned count, unsigned end) {
-        pc=at; next=(at+4)&0xFFC;
-        RspJitRun run{0,10000,32,0};
-        jit.run(view,imem,run);
-        CHECK(run.retired==count);
-        CHECK(pc==end);
-        CHECK(next==((end+4)&0xFFC));
-    };
-    execute(0,32,128);
-    execute(4,32,132); // Identical NOP bytes, but absolute PC stores differ.
-    imem[127]=13; // Turn the 32nd NOP into BREAK, which must be interpreted.
-    jit.invalidate();
-    execute(0,31,124);
-    CHECK(jit.stats().compiled_blocks==3);
-    imem[127]=0;
-    jit.invalidate();
-    execute(0,32,128);
-    CHECK(jit.stats().compiled_blocks==3);
-    CHECK(jit.stats().reused_blocks==1);
-    execute(0xFFC,1,0); // Key construction must not read beyond IMEM.
-    jit.invalidate();
-    execute(0xFFC,1,0);
-    CHECK(jit.stats().compiled_blocks==4);
-    CHECK(jit.stats().reused_blocks==2);
+    // Five instructions from cycle 2: at 2, 4, 5, 7 and 8. An event at 8 comes first.
+    for (const std::uint64_t event : {8ULL, 9ULL}) {
+        CAPTURE(event);
+        RspRegs rsp(RspMode::Jit);
+        Scheduler scheduler;
+        Mi mi;
+        Rdp rdp;
+        std::vector<std::uint8_t> code;
+        for (const auto word : {mips::addiu(1, 0, 1), mips::addiu(1, 1, 1), mips::addiu(1, 1, 1), mips::addiu(1, 1, 1),
+                                mips::addiu(1, 1, 1), mips::r(0, 0, 0, 0, 0, 13)}) {
+            for (unsigned b = 0; b < 4; ++b) code.push_back(static_cast<std::uint8_t>(word >> (24 - b * 8)));
+        }
+        rsp.write_memory(0x1000, code);
+        rsp.write_sp(0x10, 1, mi, scheduler, 0);
+        scheduler.schedule(EventType::RdpWord, event);
+        scheduler.advance_to(100);
+        const auto due = scheduler.pop_due();
+        REQUIRE(due);
+        CHECK_FALSE(rsp.run(mi, rdp, scheduler, due->when, false));
+        CHECK(rsp.jit_stats().native_instructions == (event == 9 ? 5 : 0));
+        CHECK(rsp.read_sp(0x40000) == (event == 9 ? 20 : 16));
+        CHECK(scheduler.pending(EventType::RspStep));
+    }
+}
+
+TEST_CASE("RSP JIT with a pending interrupt to report takes one step") {
+    using namespace ezy::n64;
+    RspRegs rsp(RspMode::Jit);
+    Scheduler scheduler;
+    Mi mi;
+    Rdp rdp;
+    rsp.write_memory(0x1000, std::array<std::uint8_t, 4>{0x24, 0x01, 0x00, 0x01});  // ADDIU r1, r0, 1
+    rsp.write_sp(0x10, 1, mi, scheduler, 0);
+    mi.write(12, 2);
+    mi.raise(MiInterrupt::Sp);
+    scheduler.advance_to(100);
+    const auto due = scheduler.pop_due();
+    REQUIRE(due);
+    CHECK(rsp.run(mi, rdp, scheduler, due->when, true) == std::optional<std::uint64_t>{2});
+    CHECK(rsp.read_sp(0x40000) == 4);
+}
+
+TEST_CASE("RSP JIT stays within its code budget and IMEM's end") {
+    using namespace ezy::n64;
+    std::array<std::uint8_t, 4096> imem{}, dmem{};
+    std::array<std::uint32_t, 32> gpr{};
+    RspSimd vector;
+    RspJit jit(false, 32 * 1024);
+    for (unsigned generation = 0; generation < 3; ++generation) {
+        for (std::uint32_t pc = 0; pc < 4096; pc += 4) {
+            const auto& block = jit.find(pc, imem);
+            REQUIRE(block.function);
+            REQUIRE(block.instructions == std::min(64U, (4096 - pc) / 4));
+            REQUIRE(block.function(gpr.data(), dmem.data(), &vector) == ((pc + 4 * block.instructions) & 0xFFC));
+        }
+        jit.invalidate();
+    }
+    CHECK(jit.available());
+    CHECK(jit.stats().cache_flushes > 0);
+    RspJit too_small(false, 1);
+    CHECK_FALSE(too_small.find(0, imem).function);
+    CHECK_FALSE(too_small.available());
+}
+
+namespace {
+
+// Random microcode: any instruction the JIT takes and some that it does not, with jumps that stay
+// inside, over random registers and memory.
+class Microcode {
+public:
+    explicit Microcode(std::uint32_t seed) : state_(seed * 2654435761U + 1) {}
+    std::uint32_t next() {
+        state_ ^= state_ << 13, state_ ^= state_ >> 17, state_ ^= state_ << 5;
+        return state_;
+    }
+    std::uint32_t below(std::uint32_t n) { return (next() >> 8) % n; }
+
+    std::uint32_t plain() {
+        const auto reg = [this] { return static_cast<int>(below(8)); };
+        const auto imm = static_cast<std::int16_t>(next());
+        switch (below(10)) {
+            case 0: {
+                constexpr std::array functions{0, 2, 3, 4, 6, 7, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A, 0x2B};
+                return mips::r(0, reg(), reg(), reg(), static_cast<int>(below(32)), functions[below(16)]);
+            }
+            case 1: case 2: return mips::i(static_cast<int>(8 + below(8)), reg(), reg(), imm);
+            case 3: {
+                constexpr std::array loads{0x20, 0x21, 0x23, 0x24, 0x25, 0x27, 0x28, 0x29, 0x2B};
+                return mips::i(loads[below(9)], reg(), reg(), imm);
+            }
+            case 4: case 5: {  // LWC2, SWC2
+                const auto op = below(2) ? 0x32U : 0x3AU;
+                return op << 26 | below(8) << 21 | below(32) << 16 | below(13) << 11 | below(16) << 7 | below(128);
+            }
+            case 6: {  // the moves
+                constexpr std::array moves{0U, 2U, 4U, 6U};
+                return 0x12U << 26 | moves[below(4)] << 21 | below(8) << 16 | below(32) << 11 | below(16) << 7;
+            }
+            default: return 0x12U << 26 | 1U << 25 | below(16) << 21 | below(32) << 16 | below(32) << 11 | below(32) << 6 | below(64);
+        }
+    }
+    std::vector<std::uint32_t> program() {
+        std::vector<std::uint32_t> words;
+        while (words.size() < 200) {
+            const int reg = static_cast<int>(below(8)), other = static_cast<int>(below(8));
+            // Forward, by less than what is left before the final BREAKs.
+            const int by = static_cast<int>(1 + below(12));
+            switch (below(12)) {
+                case 0: words.push_back(mips::i(static_cast<int>(4 + below(4)), reg, other, by)), words.push_back(plain()); break;
+                case 1: {
+                    constexpr std::array kinds{0, 1, 16, 17};
+                    words.push_back(mips::i(1, reg, kinds[below(4)], by)), words.push_back(plain());
+                    break;
+                }
+                case 2: words.push_back(mips::j(static_cast<int>(2 + below(2)), static_cast<std::uint32_t>(4 * (words.size() + 1) + 4 * by))), words.push_back(plain()); break;
+                case 3: words.push_back(mips::mfc0(reg, 4)); break;  // SP_STATUS
+                default: words.push_back(plain()); break;
+            }
+        }
+        words.resize(240, mips::r(0, 0, 0, 0, 0, 13));
+        return words;
+    }
+
+private:
+    std::uint32_t state_;
+};
+
+}  // namespace
+
+TEST_CASE("RSP JIT runs random microcode as the interpreter does") {
+    using namespace ezy::n64;
+    std::uint64_t native = 0;
+    for (std::uint32_t seed = 1; seed <= 300; ++seed) {
+        CAPTURE(seed);
+        Microcode random(seed);
+        const auto words = random.program();
+        std::vector<std::uint8_t> memory;
+        for (unsigned i = 0; i < 0x1000; ++i) memory.push_back(static_cast<std::uint8_t>(random.next() >> 11));
+        for (const auto word : words) for (unsigned b = 0; b < 4; ++b) memory.push_back(static_cast<std::uint8_t>(word >> (24 - b * 8)));
+        const auto advance = 5 + random.below(400);
+        std::array<std::vector<std::uint8_t>, 2> states;
+        std::array<std::optional<std::uint64_t>, 2> next;
+        RspRegs reference(RspMode::Interpreter), jit(RspMode::Jit);
+        std::array<Scheduler, 2> schedulers;
+        std::array<Mi, 2> mis;
+        std::array<Rdp, 2> rdps;
+        const std::array<RspRegs*, 2> both{&reference, &jit};
+        for (unsigned i = 0; i < 2; ++i) {
+            both[i]->write_memory(0, memory);
+            both[i]->write_sp(0x10, 1, mis[i], schedulers[i], 0);
+        }
+        for (std::uint64_t bound = advance; bound < 1200; bound += advance) {
+            for (unsigned i = 0; i < 2; ++i) {
+                schedulers[i].advance_to(bound);
+                while (const auto due = schedulers[i].pop_due()) both[i]->run(mis[i], rdps[i], schedulers[i], due->when, false);
+                ezy::StateWriter writer;
+                both[i]->serialize(writer, 12, rdps[i]);
+                states[i] = writer.take();
+                next[i] = schedulers[i].next_event_time();
+            }
+            REQUIRE(states[0] == states[1]);
+            REQUIRE(next[0] == next[1]);
+        }
+        native += jit.jit_stats().native_instructions;
+    }
+    CHECK(native > 30'000);
 }
 #endif
