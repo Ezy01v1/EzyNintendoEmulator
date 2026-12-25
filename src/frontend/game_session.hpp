@@ -87,6 +87,10 @@ private:
     bool smooth_, paused_ = false, locked_ = false;
     SDL_Texture* texture_ = nullptr;  // ours
     SDL_Texture* shared_ = nullptr;   // gpu_screen_'s
+    std::vector<gc::gx::SharedPicture> coming_;  // the GPU's next pictures, oldest first
+    std::uint64_t last_picture_ = 0;             // the id of the last one seen
+    // Shows the newest that is drawn, without making the game wait. False if it has none.
+    bool take_picture();
     int texture_width_ = 0, texture_height_ = 0;
     std::vector<std::uint32_t> pixels_;
     ButtonMap buttons_ = kDefaultButtons;

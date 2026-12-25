@@ -162,6 +162,7 @@ struct SharedPicture {
     void* handle = nullptr;
     int width = 0, height = 0;
     std::uint64_t id = 0;  // differs between copies
+    std::uint64_t work = 0;  // what still draws it: Backend::finished()
 };
 
 // The graphics device behind the GX (design, "Piezas": interfaz GxBackend). The core
@@ -183,8 +184,12 @@ public:
     struct Queue {
         std::function<std::uint64_t(Work)> post;
         std::function<void(std::uint64_t)> wait;
+        std::function<bool(std::uint64_t)> finished;
     };
     void set_queue(Queue queue) { queue_ = std::move(queue); }
+    // Of the work with that number (0: none).
+    [[nodiscard]] bool finished(std::uint64_t number) const { return !number || !queue_.finished || queue_.finished(number); }
+    void finish(std::uint64_t number) const { if (number) wait(number); }
     [[nodiscard]] virtual bool queues_calls() const { return false; }
 
     // Draws a list of triangles (3 vertices each) into the EFB.
@@ -258,7 +263,8 @@ public:
         return {};
     }
     // Decodes the first `height` rows of an XFB copy to RGB, as Vi::xfb_image does, in a texture
-    // another device of this process can open. An empty picture if that is not supported.
+    // another device of this process can open. An empty picture if that is not supported. It may
+    // still be on its way (SharedPicture::work).
     virtual SharedPicture show_copy(std::uint32_t /*ticket*/, int /*height*/) { return {}; }
     // No queued draw may still use the ticket's texture.
     virtual void release_copy(std::uint32_t /*ticket*/) noexcept {}

@@ -401,7 +401,8 @@ int main(int argc, char* argv[]) {
                     }
                     accumulator -= frame_seconds;
                 }
-                if (accumulator >= frame_seconds) accumulator = 0.0;
+                // A few fields late can still be made up (see GameSession::run).
+                accumulator = std::min(accumulator, 4 * frame_seconds);
             }
             mark(Step::Emulate);  // with the events and any wait for the field's time
             // GameCube advances one NTSC field per step. Use the unrounded rate

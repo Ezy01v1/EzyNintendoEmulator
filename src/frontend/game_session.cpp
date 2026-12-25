@@ -19,6 +19,10 @@ namespace ezy::frontend {
 namespace {
 
 constexpr double kMaxCatchUpSeconds = 0.25;  // as in main.cpp
+// Fields the game may be behind and still catch up. Most games do the work of a picture in one
+// field and little in the next: forgetting the delay of the first, and then waiting out the second,
+// would run them at the pace of the slowest.
+constexpr double kMostBehind = 4;
 
 double seconds_since(std::uint64_t counter) {
     return static_cast<double>(SDL_GetPerformanceCounter() - counter) / static_cast<double>(SDL_GetPerformanceFrequency());
@@ -118,7 +122,7 @@ bool GameSession::run() {
         error_ = e.what();
         std::cerr << to_utf8(game_.path) << " stopped: " << error_ << '\n';
     }
-    if (accumulator_ >= frame) accumulator_ = 0;
+    accumulator_ = std::min(accumulator_, kMostBehind * frame);
     if (tap_) tap_->insert(tap_->end(), system_->audio_samples().begin(), system_->audio_samples().end());
     audio_.push(system_->audio_samples());
     system_->clear_audio_samples();
@@ -131,10 +135,31 @@ bool GameSession::run() {
     return advanced;
 }
 
+bool GameSession::take_picture() {
+    constexpr std::size_t kMostComing = 4;
+    auto& machine = static_cast<GameCubeSystem&>(*system_).machine();
+    // The first one after something else is waited for: there is nothing to show meanwhile.
+    const auto picture = shared_ ? machine.coming_xfb() : machine.shared_xfb();
+    if (!picture.handle) {
+        coming_.clear();
+        last_picture_ = 0;
+        shared_ = nullptr;
+        return false;
+    }
+    if (picture.id != last_picture_ && coming_.size() < kMostComing) {
+        coming_.push_back(picture);
+        last_picture_ = picture.id;
+    }
+    const auto ready = std::find_if(coming_.rbegin(), coming_.rend(), [&](const auto& p) { return machine.picture_ready(p); });
+    if (ready == coming_.rend()) return shared_ != nullptr;
+    shared_ = gpu_screen_->texture(*ready);
+    coming_.erase(coming_.begin(), ready.base());
+    return shared_ != nullptr;
+}
+
 void GameSession::refresh_picture() {
+    if (gpu_screen_ && take_picture()) return;
     shared_ = nullptr;
-    if (gpu_screen_) shared_ = gpu_screen_->texture(static_cast<GameCubeSystem&>(*system_).machine().shared_xfb());
-    if (shared_) return;
     int width = system_->screen_width(), height = system_->screen_height();
     if (smooth_) {
         auto image = static_cast<GameCubeSystem&>(*system_).native_image();
@@ -172,6 +197,8 @@ void GameSession::set_paused(bool paused) {
 
 void GameSession::reset() {
     shared_ = nullptr;
+    coming_.clear();
+    last_picture_ = 0;
     system_->reset();
     error_.clear();
     // The new machine's pictures may get the handles of the old one's.

@@ -19,6 +19,7 @@
 //   --sample out.csv [--sample-from N]: where every thread is, each millisecond from field N on
 //       (tools/common/sampler.hpp). --speed-every N: the fields per second of each N fields.
 //   --shader-cache file: as ezyemu's, so that a second run does not compile them again.
+//   --show: have each picture made for a window, as ezyemu does, without one.
 //   --cpu-jit: run supported blocks through the experimental Gekko JIT.
 //   --gc-async-copies: keep EFB copies on the GPU until something reads them (experimental).
 //   --gc-idle-skip: skip validated polling loops (experimental).
@@ -204,7 +205,7 @@ int usage() {
     std::cerr << "Usage: ezy_gc_runner <disc.iso|.gcm> --fields N [--stats-every N]\n"
               << "       [--screenshot out.bmp [--screenshot-every N [--screenshot-from N]]]\n"
               << "       [--profile out.csv [--profile-from N]] [--gx-profile-from N]\n"
-              << "       [--sample out.csv [--sample-from N]] [--speed-every N] [--shader-cache file]\n"
+              << "       [--sample out.csv [--sample-from N]] [--speed-every N] [--shader-cache file] [--show]\n"
               << "       [--trace N] [--dump-end] [--gx-warp] [--cpu-jit] [--gc-idle-skip] [--gc-dual-core] [--gc-async-copies] [--gc-anisotropic] [--gc-scale 1-4]\n"
               << "       [--wav out.wav] [--card card.raw] [--tolerant] [--press field:button[+button...][:fields]]...\n"
               << "       buttons: a b x y z l r start up down left right, su sd sl sr (the stick), cu cd cl cr\n";
@@ -219,7 +220,7 @@ int main(int argc, char* argv[]) {
     int profile_from = 0, gx_profile_from = 0, sample_from = 1, speed_every = 0;
     std::string screenshot, profile_path, sample_path, shader_cache, wav, card;
     std::vector<Press> presses;
-    bool tolerant = false;
+    bool tolerant = false, show = false;
     int scale = 1;
     bool dump_end = false, gx_warp = false, cpu_jit = false, idle_skip = false, threaded_gx = false, anisotropic = false;
     bool async_copies = false;
@@ -265,6 +266,8 @@ int main(int argc, char* argv[]) {
             if (!parse_int(argv[++i], screenshot_every) || screenshot_every <= 0) return usage();
         } else if (arg == "--screenshot-from" && i + 1 < argc) {
             if (!parse_int(argv[++i], screenshot_from) || screenshot_from <= 0) return usage();
+        } else if (arg == "--show") {
+            show = true;
         } else if (arg == "--tolerant") {
             tolerant = true;
         } else if (arg == "--press" && i + 1 < argc) {
@@ -346,9 +349,10 @@ int main(int argc, char* argv[]) {
     ezy::Sampler sampler;
     bool sampler_failed = false;
     auto speed_since = std::chrono::steady_clock::now();
-    if (screenshot_every > 0 || gx_profile_from > 1 || !presses.empty() || !sample_path.empty() || speed_every > 0) {
+    if (screenshot_every > 0 || gx_profile_from > 1 || !presses.empty() || !sample_path.empty() || speed_every > 0 || show) {
         on_field = [&](int field) {
             if (!sample_path.empty() && field == sample_from) sampler_failed = !sampler.start(true);
+            if (show) (void)gc->coming_xfb();
             if (speed_every > 0 && field % speed_every == 0) {
                 const auto now = std::chrono::steady_clock::now();
                 std::cout << "Speed to field " << field << ": "

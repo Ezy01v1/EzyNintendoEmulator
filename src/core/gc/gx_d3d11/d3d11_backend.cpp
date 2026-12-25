@@ -1684,8 +1684,9 @@ SharedPicture D3d11Backend::show_copy(std::uint32_t ticket, int height) {
         if (!share_picture(slot, height, 1)) return {};
         queue_picture(slot);
     }
-    if (slot.shown) wait(slot.shown);
-    return slot.picture;
+    auto picture = slot.picture;
+    picture.work = slot.shown;
+    return picture;
 }
 
 void D3d11Backend::release_copy(std::uint32_t ticket) noexcept {

@@ -177,7 +177,8 @@ void GameCube::set_threaded_gx(bool enabled) {
         }
         if (backend_->queues_calls()) {
             backend_->set_queue({[this](gx::Backend::Work work) { return draws_->push(std::move(work)); },
-                                 [this](std::uint64_t number) { draws_->wait(number); }});
+                                 [this](std::uint64_t number) { draws_->wait(number); },
+                                 [this](std::uint64_t number) { return draws_->finished(number); }});
         } else {
             gx_.set_draw_fence([this] { draws_->drain(); });
             texture_cache_.set_draw_fence([this] { draws_->drain(); });
@@ -471,6 +472,12 @@ Image GameCube::xfb() const {
 }
 
 gx::SharedPicture GameCube::shared_xfb() const {
+    const auto picture = coming_xfb();
+    backend_->finish(picture.work);
+    return picture;
+}
+
+gx::SharedPicture GameCube::coming_xfb() const {
     if (!deferred_) return {};
     const auto scan = vi_.scanout();
     return scan.height ? deferred_->show(scan.address, scan.stride, scan.width, scan.height) : gx::SharedPicture{};
