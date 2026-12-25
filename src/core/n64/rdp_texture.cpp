@@ -331,7 +331,8 @@ void RdpRasterizer::draw_textured_rectangle(std::span<std::uint8_t> rdram) const
                 coverage += covers_x(sample + 2);
             }
             if (coverage == 0) continue;
-            if (use_depth && !depth_test(x, y, z, dz, coverage, rdram)) continue;
+            bool same_surface = true;
+            if (use_depth && !depth_test(x, y, z, dz, coverage, same_surface, rdram)) continue;
 
             // Texture coordinates keep the original rectangle origin after scissoring.
             const int dx_quarters = static_cast<int>(4 * x) - static_cast<int>(x0);
@@ -347,7 +348,7 @@ void RdpRasterizer::draw_textured_rectangle(std::span<std::uint8_t> rdram) const
                 next_texel0 = this->sample(first, row_s + next_s, row_t + next_t);
             }
             if (write_opaque_pixel(x, y, combine(combiner, texel0, texel1, Rgba{}, level.fraction, next_texel0), Rgba{}, coverage,
-                                   rdram) && use_depth) {
+                                   same_surface, rdram) && use_depth) {
                 write_depth(x, y, z, dz, rdram);
             }
         }

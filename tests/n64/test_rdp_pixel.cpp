@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <random>
+#include <vector>
 
 #include "n64/rdp_rasterizer.hpp"
 
@@ -63,7 +64,69 @@ public:
     }
 };
 
+// One 32-bit pixel with antialiasing, image reads and depth on, blended as the games' opaque
+// and cut-out surfaces: (pixel * alpha + memory * its coverage) / their sum.
+class Edges : public ezy::n64::RdpRasterizer {
+public:
+    std::vector<std::uint8_t> ram = std::vector<std::uint8_t>(0x2000);
+    static constexpr std::uint64_t kAntialias = 1U << 3, kDepth = 3U << 4, kReads = 1U << 6, kCoverageTimesAlpha = 1U << 12,
+                                   kAlphaFromCoverage = 1U << 13, kMemoryWeights = 1U << 22 | 1U << 18, kNoDither = 3ULL << 38;
+
+    explicit Edges(std::uint64_t modes) {
+        solid_.modes = kAntialias | kDepth | kReads | kMemoryWeights | kNoDither | modes;
+        pixel_size_ = 3, color_width_ = 16;
+        mask_address_ = 0x1000;
+        ram[0x1000] = 0xFF, ram[0x1001] = 0xFC;  // the farthest
+    }
+    // Whether the pixel passed.
+    bool draw(unsigned grey, std::uint32_t z, unsigned coverage, unsigned alpha = 255) {
+        bool same_surface = true;
+        if (!depth_test(0, 0, z, 1, coverage, same_surface, ram)) return false;
+        const Rgba color{grey, grey, grey, alpha};
+        if (write_opaque_pixel(0, 0, color, Rgba{}, coverage, same_surface, ram)) write_depth(0, 0, z, 1, ram);
+        return true;
+    }
+    [[nodiscard]] unsigned grey() const { return ram[0]; }
+    [[nodiscard]] unsigned coverage() const { return (ram[3] >> 5) + 1; }
+    void hold(unsigned grey_value, unsigned count) {
+        ram[0] = ram[1] = ram[2] = static_cast<std::uint8_t>(grey_value);
+        ram[3] = static_cast<std::uint8_t>((count - 1) << 5);
+    }
+};
+
 }  // namespace
+
+// Super Mario 64's trees and Spider-Man's walls let the background through at such pixels.
+TEST_CASE("the two sides of an edge inside a surface leave nothing of what is behind") {
+    for (const std::uint64_t cut_out : {std::uint64_t{0}, Edges::kCoverageTimesAlpha | Edges::kAlphaFromCoverage}) {
+        for (unsigned first = 1; first < 8; ++first) {
+            for (unsigned behind = 1; behind <= 8; ++behind) {
+                CAPTURE(cut_out);
+                CAPTURE(first);
+                CAPTURE(behind);
+                Edges edges(cut_out);
+                REQUIRE(edges.draw(200, 0x3EC0C, 8));
+                edges.hold(200, behind);  // itself perhaps the edge of something
+                // Two triangles of one plane, clearly in front, that share the pixel.
+                REQUIRE(edges.draw(40, 0x3360A, first));
+                CHECK(edges.grey() == 40);
+                CHECK(edges.coverage() == first);
+                REQUIRE(edges.draw(40, 0x3360A, 8 - first));
+                CHECK(edges.grey() == 40);
+                CHECK(edges.coverage() == 8);
+            }
+        }
+    }
+}
+
+TEST_CASE("an edge blends with the same surface, by coverage") {
+    Edges edges(Edges::kAlphaFromCoverage | Edges::kCoverageTimesAlpha);
+    REQUIRE(edges.draw(80, 0x3360A, 4));
+    REQUIRE(edges.draw(160, 0x3360A, 3));
+    // Weights: 3 of 8 as five bits (12) and the memory's stored coverage, 3 (12).
+    CHECK(edges.grey() == 120);
+    CHECK(edges.coverage() == 7);
+}
 
 TEST_CASE("the prepared RDP combiner gives the plain one's colors and noise") {
     Pixels pixels;

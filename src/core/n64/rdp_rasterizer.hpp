@@ -29,8 +29,10 @@ protected:
     [[nodiscard]] unsigned hidden_bits(std::size_t address) const;
     void set_hidden_bits(std::size_t address, unsigned bits) const;
     [[nodiscard]] unsigned memory_coverage(unsigned x, unsigned y, std::span<const std::uint8_t> rdram) const;
+    // `same_surface`: not clearly in front of what the pixel holds, so an edge between the two
+    // is inside a surface and the blender smooths it.
     [[nodiscard]] bool depth_test(unsigned x, unsigned y, std::uint32_t z, unsigned dz, unsigned& coverage,
-                                  std::span<std::uint8_t> rdram) const;
+                                  bool& same_surface, std::span<std::uint8_t> rdram) const;
     using Rgba = std::array<unsigned, 4>;
     [[nodiscard]] unsigned texels_read() const;
     unsigned next_noise() const;
@@ -60,7 +62,7 @@ protected:
                                int lod_fraction, const Rgba& next_texel0) const;
     void write_depth(unsigned x, unsigned y, std::uint32_t z, unsigned dz, std::span<std::uint8_t> rdram) const;
     bool write_opaque_pixel(unsigned x, unsigned y, const Rgba& combined, const Rgba& shade, unsigned coverage,
-                            std::span<std::uint8_t> rdram) const;
+                            bool same_surface, std::span<std::uint8_t> rdram) const;
     void load_texture(std::uint64_t word, bool block, std::span<const std::uint8_t> rdram);
     void load_palette(std::uint64_t word, std::span<const std::uint8_t> rdram);
     void draw_textured_rectangle(std::span<std::uint8_t> rdram) const;

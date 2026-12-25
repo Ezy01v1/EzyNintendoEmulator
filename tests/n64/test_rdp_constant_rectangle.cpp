@@ -23,7 +23,7 @@ public:
     void scalar(const Rgba& color, std::span<std::uint8_t> memory) const {
         for (unsigned y = 0; y < 3; ++y) {
             if (!field_matches(y)) continue;
-            for (unsigned x = 1; x < 7; ++x) write_opaque_pixel(x, y, color, Rgba{}, 8, memory);
+            for (unsigned x = 1; x < 7; ++x) write_opaque_pixel(x, y, color, Rgba{}, 8, true, memory);
         }
     }
     [[nodiscard]] auto noise() const { return noise_state_; }
