@@ -40,12 +40,17 @@ extern const std::array<std::uint8_t, 16384> kGammaTable;
 namespace detail {
 
 // What the antialias formula needs of one channel: the second smallest and second largest
-// of the centre and the full-coverage neighbours (the hardware sorts them; this scans).
+// of the centre and the full-coverage neighbours. If the centre is an extreme itself it counts
+// for both places there (angrylion's video_max_optimized, parallel-rdp's check_neighbor): the
+// result then goes part of the way to the neighbours and never past them.
 struct Pen {
-    int min1 = 256, min2 = 256, max1 = -1, max2 = -1;
+    int min1, min2, max1, max2;
+    explicit Pen(int centre) : min1(centre), min2(centre), max1(centre), max2(centre) {}
     void add(int v) {
-        if (v < min1) { min2 = min1; min1 = v; } else if (v < min2) { min2 = v; }
-        if (v > max1) { max2 = max1; max1 = v; } else if (v > max2) { max2 = v; }
+        min2 = std::min(min2, std::max(v, min1));
+        max2 = std::max(max2, std::min(v, max1));
+        min1 = std::min(min1, v);
+        max1 = std::max(max1, v);
     }
 };
 
@@ -68,16 +73,9 @@ namespace detail {
 inline Color antialias_pixel(const Color* above, const Color* mid, const Color* below) {
     const Color center = mid[0];
     const Color* const neighbours[6] = {above - 1, above + 1, mid - 2, mid + 2, below - 1, below + 1};
-    Pen r, g, b;
-    r.add(center.r), g.add(center.g), b.add(center.b);
-    unsigned count = 0;
+    Pen r(center.r), g(center.g), b(center.b);
     for (const Color* n : neighbours) {
-        if (n->coverage != 7) continue;
-        r.add(n->r), g.add(n->g), b.add(n->b);
-        ++count;
-    }
-    if (count < 2) {  // penmin = penmax = centre: the formula gives the centre back
-        r.min2 = r.max2 = center.r, g.min2 = g.max2 = center.g, b.min2 = b.max2 = center.b;
+        if (n->coverage == 7) r.add(n->r), g.add(n->g), b.add(n->b);
     }
     Color out = center;
     out.r = antialias(center.r, static_cast<std::uint32_t>(r.min2), static_cast<std::uint32_t>(r.max2), center.coverage);
