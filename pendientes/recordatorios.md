@@ -2091,12 +2091,69 @@ Interfaz: moverse, buscar, ajustes, pausa, huecos, desconectar y reconectar el m
 icono en la barra. Comprobado: Release 255/255, Debug 13/13.
 
 **Pendiente**
-- [ ] **Velocidad de N64**, lo primero (GoldenEye es injugable).
-- [ ] Melee: cada pantalla empieza al 40-50 % y sube hasta el 100 % en unos segundos; el combate en
+- [x] **Velocidad de N64** (hecho esa noche: ver la sección siguiente).
+- [x] (hecho) Melee: cada pantalla empieza al 40-50 % y sube hasta el 100 % en unos segundos; el combate en
       Mute City no subió en 40 s. La CPU y la gráfica no están llenas: parece un solo hilo.
-- [ ] Puntos de color en los bordes (Mario 64, Star Fox). Descartado: corregir el color al primer
+- [x] (hecho) Puntos de color en los bordes (Mario 64, Star Fox). Descartado: corregir el color al primer
       punto cubierto, como la Z (`rgba_correct` de angrylion), apenas cambia nada.
-- [ ] Velocidad de Spider-Man 2 en la ciudad y de Sunshine en Ciudad Delfino (no se llegó).
-- [ ] Sin probar: guardar en una sala de Metroid Fusion, en el menú de Minish Cap, en Luigi's
+- [x] (en parte) Velocidad de Spider-Man 2 en la ciudad y de Sunshine en Ciudad Delfino (no se llegó).
+- [x] (en parte) Sin probar: guardar en una sala de Metroid Fusion, en el menú de Minish Cap, en Luigi's
       Mansion y dentro de los juegos de N64; «Modo rápido de N64»; F5; Double Dash en otros circuitos.
 - [ ] **Solo puede hacerlo el usuario:** escuchar el sonido y sentir el control con su mando.
+
+### 2026-12-24 (noche) — Velocidad, imagen, vibración y pruebas (rama `perf/n64-gc`)
+
+**Velocidad en esta PC, dentro de la interfaz** (GameCube a 3x)
+| Juego | Antes | Ahora |
+|---|---|---|
+| Mario 64, Star Fox 64, Ocarina, Donkey Kong 64, Spider-Man, Mario Kart 64 | 16-90 % | 99-100 % |
+| GoldenEye 007 | 7-9 % | 95-97 % |
+| Smash Bros. Melee, combate | 35-55 % | 98-100 % |
+| Spider-Man 2, ciudad | 37-54 % | 59-83 % |
+
+**Qué lo frenaba** (por si vuelve a pasar en otro juego)
+- **Ritmo de la ventana:** `GameSession::run` perdonaba el retraso de cada campo pesado y esperaba
+  en el ligero siguiente. Ahora conserva hasta 4 campos de retraso.
+- **N64:** acceso a memoria por TLB fuera del JIT, la CPU a la par del RSP instrucción a
+  instrucción (`set_cpu_lead(1000)`), vector del RSP sin SSE, coma flotante sin JIT
+  (`vr4300_jit_fpu.cpp`), esperas del RSP al RDP (`WaitLoop`) y píxeles canal a canal
+  (`rdp_pixel.cpp`). Las versiones simples siguen como referencia de las pruebas.
+- **Gekko:** un bloque con una sola instrucción de FPU se rechazaba entero si el sistema tenía la
+  FPU apagada en ese hilo. Ahora se parte antes (`kSplit`).
+- **Texturas:** una que cambia en cada imagen se comparaba con cientos de versiones viejas.
+- **FIFO con punto de parada** (Spider-Man 2): lo leía el hilo de la CPU. Ahora el suyo.
+- **Copias del EFB:** varias que forman una textura o un mipmap se quedan en la gráfica.
+- Para medir: `ezy_gc_runner --sample x.csv --speed-every 300 --shader-cache f` y `--show`. El
+  medidor (`tools/common/sampler`) sirve para todos los hilos.
+
+**Imagen**
+- N64: los puntos en las juntas eran dos errores del RDP (cobertura por alfa y mezclar con lo que
+  está claramente detrás), y la línea brillante del borde, uno del suavizado del VI.
+- Twilight Princess: el Gekko ya lee y escribe el EFB (0x08000000), así que hay brillo del sol.
+
+**Vibración:** N64 (Rumble Pak), GameCube y MBC5. En N64 el mando lleva el Rumble Pak salvo si el
+juego puede no tener otro sitio donde guardar, no vibra o ya guardó en el Controller Pak.
+Ajustes → Mando → Vibración. Comprobado con el mando virtual en Star Fox 64 y Melee.
+
+**Probado:** vuelo jugable de Star Fox 64; guardar y continuar en Minish Cap; la partida de Ocarina
+y la de Donkey Kong 64 siguen tras cerrar; «Modo rápido de N64» en 5 juegos; reiniciar en N64, GB,
+GBA y GameCube (desde la pausa); Double Dash en Mushroom Bridge y Sherbet Land. Release 255/255, Debug 13/13.
+
+**Pendiente**
+- [ ] Spider-Man 2 aún baja al 59 % en la ciudad. A 1x va mejor: limita también la gráfica.
+- [ ] Sunshine en Ciudad Delfino: sin medir, hay que jugar el primer nivel para llegar.
+- [ ] Sin probar: sala de guardado de Metroid Fusion, guardar en Luigi's Mansion, una copa entera
+      de Double Dash, guardar tras conseguir una estrella en Mario 64 o acabar misión en GoldenEye.
+- [ ] El vídeo de entrada de Double Dash va al 80-85 %.
+- [ ] **Solo puede hacerlo el usuario:** escuchar el sonido, y sentir los botones y la vibración.
+
+**Wii: sin empezar.** `E:\Rom nintendo\WII` está vacía: no hay con qué probar. Lo que se aprovecha es
+casi todo lo de GameCube (la CPU y la gráfica son las mismas, 1,5 veces más rápidas). Lo que falta:
+1. **Leer el disco:** particiones cifradas con AES. La clave común es de Nintendo y no va en el
+   repositorio: la tiene que poner el usuario, sacada de su consola. Formatos WBFS y RVZ, además de ISO.
+2. **Memoria:** 64 MB más (MEM2, en 0x10000000) y los registros que se mudan a 0x0D000000.
+3. **IOS:** el sistema que corre en el otro procesador (ARM). Hacerlo en C++ (IPC): disco, archivos de
+   la NAND, ajustes (SYSCONF) y tiempo. Es la parte más larga.
+4. **Mando de Wii** por Bluetooth (también dentro de IOS) y cómo apuntar con un mando de Xbox.
+5. **Sonido:** el microcódigo AX de Wii, distinto del de GameCube.
+Orden sugerido: 1 y 2, luego lo justo de 3 para que un juego llegue a su primera imagen.
