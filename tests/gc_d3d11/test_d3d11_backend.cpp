@@ -158,6 +158,30 @@ TEST_CASE("WARP vertex uploads append, wrap and survive a clear between draws") 
     CHECK(at(px, 2, 2) == 0xFFFFFFFFu);
 }
 
+TEST_CASE("a fetched pixel is the one there when it was asked for") {
+    auto backend = gx::make_d3d11_backend(true);
+    gx::DrawState state;
+    const std::vector<gx::ClipVertex> tri{vertex(-1, 1, 1, 0, 0), vertex(-0.99f, 1, 1, 0, 0), vertex(-1, 0.99f, 1, 0, 0)};
+    std::array<std::shared_ptr<std::atomic<std::uint64_t>>, 6> got;
+    for (unsigned i = 0; i < got.size(); ++i) {
+        got[i] = std::make_shared<std::atomic<std::uint64_t>>(0);
+        backend->clear(kAll, 0x11223300u + i, 0x123400 + i, true, true, true);
+        REQUIRE(backend->fetch_pixel(200 + static_cast<int>(i), 527, i % 2 != 0, got[i]));
+    }
+    CHECK_FALSE(backend->fetch_pixel(640, 0, true, got[0]));
+    const auto ready = [&] {
+        return std::ranges::all_of(got, [](const auto& g) { return (g->load() & gx::Backend::kPixelReady) != 0; });
+    };
+    // They arrive while drawing goes on.
+    for (int i = 0; i < 100000 && !ready(); ++i) {
+        backend->draw(state, tri);
+        backend->clear({0, 0, 1, 1}, 0, 0, true, true, true);
+    }
+    REQUIRE(ready());
+    for (unsigned i = 0; i < got.size(); ++i)
+        CHECK(static_cast<std::uint32_t>(got[i]->load()) == (i % 2 ? 0x123400 + i : 0x11223300u + i));
+}
+
 TEST_CASE("clear sets color and depth inside the rectangle only") {
     auto backend = gx::make_d3d11_backend(true);
     backend->clear(kAll, 0x11223344u, 0, true, true, true);

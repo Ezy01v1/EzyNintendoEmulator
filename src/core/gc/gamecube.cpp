@@ -47,6 +47,7 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
     memory_.map_mmio(MmioBlock::Exi, &exi_);
     memory_.map_mmio(MmioBlock::Ai, &ai_);
     memory_.set_write_gather_pipe(&gx_);
+    memory_.set_efb(&gx_.efb());
     // The GX's EFB copies read and clear the backend's EFB, and its primitives draw into it:
     // XF on the CPU (gx::transform), then the triangles with the console's winding, culled
     // (gx::assemble), then the backend with the draw state of the registers (viewport,

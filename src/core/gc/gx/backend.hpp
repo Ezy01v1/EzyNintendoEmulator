@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <atomic>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -206,6 +207,12 @@ public:
     // exactly width * height values and the rectangle lies inside the EFB.
     virtual void read_color(Rect rect, std::span<std::uint32_t> rgba) = 0;
     virtual void read_depth(Rect rect, std::span<std::uint32_t> z24) = 0;
+    // One EFB pixel (color or depth, as above) as it is after what was drawn so far, without making
+    // anybody wait: `out` gets it later, with kPixelReady set. False if that is not supported.
+    static constexpr std::uint64_t kPixelReady = std::uint64_t{1} << 32;
+    virtual bool fetch_pixel(int /*x*/, int /*y*/, bool /*depth*/, std::shared_ptr<std::atomic<std::uint64_t>> /*out*/) {
+        return false;
+    }
     // A texture sampler may borrow a contiguous snapshot until the next backend
     // operation. Otherwise fill the caller's exact-size scratch buffer as usual.
     virtual std::span<const std::uint32_t> read_texture_pixels(Rect rect, bool depth,

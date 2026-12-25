@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -775,5 +776,102 @@ std::uint32_t GxFifo::PeRegs::read32(std::uint32_t offset) {
 void GxFifo::PeRegs::write32(std::uint32_t offset, std::uint32_t) {
     unmodeled("pixel engine", kPeBlock, "32-bit write (its registers are 16 bits)", offset);
 }
+
+// --- The EFB window ---
+
+namespace {
+constexpr std::uint32_t kPeAlphaRead = 0x08;
+constexpr std::uint32_t kEfbDepth = 1u << 22, kEfbBeyond = 1u << 23;
+gx::Rect efb_pixel(std::uint32_t offset) {
+    return {static_cast<int>(offset >> 2 & 0x3FF), static_cast<int>(offset >> 12 & 0x3FF), 1, 1};
+}
+bool in_efb(std::uint32_t offset) {
+    const auto at = efb_pixel(offset);
+    return !(offset & kEfbBeyond) && at.x < gx::kEfbWidth && at.y < gx::kEfbHeight;
+}
+constexpr std::uint64_t kPeekFields = 6;  // how long a value serves
+constexpr int kPeekNear = 16;             // and how far away, in pixels
+constexpr std::size_t kMostPeeks = 64;
+std::uint32_t swap_red_blue(std::uint32_t c) { return (c & 0xFF00FF00) | (c >> 16 & 0xFF) | (c & 0xFF) << 16; }
+}  // namespace
+
+std::uint32_t GxFifo::efb_pixel_value(gx::Rect at, bool depth) {
+    std::uint32_t value = 0;
+    const auto read = [&] {
+        if (depth) backend_->read_depth(at, {&value, 1});
+        else backend_->read_color(at, {&value, 1});
+    };
+    if (!deferred_) {
+        read();
+        return value;
+    }
+    std::erase_if(peeks_, [&](const Peek& p) { return fields_ - p.field > kPeekFields; });
+    Peek* nearest = nullptr;
+    int least = kPeekNear + 1;
+    for (auto& p : peeks_) {
+        const int away = std::max(std::abs(p.x - at.x), std::abs(p.y - at.y));
+        if (p.depth == depth && away < least) nearest = &p, least = away;
+    }
+    if (!nearest) {
+        read();
+        if (peeks_.size() < kMostPeeks) peeks_.push_back({at.x, at.y, depth, value, fields_, nullptr});
+        return value;
+    }
+    auto& p = *nearest;
+    if (p.next) {
+        if (const auto got = p.next->load(std::memory_order_acquire); got & gx::Backend::kPixelReady) {
+            p.value = static_cast<std::uint32_t>(got);
+            p.next.reset();
+        }
+    }
+    if (!p.next) {
+        auto next = std::make_shared<std::atomic<std::uint64_t>>(0);
+        if (backend_->fetch_pixel(at.x, at.y, depth, next)) {
+            p.next = std::move(next);
+            p.x = at.x, p.y = at.y;
+        } else {
+            read();
+            p.value = value;
+        }
+    }
+    p.field = fields_;
+    return p.value;
+}
+
+std::uint32_t GxFifo::efb_read(std::uint32_t offset) {
+    if (!in_efb(offset)) return 0;
+    sync();
+    const auto format = static_cast<gx::EfbFormat>(state_.bp(0x43) & 7);
+    std::uint32_t value = efb_pixel_value(efb_pixel(offset), (offset & kEfbDepth) != 0);  // a color as ABGR
+    if (offset & kEfbDepth) return format == gx::EfbFormat::RGB565_Z16 ? value >> 8 : value;
+    const auto each = [&value](unsigned r, unsigned g, unsigned b, unsigned a) {
+        const auto keep = [&value](unsigned shift, unsigned bits) {
+            const std::uint32_t c = value >> shift & 0xFF, top = c >> (8 - bits) << (8 - bits);
+            return (top | top >> bits) << shift;
+        };
+        value = keep(0, r) | keep(8, g) | keep(16, b) | keep(24, a);
+    };
+    if (format == gx::EfbFormat::RGBA6_Z24) each(6, 6, 6, 6);
+    else value |= 0xFF000000;
+    if (format == gx::EfbFormat::RGB565_Z16) each(5, 6, 5, 8);
+    value = swap_red_blue(value);
+    switch (pe_config_[kPeAlphaRead / 2] & 3) {
+        case 0: return value & 0x00FFFFFF;
+        case 1: return value | 0xFF000000;
+        default: return value;
+    }
+}
+
+void GxFifo::efb_write(std::uint32_t offset, std::uint32_t value) {
+    if (!in_efb(offset)) return;
+    sync();
+    const bool depth = (offset & kEfbDepth) != 0;
+    const bool z16 = (state_.bp(0x43) & 7) == static_cast<std::uint32_t>(gx::EfbFormat::RGB565_Z16);
+    const std::uint32_t z = z16 ? (value & 0xFFFF) << 8 | (value >> 8 & 0xFF) : value & 0xFFFFFF;
+    backend_->clear(efb_pixel(offset), swap_red_blue(value), z, !depth, !depth, depth);
+}
+
+std::uint16_t GxFifo::EfbWindow::read16(std::uint32_t offset) { unmodeled("EFB window", 0x08000000, "16-bit read", offset); }
+void GxFifo::EfbWindow::write16(std::uint32_t offset, std::uint16_t) { unmodeled("EFB window", 0x08000000, "16-bit write", offset); }
 
 }  // namespace ezy::gc

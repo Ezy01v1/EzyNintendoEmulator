@@ -364,6 +364,7 @@ public:
     void prefetch_copy(std::uint32_t ticket) override;
     std::uint32_t begin_xfb_copy(Rect rect, float gamma, std::uint32_t filter_sum) override;
     std::uint32_t begin_texture_copy(const TextureCopy& copy, Rect src) override;
+    bool fetch_pixel(int x, int y, bool depth, std::shared_ptr<std::atomic<std::uint64_t>> out) override;
     [[nodiscard]] bool copy_fetched(std::uint32_t ticket) const override {
         const auto& slot = copies_[ticket - 1];
         return !slot.fetching && slot.serial && slot.small_ready.load(std::memory_order_acquire) == slot.serial;
@@ -491,6 +492,16 @@ private:
     std::deque<SmallFetch> small_fetches_;  // the drawing thread's, oldest first
     bool flush_small_ = false;
     void poll_small_copies();
+    // Pixels on their way to fetch_pixel()'s callers, the drawing thread's. The textures are kept.
+    struct PixelFetch {
+        ComPtr<ID3D11Texture2D> staging;
+        UINT x = 0, y = 0;
+        bool depth = false;
+        std::shared_ptr<std::atomic<std::uint64_t>> out;  // null: free
+    };
+    std::vector<PixelFetch> pixel_fetches_;
+    std::size_t pixels_coming_ = 0;
+    void poll_pixels();
     ComPtr<ID3D11ComputeShader> cs_texture_, cs_decode_;
     ComPtr<ID3D11ShaderResourceView> depth_view_;
     ComPtr<ID3D11Buffer> texture_copy_params_, decode_params_;
@@ -951,7 +962,7 @@ void D3d11Backend::draw_vertices(const DrawState& state, std::size_t bytes, std:
     const auto coords = std::min<std::size_t>(state.pixel.texgens, 8);
     const auto stride = static_cast<UINT>(packed_stride(state.pixel.texgens));
     const auto vertex_bytes = static_cast<UINT>(bytes), index_bytes = static_cast<UINT>(indices.size_bytes());
-    if (!small_fetches_.empty()) poll_small_copies();
+    if (!small_fetches_.empty() || pixels_coming_ != 0) poll_small_copies();
     // Only append whole triangle lists. Submit before DISCARD or any pipeline change. An equal
     // state has the same stride.
     const bool more = pending_indices_ && vertices_.fits(vertex_bytes) && indices_.fits(index_bytes) && state == pending_state_;
@@ -1380,6 +1391,48 @@ std::uint32_t D3d11Backend::begin_texture_copy(const TextureCopy& copy, Rect src
     return ticket;
 }
 
+bool D3d11Backend::fetch_pixel(int x, int y, bool depth, std::shared_ptr<std::atomic<std::uint64_t>> out) {
+    if (x < 0 || y < 0 || x >= kEfbWidth || y >= kEfbHeight) return false;
+    post([this, x = static_cast<UINT>(x), y = static_cast<UINT>(y), depth, out = std::move(out)] {
+        submit();
+        bring_down();
+        auto it = std::ranges::find_if(pixel_fetches_, [&](const PixelFetch& f) { return !f.out && f.depth == depth; });
+        if (it == pixel_fetches_.end()) {
+            D3D11_TEXTURE2D_DESC desc;
+            (depth ? depth_staging_ : color_staging_)->GetDesc(&desc);
+            if (!depth) desc.Width = desc.Height = 1;
+            PixelFetch made{.depth = depth};
+            check(device_->CreateTexture2D(&desc, nullptr, &made.staging), "CreateTexture2D (pixel staging)");
+            it = pixel_fetches_.insert(pixel_fetches_.end(), std::move(made));
+        }
+        it->x = x, it->y = y, it->out = out;
+        ++pixels_coming_;
+        if (depth) {
+            context_->CopyResource(it->staging.Get(), depth_.Get());  // whole, as D3D11 requires
+        } else {
+            const D3D11_BOX box{x, y, 0, x + 1, y + 1, 1};
+            context_->CopySubresourceRegion(it->staging.Get(), 0, 0, 0, 0, color_.Get(), 0, &box);
+        }
+        flush_small_ = true;
+    });
+    return true;
+}
+
+void D3d11Backend::poll_pixels() {
+    for (auto& f : pixel_fetches_) {
+        if (!f.out) continue;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (context_->Map(f.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped) != S_OK) continue;
+        std::uint32_t value = 0;
+        const auto at = f.depth ? std::size_t{f.y} * mapped.RowPitch + std::size_t{f.x} * 4 : 0;
+        std::memcpy(&value, static_cast<const std::uint8_t*>(mapped.pData) + at, 4);
+        context_->Unmap(f.staging.Get(), 0);
+        f.out->store(kPixelReady | (f.depth ? value & 0x00FFFFFF : value), std::memory_order_release);
+        f.out.reset();
+        --pixels_coming_;
+    }
+}
+
 // Never waits: what the GPU has not finished is left for the next draw, or for read_copy().
 void D3d11Backend::poll_small_copies() {
     if (flush_small_) {
@@ -1387,6 +1440,7 @@ void D3d11Backend::poll_small_copies() {
         context_->Flush();
         return;
     }
+    poll_pixels();
     while (!small_fetches_.empty()) {
         const auto [slot, serial] = small_fetches_.front();
         D3D11_MAPPED_SUBRESOURCE mapped{};

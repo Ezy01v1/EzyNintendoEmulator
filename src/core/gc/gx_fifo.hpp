@@ -191,12 +191,23 @@ public:
     // The register blocks, for Memory::map_mmio.
     MmioHandler& cp() { return cp_regs_; }
     MmioHandler& pe() { return pe_regs_; }
+    // The EFB as the Gekko sees it (GXPeekZ, GXPeekARGB, GXPokeZ...), for Memory::set_efb: a word
+    // per pixel, x in bits 2-11 of the offset and y in 12-21, its depth with bit 22 and its color
+    // (ARGB) without. Reads come after every command written so far. The formats with less than
+    // eight bits a channel or 24 of depth read back with theirs, and PE 08 says what an alpha
+    // reads as. A write goes straight to the pixel: the PE's blending and tests for these (PE 00
+    // to 06) are not modeled.
+    // With deferred copies, a read near one of the last few fields gives what was there then, and
+    // asks for the present value without waiting: a game that looks at the same places every
+    // frame (is the sun hidden?) would otherwise stop for the GPU each time.
+    MmioHandler& efb() { return efb_window_; }
 
     // The field in progress, and the last finished one. end_field() (the machine calls it at
     // each field start) moves the first into the second and starts again from zero.
     [[nodiscard]] const GxCounters& counters() const { return counters_; }
     [[nodiscard]] const GxCounters& last_field() const { return last_field_; }
     void end_field() {
+        ++fields_;
         last_field_ = counters_;
         counters_ = {};
     }
@@ -255,6 +266,14 @@ private:
         void write32(std::uint32_t offset, std::uint32_t value) override;
         GxFifo& fifo;
     };
+    struct EfbWindow final : MmioHandler {
+        explicit EfbWindow(GxFifo& f) : fifo(f) {}
+        std::uint16_t read16(std::uint32_t offset) override;
+        std::uint32_t read32(std::uint32_t offset) override { return fifo.efb_read(offset); }
+        void write16(std::uint32_t offset, std::uint16_t value) override;
+        void write32(std::uint32_t offset, std::uint32_t value) override { fifo.efb_write(offset, value); }
+        GxFifo& fifo;
+    };
     // Where a run of commands comes from, for the addresses in errors.
     struct Source {
         bool list;            // a display list (else the FIFO)
@@ -267,6 +286,9 @@ private:
     void cp_write16(std::uint32_t offset, std::uint16_t value);
     std::uint16_t pe_read16(std::uint32_t offset);
     void pe_write16(std::uint32_t offset, std::uint16_t value);
+    std::uint32_t efb_read(std::uint32_t offset);
+    std::uint32_t efb_pixel_value(gx::Rect at, bool depth);
+    void efb_write(std::uint32_t offset, std::uint32_t value);
 
     void burst();
     // Reads and runs the FIFO while the CP may (see the class comment), then updates the CP
@@ -310,6 +332,7 @@ private:
     Omissions* omissions_ = nullptr;
     CpRegs cp_regs_{*this};
     PeRegs pe_regs_{*this};
+    EfbWindow efb_window_{*this};
 
     jit::GatherBuffer gather_;
     static_assert(jit::GatherBuffer::kSize == kBurst);
@@ -357,6 +380,17 @@ private:
     };
     std::unique_ptr<Worker> worker_;
     std::span<const std::uint8_t> read_;  // MEM1 for whoever runs the commands
+
+    // The EFB pixels the Gekko has read lately.
+    struct Peek {
+        int x = 0, y = 0;
+        bool depth = false;
+        std::uint32_t value = 0;
+        std::uint64_t field = 0;  // when it was last asked for
+        std::shared_ptr<std::atomic<std::uint64_t>> next;  // the value on its way
+    };
+    std::vector<Peek> peeks_;
+    std::uint64_t fields_ = 0;
 
     // PE
     std::uint16_t pe_ctrl_ = 0;  // the two enables

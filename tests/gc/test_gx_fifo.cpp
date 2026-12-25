@@ -13,6 +13,7 @@
 
 #include "disc_builder.hpp"
 #include "gc/gamecube.hpp"
+#include "gc/gx/deferred_copies.hpp"
 #include "gc/gekko/gekko.hpp"
 #include "gc/gx_fifo.hpp"
 #include "gc/gx/backend.hpp"
@@ -691,6 +692,74 @@ TEST_CASE("an EFB copy reads the EFB through the backend, writes the XFB, then c
     SUBCASE("an XFB copy of the depth (pixel format Z24) is not modelled") {
         CHECK_THROWS_AS(rig.send(copy_setup(0, 0, 0).bp(0x43, 3).bp(0x52, kToXfb).pad()), BusError);
     }
+}
+
+// Twilight Princess asks for the depth where the sun is, to know whether something hides it.
+TEST_CASE("the Gekko reads and writes EFB pixels through their window") {
+    struct Pixels final : gx::Backend {
+        std::vector<std::uint32_t> color = std::vector<std::uint32_t>(640 * 528, 0xFF000000), depth = std::vector<std::uint32_t>(640 * 528);
+        void draw(const gx::DrawState&, std::span<const gx::ClipVertex>) override {}
+        void clear(gx::Rect r, std::uint32_t rgba, std::uint32_t z, bool c, bool a, bool d) override {
+            auto& pixel = color[static_cast<std::size_t>(r.y * 640 + r.x)];
+            if (c) pixel = (pixel & 0xFF000000) | (rgba & 0xFFFFFF);
+            if (a) pixel = (pixel & 0xFFFFFF) | (rgba & 0xFF000000);
+            if (d) depth[static_cast<std::size_t>(r.y * 640 + r.x)] = z;
+        }
+        void read_color(gx::Rect r, std::span<std::uint32_t> p) override { p[0] = color[static_cast<std::size_t>(r.y * 640 + r.x)]; }
+        void read_depth(gx::Rect r, std::span<std::uint32_t> p) override { p[0] = depth[static_cast<std::size_t>(r.y * 640 + r.x)]; }
+        gx::TextureHandle texture(const gx::TextureKey&, int, int, std::span<const std::uint32_t>) override { return {1}; }
+    } pixels;
+    GxRig rig;
+    rig.gx.set_backend(&pixels);
+    rig.linked_fifo(0x20000, 0x20FE0);
+    Memory memory;
+    CHECK_THROWS_AS(memory.read32(0x08000000), BusError);
+    memory.set_efb(&rig.gx.efb());
+    const auto at = [](std::uint32_t x, std::uint32_t y) { return 0x08000000u | y << 12 | x << 2; };
+    constexpr std::uint32_t kZ = 1u << 22;
+    const auto format = [&](std::uint32_t f) { rig.send(Cmds{}.bp(0x43, f).pad()); };
+    const auto alpha_read = [&](std::uint16_t mode) { rig.gx.pe().write16(0x08, mode); };
+
+    pixels.depth[200 * 640 + 300] = 0x123456;
+    pixels.color[527 * 640 + 639] = 0x80112233;  // ABGR
+    format(0);  // RGB8_Z24
+    CHECK(memory.read32(at(300, 200) | kZ) == 0x123456);
+    CHECK(memory.read32(at(299, 200) | kZ) == 0);
+    alpha_read(2);
+    CHECK(memory.read32(at(639, 527)) == 0xFF332211);
+    alpha_read(0);
+    CHECK(memory.read32(at(639, 527)) == 0x00332211);
+    format(1);  // RGBA6_Z24
+    alpha_read(2);
+    CHECK(memory.read32(at(639, 527)) == 0x82302010);
+    alpha_read(1);
+    CHECK(memory.read32(at(639, 527)) == 0xFF302010);
+    format(2);  // RGB565_Z16
+    CHECK(memory.read32(at(639, 527)) == 0xFF312010);
+    CHECK(memory.read32(at(300, 200) | kZ) == 0x1234);
+
+    format(0);
+    memory.write32(at(10, 20), 0x40102030);
+    CHECK(pixels.color[20 * 640 + 10] == 0x40302010);
+    CHECK(pixels.depth[20 * 640 + 10] == 0);
+    memory.write32(at(10, 20) | kZ, 0xFFABCDEF);
+    CHECK(pixels.color[20 * 640 + 10] == 0x40302010);
+    CHECK(pixels.depth[20 * 640 + 10] == 0xABCDEF);
+    // With deferred copies a backend that cannot fetch without waiting is asked each time.
+    std::vector<std::uint8_t> ram(0x4000);
+    gx::DeferredCopies deferred(pixels, ram);
+    rig.gx.set_deferred_copies(&deferred);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        pixels.depth[200 * 640 + 300 + i] = 0x1000 + i;
+        CHECK(memory.read32(at(300 + i, 200) | kZ) == 0x1000 + i);
+        rig.gx.end_field();
+    }
+    rig.gx.set_deferred_copies(nullptr);
+    // Beyond the EFB, and other widths.
+    CHECK(memory.read32(at(640, 0)) == 0);
+    CHECK(memory.read32(at(0, 528)) == 0);
+    memory.write32(at(0, 528), 1);
+    CHECK_THROWS_AS(memory.read16(at(0, 0)), BusError);
 }
 
 TEST_CASE("without a backend the FIFO copies the null backend's black") {

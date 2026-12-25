@@ -46,6 +46,8 @@ public:
     void set_omissions(Omissions* omissions) { omissions_ = omissions; }
     // The write-gather pipe's consumer (or nullptr). Not owned.
     void set_write_gather_pipe(WriteGatherPipe* pipe) { pipe_ = pipe; }
+    // Not owned: the EFB's 32-bit window, by offset from 0x08000000. nullptr, the default: not modeled.
+    void set_efb(MmioHandler* efb) { efb_ = efb; }
     [[nodiscard]] static constexpr std::uint32_t mmio_block_base(MmioBlock block) {
         constexpr std::array<std::uint32_t, kMmioBlockCount> bases = {
             0x0C000000, 0x0C001000, 0x0C002000, 0x0C003000, 0x0C004000,
@@ -89,6 +91,7 @@ private:
     std::vector<std::uint8_t> locked_cache_;
     std::array<MmioHandler*, kMmioBlockCount> mmio_{};
     WriteGatherPipe* pipe_ = nullptr;
+    MmioHandler* efb_ = nullptr;
     Omissions* omissions_ = nullptr;
     bool locked_cache_enabled_ = false;  // HID2[LCE], as the Gekko last reported it
 };

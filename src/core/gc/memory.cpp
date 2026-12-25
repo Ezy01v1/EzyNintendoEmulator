@@ -82,6 +82,7 @@ std::uint64_t Memory::read_device(std::uint32_t paddr, int bytes) {
         throw BusError(std::to_string(bytes * 8) + "-bit read of the hardware register at " + hex32(paddr), paddr);
     }
     if (paddr - kPipeBase < kPipeSize) throw BusError("read of the write-gather pipe at " + hex32(paddr), paddr);
+    if (efb_ && paddr - kEfbBase < kEfbSize && bytes == 4) return efb_->read32(paddr - kEfbBase);
     if (paddr - kEfbBase < kEfbSize) throw UnmodeledRegister("the CPU's access to the EFB is not modeled", paddr);
     if (!locked_cache_enabled_ && paddr - kLockedCacheBase < kLockedCacheSize)
         throw BusError("access to the locked cache at " + hex32(paddr) + " while HID2[LCE] is clear", paddr);
@@ -106,6 +107,7 @@ void Memory::write_device(std::uint32_t paddr, std::uint64_t value, int bytes) {
         pipe_->write(std::span<const std::uint8_t>(data, static_cast<std::size_t>(bytes)));
         return;
     }
+    if (efb_ && paddr - kEfbBase < kEfbSize && bytes == 4) return efb_->write32(paddr - kEfbBase, static_cast<std::uint32_t>(value));
     if (paddr - kEfbBase < kEfbSize) throw UnmodeledRegister("the CPU's access to the EFB is not modeled", paddr);
     if (!locked_cache_enabled_ && paddr - kLockedCacheBase < kLockedCacheSize)
         throw BusError("access to the locked cache at " + hex32(paddr) + " while HID2[LCE] is clear", paddr);
