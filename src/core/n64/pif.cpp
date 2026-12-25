@@ -104,9 +104,10 @@ void Pif::run_eeprom(std::uint8_t cmd, std::size_t data, std::size_t tx_len, std
 // probe at 0x8000, which a Rumble Pak would answer with 0x80 and this pak with 0.
 void Pif::run_pak(std::uint8_t cmd, std::size_t data, std::size_t resp) {
     const auto address = static_cast<std::size_t>(((ram_[data + 1] << 8) | ram_[data + 2]) & 0xFFE0);
-    const bool memory = address < kPakBytes;
+    const bool memory = address < kPakBytes && !rumble_pak_;
     if (cmd == 0x02) {
-        for (std::size_t k = 0; k < kPakBlock; ++k) ram_[resp + k] = memory ? pak_[address + k] : std::uint8_t{0};
+        const std::uint8_t nothing = rumble_pak_ && rumble_ready_ && address >= 0x8000 ? 0x80 : 0x00;
+        for (std::size_t k = 0; k < kPakBlock; ++k) ram_[resp + k] = memory ? pak_[address + k] : nothing;
         ram_[resp + kPakBlock] = pak_crc(std::span(ram_).subspan(resp, kPakBlock));
         return;
     }
@@ -115,7 +116,18 @@ void Pif::run_pak(std::uint8_t cmd, std::size_t data, std::size_t resp) {
         std::copy(block.begin(), block.end(), pak_.begin() + static_cast<std::ptrdiff_t>(address));
         pak_dirty_ = true;
     }
+    if (rumble_pak_ && address >= 0xC000) motor_ = (block.back() & 1) != 0;
+    else if (rumble_pak_ && address >= 0x8000) rumble_ready_ = block.back() == 0x80;
     ram_[resp] = pak_crc(block);
+}
+
+// The note table (pages 3 and 4): sixteen entries of 32 bytes that start with the game's code.
+bool Pif::pak_has_notes() const {
+    for (std::size_t note = 0x300; note < 0x500; note += 32) {
+        if (std::any_of(pak_.begin() + static_cast<std::ptrdiff_t>(note), pak_.begin() + static_cast<std::ptrdiff_t>(note) + 4,
+                        [](std::uint8_t b) { return b != 0; })) return true;
+    }
+    return false;
 }
 
 // An empty pak as libultra leaves it (osPfsInitPak): page 0 holds the ID block four times,

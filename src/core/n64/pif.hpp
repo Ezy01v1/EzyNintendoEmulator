@@ -18,7 +18,8 @@ namespace ezy::n64 {
 // controllers (osContStartReadData writes the block only when the command changes).
 //
 // The controller holds a Controller Pak (32 KiB, 0x0000-0x7FFF): read 32 bytes 0x02, write
-// 0x03. A new one comes formatted, as games expect.
+// 0x03. A new one comes formatted, as games expect. Or a Rumble Pak: no memory, 0x80 to a
+// probe at 0x8000 that wrote 0x80, and a motor that 1 and 0 at 0xC000 switch on and off.
 //
 // Channel 4 is the cartridge's EEPROM, 4 Kbit (64 blocks of 8 bytes) or 16 Kbit (256): status
 // 0x00, read block 0x04, write block 0x05. Games that save to it (Mario Kart 64) also wait for it
@@ -50,6 +51,13 @@ public:
     bool load_pak(std::span<const std::uint8_t> data);
     [[nodiscard]] bool pak_dirty() const { return pak_dirty_; }
     void clear_pak_dirty() { pak_dirty_ = false; }
+    // Whether some game has saved something to it.
+    [[nodiscard]] bool pak_has_notes() const;
+    // Which of the two is in the controller; the Controller Pak keeps its contents meanwhile. Not
+    // part of a save state: it is the player's choice.
+    void set_rumble_pak(bool in) { rumble_pak_ = in, rumble_ready_ = motor_ = false; }
+    [[nodiscard]] bool rumble_pak() const { return rumble_pak_; }
+    [[nodiscard]] bool motor() const { return motor_; }
 
     template <class Ar>
     void serialize(Ar& ar, std::uint32_t version) {
@@ -84,6 +92,7 @@ private:
     }();
     std::array<std::uint8_t, kPakBytes> pak_ = formatted_pak();
     bool eeprom_dirty_ = false, pak_dirty_ = false;  // host bookkeeping, not saved
+    bool rumble_pak_ = false, rumble_ready_ = false, motor_ = false;
 };
 
 }  // namespace ezy::n64

@@ -13,11 +13,23 @@
 //  - A NaN result is the VR4300's default NaN (0x7FBFFFFF / 0x7FF7FFFFFFFFFFFF).
 #include "n64/cpu/cop1.hpp"
 
+#include <array>
 #include <bit>
 #include <cfenv>
 #include <cmath>
 
 #include "n64/cpu/vr4300.hpp"
+#include "n64/cpu/vr4300_jit_builder.hpp"
+
+// On x86-64 the rounding mode and the exception flags are the SSE unit's MXCSR, read and written
+// in place: the <cfenv> functions also go through the x87 unit and take most of the time of an
+// addition.
+#if defined(_M_X64) || defined(__x86_64__)
+#define EZY_N64_MXCSR 1
+#include <smmintrin.h>
+#else
+#define EZY_N64_MXCSR 0
+#endif
 
 #if defined(_MSC_VER)
 #pragma fenv_access(on)
@@ -57,6 +69,63 @@ constexpr std::uint64_t kDefaultNanD = 0x7FF7FFFFFFFFFFFFULL;
 // Extra cycles (VR4300 manual, "FPU Instruction Execution Cycles": latency - 1).
 constexpr int kAddExtra = 2, kMulSExtra = 4, kMulDExtra = 7, kDivSExtra = 28, kDivDExtra = 57, kCvtExtra = 4;
 
+#if EZY_N64_MXCSR
+
+constexpr unsigned kMxcsrDefault = 0x1F80;  // to nearest, every exception masked, no flags
+
+// FCR31's modes (nearest, zero, up, down) in MXCSR's order (nearest, down, up, zero).
+constexpr unsigned mxcsr(std::uint32_t rm) { return kMxcsrDefault | ((rm & 1) ? (rm ^ 2) : rm) << 13; }
+
+// Runs fn under the guest rounding mode and returns its value plus the host flags.
+template <typename F>
+auto with_rounding(std::uint32_t rm, std::uint32_t& cause, F fn) {
+    _mm_setcsr(mxcsr(rm));
+    const auto result = fn();
+    const unsigned flags = _mm_getcsr();
+    if (rm != 0) _mm_setcsr(kMxcsrDefault);
+    // MXCSR: invalid, denormal, division by zero, overflow, underflow, inexact.
+    cause |= (flags >> 5 & 1) | (flags >> 3 & 2) | (flags >> 1 & 4) | (flags << 1 & 8) | (flags << 4 & 16);
+    return result;
+}
+
+float add(float a, float b) { return _mm_cvtss_f32(_mm_add_ss(_mm_set_ss(a), _mm_set_ss(b))); }
+float subtract(float a, float b) { return _mm_cvtss_f32(_mm_sub_ss(_mm_set_ss(a), _mm_set_ss(b))); }
+float multiply(float a, float b) { return _mm_cvtss_f32(_mm_mul_ss(_mm_set_ss(a), _mm_set_ss(b))); }
+float divide(float a, float b) { return _mm_cvtss_f32(_mm_div_ss(_mm_set_ss(a), _mm_set_ss(b))); }
+float square_root(float a) { return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(a))); }
+double add(double a, double b) { return _mm_cvtsd_f64(_mm_add_sd(_mm_set_sd(a), _mm_set_sd(b))); }
+double subtract(double a, double b) { return _mm_cvtsd_f64(_mm_sub_sd(_mm_set_sd(a), _mm_set_sd(b))); }
+double multiply(double a, double b) { return _mm_cvtsd_f64(_mm_mul_sd(_mm_set_sd(a), _mm_set_sd(b))); }
+double divide(double a, double b) { return _mm_cvtsd_f64(_mm_div_sd(_mm_set_sd(a), _mm_set_sd(b))); }
+double square_root(double a) { return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(a))); }
+
+double round_to(double v, std::uint32_t rm) {
+    const __m128d x = _mm_set_sd(v);
+    switch (rm & 3) {
+        case 0: return _mm_cvtsd_f64(_mm_round_sd(x, x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        case 1: return _mm_cvtsd_f64(_mm_round_sd(x, x, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
+        case 2: return _mm_cvtsd_f64(_mm_round_sd(x, x, _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC));
+        default: return _mm_cvtsd_f64(_mm_round_sd(x, x, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC));
+    }
+}
+
+#else
+
+template <typename T> T add(T a, T b) { return a + b; }
+template <typename T> T subtract(T a, T b) { return a - b; }
+template <typename T> T multiply(T a, T b) { return a * b; }
+template <typename T> T divide(T a, T b) { return a / b; }
+template <typename T> T square_root(T a) { return std::sqrt(a); }
+
+double round_to(double v, std::uint32_t rm) {
+    switch (rm & 3) {
+        case 0: return std::nearbyint(v);  // the default (nearest even) host mode
+        case 1: return std::trunc(v);
+        case 2: return std::ceil(v);
+        default: return std::floor(v);
+    }
+}
+
 int host_rounding(std::uint32_t rm) {
     switch (rm & 3) {
         case 1: return FE_TOWARDZERO;
@@ -88,23 +157,27 @@ auto with_rounding(std::uint32_t rm, std::uint32_t& cause, F fn) {
     return result;
 }
 
-template <typename T>
-bool is_denormal(T v) { return std::fpclassify(v) == FP_SUBNORMAL; }
+#endif
+
+bool is_nan(float v) { return (std::bit_cast<std::uint32_t>(v) & 0x7FFFFFFF) > 0x7F800000; }
+bool is_nan(double v) { return (std::bit_cast<std::uint64_t>(v) & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL; }
+bool is_denormal(float v) { return (std::bit_cast<std::uint32_t>(v) & 0x7FFFFFFF) - 1 < 0x007FFFFF; }
+bool is_denormal(double v) { return (std::bit_cast<std::uint64_t>(v) & 0x7FFFFFFFFFFFFFFFULL) - 1 < 0x000FFFFFFFFFFFFFULL; }
 
 // MIPS (pre-2008) signalling NaN: the top fraction bit is set.
-bool is_snan(float v) { return std::isnan(v) && (std::bit_cast<std::uint32_t>(v) & 0x00400000) != 0; }
-bool is_snan(double v) { return std::isnan(v) && (std::bit_cast<std::uint64_t>(v) & 0x0008000000000000ULL) != 0; }
+bool is_snan(float v) { return is_nan(v) && (std::bit_cast<std::uint32_t>(v) & 0x00400000) != 0; }
+bool is_snan(double v) { return is_nan(v) && (std::bit_cast<std::uint64_t>(v) & 0x0008000000000000ULL) != 0; }
 
 // Operand check shared by arithmetic and conversions: NaN or denormal -> E.
 template <typename T>
 std::uint32_t check_operand(T v) {
-    return (is_denormal(v) || std::isnan(v)) ? kE : 0;
+    return (is_denormal(v) || is_nan(v)) ? kE : 0;
 }
 
 // Result fix-ups: NaN -> default NaN, denormal -> flush (FS) or E.
 template <typename T>
 T fix_result(T v, std::uint32_t& cause, bool flush) {
-    if (std::isnan(v)) {
+    if (is_nan(v)) {
         if constexpr (sizeof(T) == 4) return std::bit_cast<float>(kDefaultNanS);
         else return std::bit_cast<double>(kDefaultNanD);
     }
@@ -120,6 +193,163 @@ T fix_result(T v, std::uint32_t& cause, bool flush) {
 }
 
 }  // namespace
+
+// ---- The JIT's operations ----
+
+namespace {
+
+// Vr4300::execute_cop1's commit, when nothing is raised. Otherwise false, and no change.
+bool settle(std::uint32_t& fcr31, std::uint32_t cause) {
+    if (cause & (((fcr31 >> Cop1::kEnableShift) & 0x1F) | kE)) return false;
+    fcr31 = (fcr31 & ~(0x3FU << Cop1::kCauseShift)) | (cause << Cop1::kCauseShift) | (cause << Cop1::kFlagShift);
+    return true;
+}
+
+template <typename T>
+T operand(const Cop1& fpu, std::uint64_t reg) {
+    const std::uint64_t bits = fpu.fpr_bits(static_cast<int>(reg & 31));
+    if constexpr (sizeof(T) == 4) return std::bit_cast<float>(static_cast<std::uint32_t>(bits));
+    else return std::bit_cast<double>(bits);
+}
+
+void set_result(Cop1& fpu, std::uint64_t instr, float v) {
+    fpu.set_fpr_bits(static_cast<int>((instr >> 6) & 31), std::bit_cast<std::uint32_t>(v));
+}
+void set_result(Cop1& fpu, std::uint64_t instr, double v) {
+    fpu.set_fpr_bits(static_cast<int>((instr >> 6) & 31), std::bit_cast<std::uint64_t>(v));
+}
+
+template <typename T, int kFunct>
+std::uint64_t native_arithmetic(jit::Context*, std::uint64_t instr, std::uint64_t host, std::uint64_t) noexcept {
+    Cop1& fpu = *reinterpret_cast<Cop1*>(host);
+    std::uint32_t& fcr31 = fpu.fcr31_ref();
+    const T a = operand<T>(fpu, instr >> 11), b = kFunct <= 3 ? operand<T>(fpu, instr >> 16) : T{};
+    if ((check_operand(a) | check_operand(b)) != 0) return 1;
+    std::uint32_t cause = 0;
+    T r;
+    if constexpr (kFunct == 5) {
+        r = std::fabs(a);
+    } else if constexpr (kFunct == 7) {
+        r = -a;
+    } else {
+        r = with_rounding(fcr31 & Cop1::kRoundingMask, cause, [&]() -> T {
+            if constexpr (kFunct == 0) return add(a, b);
+            else if constexpr (kFunct == 1) return subtract(a, b);
+            else if constexpr (kFunct == 2) return multiply(a, b);
+            else if constexpr (kFunct == 3) return divide(a, b);
+            else return square_root(a);
+        });
+        r = fix_result(r, cause, (fcr31 & Cop1::kFlushDenormals) != 0);
+    }
+    if (!settle(fcr31, cause)) return 1;
+    set_result(fpu, instr, r);
+    return 0;
+}
+
+template <typename T, int kCondition>
+std::uint64_t native_compare(jit::Context*, std::uint64_t instr, std::uint64_t host, std::uint64_t) noexcept {
+    Cop1& fpu = *reinterpret_cast<Cop1*>(host);
+    const T a = operand<T>(fpu, instr >> 11), b = operand<T>(fpu, instr >> 16);
+    if (is_nan(a) || is_nan(b)) return 1;  // rare: the interpreter sorts out which
+    const bool result = ((kCondition & 4) != 0 && a < b) || ((kCondition & 2) != 0 && a == b);
+    std::uint32_t& fcr31 = fpu.fcr31_ref();
+    (void)settle(fcr31, 0);
+    fcr31 = result ? (fcr31 | Cop1::kCondition) : (fcr31 & ~Cop1::kCondition);
+    return 0;
+}
+
+template <typename T, int kMode>  // kMode 4: FCR31's
+std::uint64_t native_to_word(jit::Context*, std::uint64_t instr, std::uint64_t host, std::uint64_t) noexcept {
+    Cop1& fpu = *reinterpret_cast<Cop1*>(host);
+    std::uint32_t& fcr31 = fpu.fcr31_ref();
+    const T from = operand<T>(fpu, instr >> 11);
+    if (check_operand(from) != 0) return 1;
+    const auto value = static_cast<double>(from);
+    const double rounded = round_to(value, kMode == 4 ? fcr31 & Cop1::kRoundingMask : static_cast<std::uint32_t>(kMode));
+    if (!(rounded < 2147483648.0 && rounded >= -2147483648.0)) return 1;
+    if (!settle(fcr31, rounded != value ? kI : 0)) return 1;
+    fpu.set_fpr_bits(static_cast<int>((instr >> 6) & 31), static_cast<std::uint32_t>(static_cast<std::int32_t>(rounded)));
+    return 0;
+}
+
+template <typename T>
+std::uint64_t native_from_word(jit::Context*, std::uint64_t instr, std::uint64_t host, std::uint64_t) noexcept {
+    Cop1& fpu = *reinterpret_cast<Cop1*>(host);
+    std::uint32_t& fcr31 = fpu.fcr31_ref();
+    const auto word = static_cast<std::int32_t>(fpu.fpr_bits(static_cast<int>((instr >> 11) & 31)));
+    std::uint32_t cause = 0;
+    const T r = with_rounding(fcr31 & Cop1::kRoundingMask, cause, [&] { return static_cast<T>(word); });
+    if (!settle(fcr31, cause)) return 1;
+    set_result(fpu, instr, r);
+    return 0;
+}
+
+template <typename To, typename From>
+std::uint64_t native_format(jit::Context*, std::uint64_t instr, std::uint64_t host, std::uint64_t) noexcept {
+    Cop1& fpu = *reinterpret_cast<Cop1*>(host);
+    std::uint32_t& fcr31 = fpu.fcr31_ref();
+    const From from = operand<From>(fpu, instr >> 11);
+    if (check_operand(from) != 0) return 1;
+    std::uint32_t cause = 0;
+    To r = with_rounding(fcr31 & Cop1::kRoundingMask, cause, [&] { return static_cast<To>(from); });
+    r = fix_result(r, cause, (fcr31 & Cop1::kFlushDenormals) != 0);
+    if (!settle(fcr31, cause)) return 1;
+    set_result(fpu, instr, r);
+    return 0;
+}
+
+std::uint64_t native_move(jit::Context*, std::uint64_t instr, std::uint64_t host, std::uint64_t) noexcept {
+    Cop1& fpu = *reinterpret_cast<Cop1*>(host);
+    (void)settle(fpu.fcr31_ref(), 0);
+    fpu.set_fpr_bits(static_cast<int>((instr >> 6) & 31), fpu.fpr_bits(static_cast<int>((instr >> 11) & 31)));
+    return 0;
+}
+
+// Only which of less and equal count matters without NaNs.
+template <typename T>
+constexpr std::array<jit::Helper, 4> kCompare{&native_compare<T, 0>, &native_compare<T, 2>, &native_compare<T, 4>,
+                                              &native_compare<T, 6>};
+
+template <typename T>
+Cop1Native native_float(unsigned funct) {
+    constexpr bool single = sizeof(T) == 4;
+    constexpr std::uint32_t divide_cycles = 1 + (single ? kDivSExtra : kDivDExtra);
+    if (funct >= 0x30) return {kCompare<T>[(funct >> 1) & 3], 1};
+    switch (funct) {
+        case 0x00: return {&native_arithmetic<T, 0>, 1 + kAddExtra};
+        case 0x01: return {&native_arithmetic<T, 1>, 1 + kAddExtra};
+        case 0x02: return {&native_arithmetic<T, 2>, 1 + (single ? kMulSExtra : kMulDExtra)};
+        case 0x03: return {&native_arithmetic<T, 3>, divide_cycles};
+        case 0x04: return {&native_arithmetic<T, 4>, divide_cycles};
+        case 0x05: return {&native_arithmetic<T, 5>, 1};
+        case 0x06: return {&native_move, 1};
+        case 0x07: return {&native_arithmetic<T, 7>, 1};
+        case 0x0C: return {&native_to_word<T, 0>, 1 + kCvtExtra};
+        case 0x0D: return {&native_to_word<T, 1>, 1 + kCvtExtra};
+        case 0x0E: return {&native_to_word<T, 2>, 1 + kCvtExtra};
+        case 0x0F: return {&native_to_word<T, 3>, 1 + kCvtExtra};
+        case 0x20: return single ? Cop1Native{} : Cop1Native{&native_format<float, double>, 1 + kCvtExtra};
+        case 0x21: return single ? Cop1Native{&native_format<double, float>, 1 + kCvtExtra} : Cop1Native{};
+        case 0x24: return {&native_to_word<T, 4>, 1 + kCvtExtra};
+        default: return {};
+    }
+}
+
+}  // namespace
+
+Cop1Native cop1_native(std::uint32_t instr) {
+    if ((instr >> 26) != 0x11) return {};
+    const unsigned funct = instr & 63;
+    switch ((instr >> 21) & 31) {
+        case 0x10: return native_float<float>(funct);
+        case 0x11: return native_float<double>(funct);
+        case 0x14:
+            if (funct == 0x20) return {&native_from_word<float>, 1 + kCvtExtra};
+            if (funct == 0x21) return {&native_from_word<double>, 1 + kCvtExtra};
+            return {};
+        default: return {};
+    }
+}
 
 // COP1 instructions (op 0x11). The loads/stores (LWC1 etc.) are in vr4300.cpp.
 void Vr4300::execute_cop1(std::uint32_t instr) {
@@ -206,10 +436,10 @@ void Vr4300::execute_cop1(std::uint32_t instr) {
         bool unordered, less, equal, snan;
         if (is_s) {
             const float a = std::bit_cast<float>(src32(fs, fr)), b = std::bit_cast<float>(src32(ft, fr));
-            unordered = std::isnan(a) || std::isnan(b), less = a < b, equal = a == b, snan = is_snan(a) || is_snan(b);
+            unordered = is_nan(a) || is_nan(b), less = a < b, equal = a == b, snan = is_snan(a) || is_snan(b);
         } else {
             const double a = std::bit_cast<double>(src64(fs, fr)), b = std::bit_cast<double>(src64(ft, fr));
-            unordered = std::isnan(a) || std::isnan(b), less = a < b, equal = a == b, snan = is_snan(a) || is_snan(b);
+            unordered = is_nan(a) || is_nan(b), less = a < b, equal = a == b, snan = is_snan(a) || is_snan(b);
         }
         // Conditions 8-15 are the signalling ones: any NaN is invalid.
         const int cond = funct & 15;
@@ -262,17 +492,11 @@ void Vr4300::execute_cop1(std::uint32_t instr) {
         const bool to_l = funct == 0x25 || (funct >= 0x08 && funct <= 0x0B);
         const std::uint32_t mode = (funct == 0x24 || funct == 0x25) ? rm : static_cast<std::uint32_t>(funct & 3);
         // Mode numbering: ROUND = nearest (0), TRUNC = zero (1), CEIL = +inf (2), FLOOR = -inf (3).
-        if (std::isnan(src) || std::isinf(src) || (is_s ? is_denormal(static_cast<float>(src)) : is_denormal(src))) {
+        if (is_nan(src) || std::isinf(src) || (is_s ? is_denormal(static_cast<float>(src)) : is_denormal(src))) {
             return unimplemented();
         }
         cycles_ += kCvtExtra;
-        double rounded = 0;
-        switch (mode) {
-            case 0: rounded = std::nearbyint(src); break;  // the default (nearest even) host mode
-            case 1: rounded = std::trunc(src); break;
-            case 2: rounded = std::ceil(src); break;
-            default: rounded = std::floor(src); break;
-        }
+        const double rounded = round_to(src, mode);
         const double limit = to_l ? 9007199254740992.0 : 2147483648.0;  // 2^53 / 2^31
         if (to_l ? (rounded >= limit || rounded <= -limit) : (rounded >= limit || rounded < -limit)) {
             return unimplemented();
@@ -310,11 +534,11 @@ void Vr4300::execute_cop1(std::uint32_t instr) {
         if (cause & kE) return a;
         T r = with_rounding(rm, cause, [&]() -> T {
             switch (funct) {
-                case 0x00: return a + b;
-                case 0x01: return a - b;
-                case 0x02: return a * b;
-                case 0x03: return a / b;
-                case 0x04: return std::sqrt(a);
+                case 0x00: return add(a, b);
+                case 0x01: return subtract(a, b);
+                case 0x02: return multiply(a, b);
+                case 0x03: return divide(a, b);
+                case 0x04: return square_root(a);
                 case 0x05: return std::fabs(a);
                 default: return -a;  // NEG
             }

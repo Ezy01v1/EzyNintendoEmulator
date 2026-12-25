@@ -37,6 +37,8 @@ public:
     ~Rdp();
     // Threaded mode draws on `bands` worker threads (0 picks one per four hardware threads,
     // at most 4), each owning every band-th group of 4 rows. Results match synchronous mode.
+    // How many words of a list a step may take at once; 1, the default, takes each at its own cycle.
+    void set_burst(unsigned words) { burst_ = words; }
     bool enable_threaded(std::span<std::uint8_t> rdram, unsigned bands = 0);
     [[nodiscard]] unsigned bands() const { return worker_ ? static_cast<unsigned>(worker_->consumers()) : 0; }
     void bind_memory(std::span<std::uint8_t> rdram) { drain(); worker_ram_ = rdram; }
@@ -141,10 +143,12 @@ private:
     static unsigned buffered_draw_words(unsigned op);
     void consume_word(std::uint64_t word, Mi& mi, std::span<std::uint8_t> rdram);
     void update_counters(std::uint64_t when);
+    void fetch_word(Mi& mi, std::span<std::uint8_t> rdram, std::span<const std::uint8_t, 0x1000> dmem);
     void schedule_word(Scheduler& scheduler, std::uint64_t when);
     std::uint32_t start_ = 0, end_ = 0, current_ = 0, status_ = 0x80;
     std::uint32_t next_end_ = 0;  // DPC_END of the list that waits for this one to end (kEndValid)
     std::uint32_t words_to_skip_ = 0;
+    unsigned burst_ = 1;  // a host option, not saved
     std::uint64_t clock_origin_ = 0, last_update_ = 0;
     std::uint32_t command_cycles_ = 0, pipe_cycles_ = 0;
     std::uint32_t draw_words_ = 0;

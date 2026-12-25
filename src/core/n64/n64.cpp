@@ -65,6 +65,12 @@ std::unique_ptr<N64> N64::create(std::span<const std::uint8_t> rom, std::span<co
     return n64;
 }
 
+namespace {
+// The events whose handlers use only the event's time, never now(): they may run late, in order.
+constexpr std::uint32_t kBatchable = Scheduler::bit(EventType::RspStep) | Scheduler::bit(EventType::RdpWord) |
+                                     Scheduler::bit(EventType::SpDma);
+}  // namespace
+
 void N64::skip_idle_loop() {
     // Idle loop: jump over whole iterations up to just before the next event or Compare, so
     // everything happens at the same cycle as when stepping one instruction at a time.
@@ -73,8 +79,6 @@ void N64::skip_idle_loop() {
     // time, never now(), so they run in order up to that point; the first one that makes
     // the CPU take an interrupt stops the run, and the CPU continues from that cycle.
     if (cpu_.idle_loop_cycles()) {
-        constexpr std::uint32_t kBatchable = Scheduler::bit(EventType::RspStep) | Scheduler::bit(EventType::RdpWord) |
-                                             Scheduler::bit(EventType::SpDma);
         const std::uint64_t start = scheduler_.now();
         const std::uint64_t limit = std::min(start + cpu_.cycles_until_compare(), scheduler_.earliest_except(kBatchable));
         if (limit > start + 1) {
@@ -95,12 +99,21 @@ void N64::step() {
     // The JIT runs up to just before the next event (or Compare, which it watches itself),
     // so no event falls inside a block and every one still runs at its cycle.
     if (cpu_jit_) {
-        const std::uint64_t now = scheduler_.now(), next = scheduler_.earliest_except(0);
+        const std::uint64_t now = scheduler_.now();
+        std::uint64_t next = scheduler_.earliest_except(0), soft_budget = ~std::uint64_t{0};
+        // The RSP takes a step every one or two cycles: with a lead, the CPU runs some blocks and
+        // the RSP then catches up in one go. Anything the CPU does with its registers or memory
+        // leaves the JIT, after which the RSP is up to date; only what it writes to RAM and its
+        // interrupt can be seen late, by less than the lead and one block.
+        if (cpu_lead_ != 0) {
+            const std::uint64_t others = scheduler_.earliest_except(kBatchable);
+            if (next < others) next = others, soft_budget = cpu_lead_;
+        }
         const std::uint64_t budget = next > now ? next - now : 0;  // ~0 (nothing pending) included
         if (budget != 0) {
             // A throw from execute() (check mode or a failed RDP worker; both are fatal) skips the
             // scheduler advance below: what ran is retired in the CPU but not in time.
-            const Vr4300Jit::Result r = cpu_jit_->execute(budget);
+            const Vr4300Jit::Result r = cpu_jit_->execute(budget, soft_budget);
             if (r.instructions != 0) {
                 scheduler_.advance(r.cycles);
                 run_due_events(false);

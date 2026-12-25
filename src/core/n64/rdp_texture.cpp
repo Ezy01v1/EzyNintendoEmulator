@@ -314,6 +314,8 @@ void RdpRasterizer::draw_textured_rectangle(std::span<std::uint8_t> rdram) const
         return flip ? std::pair{0, (quarters * dt) >> 7} : std::pair{(quarters * ds) >> 7, 0};
     };
     const auto covers_x = [left, right](unsigned sample) { return left <= sample && sample < right; };
+    CombinerSetup combiner = combiner_setup();
+    const Sampler first = sampler(tile), second = sampler(next_tile);
 
     for (unsigned y = top >> 2; 4 * y < bottom; ++y) {
         if (!field_matches(y)) continue;
@@ -329,23 +331,24 @@ void RdpRasterizer::draw_textured_rectangle(std::span<std::uint8_t> rdram) const
                 coverage += covers_x(sample + 2);
             }
             if (coverage == 0) continue;
-            if (use_depth && !depth_test(x, y, z, dz, coverage, rdram)) continue;
+            bool same_surface = true;
+            if (use_depth && !depth_test(x, y, z, dz, coverage, same_surface, rdram)) continue;
 
             // Texture coordinates keep the original rectangle origin after scissoring.
             const int dx_quarters = static_cast<int>(4 * x) - static_cast<int>(x0);
             const auto [step_s, step_t] = along(dx_quarters);
             const int s = row_s + step_s, t = row_t + step_t;
             // Rectangles carry no shade coefficients, so shade inputs read as zero.
-            const Rgba texel0 = (texels & 1) ? sample_texel(tile, s, t) : Rgba{};
-            const Rgba texel1 = (texels & 2) ? sample_texel(next_tile, s, t) : Rgba{};
+            const Rgba texel0 = (texels & 1) ? this->sample(first, s, t) : Rgba{};
+            const Rgba texel1 = (texels & 2) ? this->sample(second, s, t) : Rgba{};
             // Two-cycle mode's cycle 1 TEXEL1 is the next pixel's TEXEL0.
             Rgba next_texel0{};
-            if (cycle_type_ == 1 && (texels & 1)) {
+            if (combiner.next_texel0 && (texels & 1)) {
                 const auto [next_s, next_t] = along(dx_quarters + 4);
-                next_texel0 = sample_texel(tile, row_s + next_s, row_t + next_t);
+                next_texel0 = this->sample(first, row_s + next_s, row_t + next_t);
             }
-            if (write_opaque_pixel(x, y, combine(texel0, texel1, Rgba{}, level.fraction, &next_texel0), Rgba{}, coverage,
-                                   rdram) && use_depth) {
+            if (write_opaque_pixel(x, y, combine(combiner, texel0, texel1, Rgba{}, level.fraction, next_texel0), Rgba{}, coverage,
+                                   same_surface, rdram) && use_depth) {
                 write_depth(x, y, z, dz, rdram);
             }
         }

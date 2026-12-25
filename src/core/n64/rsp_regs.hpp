@@ -7,6 +7,7 @@
 
 #include "n64/mi.hpp"
 #include "n64/rdp.hpp"
+#include "n64/rsp_simd.hpp"
 #include "n64/rsp_vector.hpp"
 #include "n64/rsp_jit.hpp"
 #include "n64/scheduler.hpp"
@@ -26,6 +27,8 @@ public:
     [[nodiscard]] RspJit::Stats jit_stats() const { return jit_ ? jit_->stats() : RspJit::Stats{}; }
     // Iterations of DMA wait loops jumped over by run() (diagnostics; not in save states).
     [[nodiscard]] std::uint64_t skipped_dma_wait_iterations() const { return skipped_dma_wait_iterations_; }
+    // The same for every other loop that waits.
+    [[nodiscard]] std::uint64_t skipped_wait_rounds() const { return skipped_wait_rounds_; }
     [[nodiscard]] const std::uint8_t* mem() const { return mem_.data(); } // inspection only
     [[nodiscard]] std::uint8_t read_memory8(std::uint32_t address) const { return mem_[address & 0x1FFF]; }
     void write_memory(std::uint32_t address, std::span<const std::uint8_t> bytes);
@@ -73,7 +76,11 @@ public:
     }
 
 private:
-    static void jit_vector(void* self, std::uint32_t word) noexcept;
+#if EZY_N64_RSP_SIMD
+    using VectorUnit = RspSimd;
+#else
+    using VectorUnit = RspVector;
+#endif
     void invalidate_jit() { ++imem_generation_; }
     std::uint64_t imem_generation_ = 0; // host cache identity, never serialized
     static constexpr std::uint32_t kPcMask = 0xFFC;
@@ -108,10 +115,10 @@ private:
     std::array<std::uint32_t, 32> gpr_{};
     std::uint32_t next_pc_ = 4;  // a branch sets the PC after its delay slot
     bool short_step_ = false;   // alternate 2 and 1 CPU cycles per RSP cycle
-    RspVector vector_;
+    VectorUnit vector_;
     std::unique_ptr<RspJit> jit_;
     std::uint64_t jit_generation_ = ~std::uint64_t{0};
-    std::uint64_t skipped_dma_wait_iterations_ = 0;
+    std::uint64_t skipped_dma_wait_iterations_ = 0, skipped_wait_rounds_ = 0;
 };
 
 }  // namespace ezy::n64

@@ -47,6 +47,12 @@ public:
     // Jit: false (and the CPU stays in the interpreter) when this build or host has no JIT.
     // Interpreter drops the JIT and its compiled code.
     bool set_cpu_mode(CpuMode mode);
+    // How many cycles the JIT may run the CPU ahead of a working RSP or RDP; 0, the default, keeps
+    // every step in the order of its cycle, as the interpreter does.
+    void set_cpu_lead(std::uint64_t cycles) {
+        cpu_lead_ = cycles;
+        bus_.rdp().set_burst(cycles == 0 ? 1 : 32);  // the RSP does not stop at each word either
+    }
     [[nodiscard]] CpuMode cpu_mode() const { return cpu_jit_ ? CpuMode::Jit : CpuMode::Interpreter; }
     [[nodiscard]] const Vr4300Jit* cpu_jit() const { return cpu_jit_.get(); }  // nullptr in interpreter mode
     [[nodiscard]] Vr4300Jit* cpu_jit() { return cpu_jit_.get(); }
@@ -95,6 +101,7 @@ private:
     Vr4300 cpu_;
     // Declared after bus_ and cpu_, so destroyed before them: it is the bus's code watch.
     std::unique_ptr<Vr4300Jit> cpu_jit_;
+    std::uint64_t cpu_lead_ = 0;  // a host option, not saved
 };
 
 }  // namespace ezy::n64

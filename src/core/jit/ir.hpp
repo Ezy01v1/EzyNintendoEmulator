@@ -17,7 +17,7 @@ enum class Op : std::uint8_t {
     Add, Sub, And, Or, Xor, Nor, Shl, Shr, Sar, Rol, Mul, MulHiS, MulHiU,
     Sext8, Sext16, Sext32, Zext32, Trunc,           // to the result type
     Compare, OrderBits, Select, OverflowAdd, OverflowSub, CarryAdd,
-    AddOffset, GuardRam, LoadRam, LoadChecked, StoreRam, StoreChecked, Barrier, NoteRamWrite, Call,
+    AddOffset, GuardRam, LoadRam, LoadChecked, StoreRam, StoreChecked, MapAddress, Barrier, NoteRamWrite, Call,
     WidenSingles, PackSingles, FloatMath, FloatOrder, ExitIf, Exit,
 };
 
@@ -77,7 +77,7 @@ struct Inst {
     std::uint64_t imm = 0;       // constant, guest offset, Helper address, ExitId, Barrier flags, FloatOp index
     // LoadChecked, StoreChecked::imm: low 32 bits = slow exit, high 32 bits = AccessCheck index.
     // GuardRam::imm: low 32 bits = slow exit, high 32 bits = exclusive aligned bound.
-    // Barrier::imm: bit 0 = write; bits 32-63 = the exit its slow path takes.
+    // Barrier::imm, MapAddress::imm: bit 0 = write; bits 32-63 = the exit its slow path takes.
     static constexpr unsigned kBarrierExitShift = 32;
 };
 
@@ -136,6 +136,10 @@ public:
     // leaves through `slow` before it happens.
     Value load_checked(Type type, Value paddr, unsigned bytes, const AccessCheck& check, ExitId slow);
     void store_checked(Value paddr, Value value, unsigned bytes, const AccessCheck& check, ExitId slow);
+    // The physical address (I32) of an aligned access at a 64-bit virtual one: RAM in the window
+    // at 0xFFFFFFFF80000000 (MIPS kseg0), or a page of the lower 2 GiB that Context::address_map
+    // has, which must be in RAM. Any other, or a misaligned one, leaves through `slow`.
+    Value map_address(Value vaddr, unsigned bytes, bool write, ExitId slow);
     // paddr must be below Context::ram_size and the access must not cross a 4 KiB page;
     // the front-end checks this (like load_ram).
     // The renderer's memory barrier, inline and call-free (nothing to do without

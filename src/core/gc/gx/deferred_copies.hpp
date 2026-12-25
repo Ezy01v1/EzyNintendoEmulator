@@ -21,8 +21,8 @@ namespace ezy::gc::gx {
 //
 // - The edges of such a copy (under a page at each end) share their pages with guest data in
 //   constant use and are NOT protected: this is the one inexact part. They are written with the
-//   rest, or at the second end_field() after the copy. Until then a guest load there sees the
-//   old bytes. A byte the guest has changed since the copy is its own newer data and is kept.
+//   rest, or at the kEdgeFields-th end_field() after the copy: later than a game of 20 or more
+//   pictures a second replaces it. Until then a guest load there sees the old bytes. A byte the guest has changed since the copy is its own newer data and is kept.
 //   prepare_access() makes a range exact; the texture cache and the VI use it.
 // - A copy with no page of its own is protected with whatever is beside it. An access that
 //   cannot reach the copied bytes runs alone, as a single step with the page open, and leaves
@@ -33,11 +33,16 @@ namespace ezy::gc::gx {
 //   all MEM1 accesses and all calls happen on one thread. The backend has to queue its own work
 //   behind the draws (Backend::queues_calls) if another thread makes those.
 // - Host page protection does not cover system calls: do not pass MEM1 to ReadFile or WriteFile.
-// - Pending ranges never overlap. A page can hold several, and ordinary data beside them.
+// - Pending copies do not overlap, with two exceptions: the rows of two can alternate, and a newer
+//   one can lie on part of an older one (a picture replaced piece by piece). An older one is
+//   always written before those on it, and forgotten once they cover it.
+// - A small copy written to MEM1 is kept as long as its bytes there stay the same: draws still
+//   take it from the GPU. A page can hold several, and ordinary data beside them.
 // - A backend failure inside the fault handler cannot be thrown through the faulting code. It
 //   is kept, the bytes stay as they were, and check() throws it.
 class DeferredCopies {
 public:
+    static constexpr int kEdgeFields = 4;
     struct Counters {
         std::uint64_t deferred = 0;       // copies that did not wait for the GPU
         std::uint64_t dropped = 0;        // replaced before any access to MEM1
@@ -70,9 +75,10 @@ public:
     void prepare_access(std::uint32_t at, std::size_t bytes);
     void end_field();
 
-    // The texture at `address` if it is exactly a pending copy; id 0 otherwise. The handle
-    // stays valid until the next begin_copy().
-    TextureHandle texture(std::uint32_t address, TextureFormat format, int width, int height);
+    // The texture at `address` if it is exactly a pending copy, or several that cover all of it
+    // (the parts of a picture, the levels of a mipmap); id 0 otherwise. The handle stays valid
+    // until the next begin_copy().
+    TextureHandle texture(std::uint32_t address, TextureFormat format, int width, int height, unsigned levels = 1);
 
     // The picture of `height` rows of `width` pixels at `address`, if it is exactly the start of
     // a pending XFB copy whose bytes nobody has changed; an empty one otherwise.
@@ -110,10 +116,38 @@ private:
         std::vector<std::uint8_t> head, tail;
 
         [[nodiscard]] std::size_t bytes() const { return std::size_t{rows - 1} * stride + row_bytes; }
+        [[nodiscard]] std::size_t end() const { return dest + bytes(); }
+        [[nodiscard]] bool contiguous() const { return stride == row_bytes || rows == 1; }
         [[nodiscard]] bool same_place(const Pending& o) const {
             return dest == o.dest && stride == o.stride && row_bytes == o.row_bytes && rows == o.rows;
         }
+        // All of `o`'s bytes are this one's too.
+        [[nodiscard]] bool covers(const Pending& o) const { return contiguous() && dest <= o.dest && o.end() <= end(); }
+        // They have a byte in common.
+        [[nodiscard]] bool overlaps(const Pending& o) const;
     };
+    // A texture made of several copies, for as long as all of them are pending.
+    struct Composed {
+        std::uint32_t address = 0;
+        TextureFormat format{};
+        int width = 0, height = 0;
+        unsigned levels = 0;
+        std::vector<std::uint64_t> serials;
+        TextureHandle texture{};
+    };
+    // Written to MEM1, where these bytes were.
+    struct Kept {
+        Pending copy;
+        std::vector<std::uint8_t> bytes;
+    };
+    [[nodiscard]] bool still_there(const Kept& k) const;
+    void keep(Pending& p, bool exact);
+    // Forgets the pending copies selected by `which` without writing them.
+    template <typename Which> void discard(Which which);
+    void forget_kept(const Pending& under);
+    // Runs `write`, which writes `p`, and has the edges of the copies on it follow.
+    template <typename Write> void write_under(const Pending& p, std::span<Pending> others, Write write);
+    TextureHandle compose(std::uint32_t address, TextureFormat format, int width, int height, unsigned levels);
     struct Pages {
         std::size_t first, last;  // inclusive, from base_
     };
@@ -130,7 +164,7 @@ private:
     // Resolves the pending copies selected by `which` (called with each).
     template <typename Which> void resolve(Which which);
     void render(const Pending& p, std::span<std::uint8_t> out, std::uint32_t at);
-    void write(Pending& p);
+    bool write(Pending& p);  // whether all its bytes are in MEM1: the guest had changed none
     void write_edges(Pending& p);
     void update_edges(Pending& p);  // from bytes_, the whole copy
     void resolve_fetched();
@@ -146,6 +180,8 @@ private:
     std::vector<std::size_t> open_pages_;   // during a step
     std::vector<Pending> pending_;
     std::vector<std::uint32_t> retired_;
+    std::vector<Composed> composed_;
+    std::vector<Kept> kept_;  // oldest first
     std::vector<std::uint32_t> image_;
     std::vector<std::uint8_t> bytes_;
     std::exception_ptr failure_;

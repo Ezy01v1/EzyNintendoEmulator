@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 
 #include "gc/gekko/gekko.hpp"
 #include "gc/gx/deferred_copies.hpp"
@@ -130,7 +132,8 @@ void GxFifo::burst() {
     if (at == pi_.fifo_end()) pi_.wrap_fifo();
     else pi_.set_fifo_write_pointer(at + kBurst);
     const bool linked = (cp_ctrl_ & kGpLinkEnable) != 0;  // Dolphin's GatherPipeBursted
-    if (worker_ && linked && (cp_ctrl_ & (kGpReadEnable | kBpEnable)) == kGpReadEnable) return notice_burst();
+    if (worker_ && worker_->reading && !linked) return poll();
+    if (worker_ && linked && (cp_ctrl_ & kGpReadEnable) && (worker_->reading || !(cp_ctrl_ & kBpEnable))) return notice_burst();
     sync();
     if (linked) {
         wptr_ = next_block(wptr_, base_, end_);
@@ -182,10 +185,12 @@ void GxFifo::consume() {
         if (std::uint64_t{at} + kBurst > read_.size()) {
             throw BusError("the CP's FIFO read at " + hex32(at) + " is outside MEM1", at);
         }
-        // The blocks up to the wrap; one at a time if a breakpoint can come between them.
+        // The blocks up to the breakpoint or the wrap.
         std::uint32_t length = kBurst;
-        if (!(cp_ctrl_ & kBpEnable) && at <= end_)
+        if (at <= end_) {
             length = std::min({distance_, end_ - at + kBurst, static_cast<std::uint32_t>(read_.size() - at) & ~(kBurst - 1)});
+            if ((cp_ctrl_ & kBpEnable) && breakpoint_ > at) length = std::min(length, breakpoint_ - at);
+        }
         rptr_ = next_block(at + length - kBurst, base_, end_);
         distance_ -= length;  // a multiple of 32: its LO half is 32-byte aligned
         const auto queue = [&](std::uint32_t from) {
@@ -285,7 +290,7 @@ void GxFifo::stop_thread() {
     auto& w = *worker_;
     submit();
     w.waiting = true;  // the thread must not wait for us
-    w.waiting.notify_one();
+    grant();
     for (auto done = w.done.load(); done != w.given; done = w.done.load()) w.done.wait(done);
     w.submitted = kStop;
     w.submitted.notify_one();
@@ -299,6 +304,7 @@ void GxFifo::submit() {
     auto& w = *worker_;
     if (w.given == w.written) return;
     w.given = w.written;
+    w.bursts_given.store(w.bursts, std::memory_order_release);
     w.submitted.store(w.given);
     w.submitted.notify_one();
 }
@@ -309,7 +315,16 @@ void GxFifo::notice_burst() {
     w.sync_next = may_need_sync(w.last, gather_.data);  // its value can be in the next burst
     w.last = gather_.data[kBurst - 1];
     ++w.written;
-    if (now || w.sync_next || w.wanted.load(std::memory_order_relaxed)) return sync();
+    ++w.bursts;
+    if (w.reading) {
+        // This burst waits behind the breakpoint. Only a FIFO that fills up concerns the Gekko.
+        w.unread += kBurst;
+        if (w.written - w.given >= kSubmitBursts) submit();
+        if (w.unread <= hi_mark_) return poll();
+        sync();
+        return update_cp_irq();
+    }
+    if (now || w.sync_next || w.gate.load(std::memory_order_relaxed) == Worker::kWanted) return sync();
     if (w.written - w.given >= kSubmitBursts) submit();
     // The FIFO is a ring in MEM1: do not let the guest come round over what is not read yet.
     const std::uint64_t most = std::min<std::uint64_t>(kMaxBehind, (end_ - base_) / kBurst / 2);
@@ -322,13 +337,13 @@ void GxFifo::sync() {
     submit();
     if (w.done.load() != w.given) {
         w.waiting = true;
-        if (w.wanted) w.waiting.notify_one();
+        grant();
         const auto finished = [&] { return w.done.load(std::memory_order_acquire) == w.given; };
         if (!spin(finished))
             for (auto done = w.done.load(); done != w.given; done = w.done.load()) w.done.wait(done);
         w.waiting = false;
-        w.wanted = false;
     }
+    if (std::exchange(w.reading, false)) update_cp_irq();
     if (w.failure) std::rethrow_exception(w.failure);
 }
 
@@ -336,15 +351,52 @@ void GxFifo::await_gekko() {
     if (!on_worker) return;
     auto& w = *worker_;
     if (w.waiting) return;
-    // Only for a command in a display list: the Gekko saw the others coming.
-    w.wanted = true;
-    w.waiting.wait(false);
+    // For a command in a display list, or while the CP reads up to a breakpoint: the Gekko saw
+    // the others coming. Of the two flags at least one side sees the other's.
+    w.gate = Worker::kWanted;
+    if (w.waiting) {
+        w.gate = Worker::kOpen;
+        return;
+    }
+    if (!spin([&] { return w.gate.load() != Worker::kWanted; })) w.gate.wait(Worker::kWanted);
+    w.holding = true;
+}
+
+void GxFifo::release_gekko() {
+    if (!on_worker || !std::exchange(worker_->holding, false)) return;
+    worker_->gate = Worker::kOpen;
+    worker_->gate.notify_one();
+}
+
+// Lets the thread go on if it waits for the Gekko, which has stopped.
+void GxFifo::grant() {
+    auto wanted = Worker::kWanted;
+    if (worker_->gate.compare_exchange_strong(wanted, Worker::kGranted)) worker_->gate.notify_one();
+}
+
+void GxFifo::attend() {
+    auto& w = *worker_;
+    if (on_worker) return;
+    if (w.gate.load() == Worker::kWanted) {
+        grant();
+        if (!spin([&] { return w.gate.load() != Worker::kGranted; })) w.gate.wait(Worker::kGranted);
+    }
+    if (w.reading && w.done.load(std::memory_order_acquire) == w.given) sync();
+}
+
+void GxFifo::start_reading() {
+    auto& w = *worker_;
+    update_cp_irq();  // as it is before anything is read
+    w.unread = distance_;
+    w.reading = true;
+    ++w.written;
+    submit();
 }
 
 void GxFifo::work() {
     on_worker = true;
     auto& w = *worker_;
-    std::uint64_t at = 0;
+    std::uint64_t at = 0, bursts = 0;
     for (;;) {
         spin([&] { return w.submitted.load(std::memory_order_acquire) != at; });
         w.submitted.wait(at);
@@ -352,8 +404,9 @@ void GxFifo::work() {
         if (to == kStop) return;
         if (!w.failure) {
             try {
-                for (auto i = at; i != to; ++i) wptr_ = next_block(wptr_, base_, end_);
-                distance_ += static_cast<std::uint32_t>(to - at) * kBurst;
+                const auto given = w.bursts_given.load(std::memory_order_acquire);
+                distance_ += static_cast<std::uint32_t>(given - bursts) * kBurst;
+                for (; bursts != given; ++bursts) wptr_ = next_block(wptr_, base_, end_);
                 consume();
             } catch (...) {
                 w.failure = std::current_exception();
@@ -582,6 +635,10 @@ void GxFifo::load_bp_reg(std::uint8_t reg, std::uint32_t value, std::uint32_t at
 }
 
 void GxFifo::run_bp_effect(std::uint8_t reg, std::uint32_t stored, std::uint32_t at) {
+    struct Stopped {
+        GxFifo& fifo;
+        ~Stopped() { fifo.release_gekko(); }
+    } stopped{*this};
     if (needs_sync(reg)) await_gekko();
     switch (reg) {
         case kBpDrawDone:
@@ -651,7 +708,9 @@ void GxFifo::cp_write16(std::uint32_t offset, std::uint16_t value) {
     sync();
     if (offset == kCpCtrl) {
         cp_ctrl_ = value & kCtrlBits;
-        run_cp();  // turning reading on (or a breakpoint off) reads what waits
+        // Turning reading on (or a breakpoint off) reads what waits.
+        if (worker_ && (cp_ctrl_ & kGpReadEnable) && distance_ != 0 && !at_breakpoint()) start_reading();
+        else run_cp();
         return;
     }
     if (offset == kCpClear) {  // accepted, no effect (Dolphin: not emulated; it runs the GPU)
@@ -717,5 +776,102 @@ std::uint32_t GxFifo::PeRegs::read32(std::uint32_t offset) {
 void GxFifo::PeRegs::write32(std::uint32_t offset, std::uint32_t) {
     unmodeled("pixel engine", kPeBlock, "32-bit write (its registers are 16 bits)", offset);
 }
+
+// --- The EFB window ---
+
+namespace {
+constexpr std::uint32_t kPeAlphaRead = 0x08;
+constexpr std::uint32_t kEfbDepth = 1u << 22, kEfbBeyond = 1u << 23;
+gx::Rect efb_pixel(std::uint32_t offset) {
+    return {static_cast<int>(offset >> 2 & 0x3FF), static_cast<int>(offset >> 12 & 0x3FF), 1, 1};
+}
+bool in_efb(std::uint32_t offset) {
+    const auto at = efb_pixel(offset);
+    return !(offset & kEfbBeyond) && at.x < gx::kEfbWidth && at.y < gx::kEfbHeight;
+}
+constexpr std::uint64_t kPeekFields = 6;  // how long a value serves
+constexpr int kPeekNear = 16;             // and how far away, in pixels
+constexpr std::size_t kMostPeeks = 64;
+std::uint32_t swap_red_blue(std::uint32_t c) { return (c & 0xFF00FF00) | (c >> 16 & 0xFF) | (c & 0xFF) << 16; }
+}  // namespace
+
+std::uint32_t GxFifo::efb_pixel_value(gx::Rect at, bool depth) {
+    std::uint32_t value = 0;
+    const auto read = [&] {
+        if (depth) backend_->read_depth(at, {&value, 1});
+        else backend_->read_color(at, {&value, 1});
+    };
+    if (!deferred_) {
+        read();
+        return value;
+    }
+    std::erase_if(peeks_, [&](const Peek& p) { return fields_ - p.field > kPeekFields; });
+    Peek* nearest = nullptr;
+    int least = kPeekNear + 1;
+    for (auto& p : peeks_) {
+        const int away = std::max(std::abs(p.x - at.x), std::abs(p.y - at.y));
+        if (p.depth == depth && away < least) nearest = &p, least = away;
+    }
+    if (!nearest) {
+        read();
+        if (peeks_.size() < kMostPeeks) peeks_.push_back({at.x, at.y, depth, value, fields_, nullptr});
+        return value;
+    }
+    auto& p = *nearest;
+    if (p.next) {
+        if (const auto got = p.next->load(std::memory_order_acquire); got & gx::Backend::kPixelReady) {
+            p.value = static_cast<std::uint32_t>(got);
+            p.next.reset();
+        }
+    }
+    if (!p.next) {
+        auto next = std::make_shared<std::atomic<std::uint64_t>>(0);
+        if (backend_->fetch_pixel(at.x, at.y, depth, next)) {
+            p.next = std::move(next);
+            p.x = at.x, p.y = at.y;
+        } else {
+            read();
+            p.value = value;
+        }
+    }
+    p.field = fields_;
+    return p.value;
+}
+
+std::uint32_t GxFifo::efb_read(std::uint32_t offset) {
+    if (!in_efb(offset)) return 0;
+    sync();
+    const auto format = static_cast<gx::EfbFormat>(state_.bp(0x43) & 7);
+    std::uint32_t value = efb_pixel_value(efb_pixel(offset), (offset & kEfbDepth) != 0);  // a color as ABGR
+    if (offset & kEfbDepth) return format == gx::EfbFormat::RGB565_Z16 ? value >> 8 : value;
+    const auto each = [&value](unsigned r, unsigned g, unsigned b, unsigned a) {
+        const auto keep = [&value](unsigned shift, unsigned bits) {
+            const std::uint32_t c = value >> shift & 0xFF, top = c >> (8 - bits) << (8 - bits);
+            return (top | top >> bits) << shift;
+        };
+        value = keep(0, r) | keep(8, g) | keep(16, b) | keep(24, a);
+    };
+    if (format == gx::EfbFormat::RGBA6_Z24) each(6, 6, 6, 6);
+    else value |= 0xFF000000;
+    if (format == gx::EfbFormat::RGB565_Z16) each(5, 6, 5, 8);
+    value = swap_red_blue(value);
+    switch (pe_config_[kPeAlphaRead / 2] & 3) {
+        case 0: return value & 0x00FFFFFF;
+        case 1: return value | 0xFF000000;
+        default: return value;
+    }
+}
+
+void GxFifo::efb_write(std::uint32_t offset, std::uint32_t value) {
+    if (!in_efb(offset)) return;
+    sync();
+    const bool depth = (offset & kEfbDepth) != 0;
+    const bool z16 = (state_.bp(0x43) & 7) == static_cast<std::uint32_t>(gx::EfbFormat::RGB565_Z16);
+    const std::uint32_t z = z16 ? (value & 0xFFFF) << 8 | (value >> 8 & 0xFF) : value & 0xFFFFFF;
+    backend_->clear(efb_pixel(offset), swap_red_blue(value), z, !depth, !depth, depth);
+}
+
+std::uint16_t GxFifo::EfbWindow::read16(std::uint32_t offset) { unmodeled("EFB window", 0x08000000, "16-bit read", offset); }
+void GxFifo::EfbWindow::write16(std::uint32_t offset, std::uint16_t) { unmodeled("EFB window", 0x08000000, "16-bit write", offset); }
 
 }  // namespace ezy::gc

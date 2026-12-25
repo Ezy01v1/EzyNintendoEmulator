@@ -103,13 +103,13 @@ void run_until_any(Twin& t, std::initializer_list<std::uint64_t> pcs) {
 
 }  // namespace
 
-TEST_CASE("CPU JIT classifies branches as native, except BC1T/BC1F") {
+TEST_CASE("CPU JIT classifies branches as native") {
     for (const Branch& b : branch_kinds()) {
         CAPTURE(b.name);
         CHECK(classify(b.word, true) == Kind::Native);
         CHECK(classify(b.word, false) == Kind::Native);
     }
-    for (int nd_tf = 0; nd_tf < 4; ++nd_tf) CHECK(classify(bc1(nd_tf, 2), true) == Kind::InPlace);
+    for (int nd_tf = 0; nd_tf < 4; ++nd_tf) CHECK(classify(bc1(nd_tf, 2), true) == Kind::Native);
 }
 
 TEST_CASE("CPU JIT native branches match on every branch kind, taken and not") {
@@ -325,7 +325,7 @@ TEST_CASE("CPU JIT native JR and JALR to an unaligned target leave the fetch to 
     }
 }
 
-TEST_CASE("CPU JIT keeps BC1T/BC1F and their delay slots in place") {
+TEST_CASE("CPU JIT runs BC1T/BC1F and their delay slots natively") {
     for (int nd_tf = 0; nd_tf < 4; ++nd_tf) {
         CAPTURE(nd_tf);
         Twin t;
@@ -335,8 +335,8 @@ TEST_CASE("CPU JIT keeps BC1T/BC1F and their delay slots in place") {
         t.run_until_pc(kBase + 0x14);
         CHECK(t.same());
         REQUIRE_NATIVE(t.jit);
-        const bool nullified = nd_tf == 3;  // BC1TL with the condition clear
-        CHECK(t.jit.stats().in_place == (nullified ? 1 : 2));
+        CHECK(t.jit.stats().in_place == 0);
+        CHECK(t.jit.stats().native == t.jit_instructions);
     }
 }
 

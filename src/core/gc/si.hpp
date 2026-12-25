@@ -69,6 +69,8 @@ public:
 
     void set_pad(const PadState& pad) { pad_ = pad; }
     [[nodiscard]] const PadState& pad() const { return pad_; }
+    // The game has the pad's motor on: OUTPUT1 of the last poll command, 1 (0 stops it, 2 at once).
+    [[nodiscard]] bool motor() const { return (channels_[0].out >> 16 & 0xFF) == 0x40 && (channels_[0].out & 3) == 1; }
 
     // Handles EventType::SiPoll that was due at `when`: polls and reschedules from `when`.
     void on_event(std::uint64_t when);

@@ -129,10 +129,10 @@ TEST_CASE("VI antialias blends a partly covered pixel toward its penultimate nei
     img.put16(2, 2, 10, 0, 0, 7);
     img.put16(4, 2, 16, 0, 0, 7);
     const Color c = fetch_filtered(img.view(), 3, 1, false);
-    // Set {0x00,0x10,0x20,0x30,0x40,0x50,0x80}: penmin 0x10, penmax 0x50 (second from each end);
-    // ((0x10 + 0x50 - 0) * (7 - 3) + 4) >> 3 = (0x60 * 4 + 4) >> 3 = 388 >> 3 = 48 = 0x30.
+    // The centre is the darkest, so penmin is its own 0; penmax 0x50 (second from the end);
+    // ((0 + 0x50 - 0) * (7 - 3) + 4) >> 3 = 324 >> 3 = 40.
     // (Plain min/max would give (0x80 * 4 + 4) >> 3 = 64.)
-    CHECK(c.r == 0x30);
+    CHECK(c.r == 40);
     CHECK(c.g == 0);   // all-zero channel stays zero
     CHECK(c.coverage == 3);
 }
@@ -189,9 +189,25 @@ TEST_CASE("VI dither filter is skipped on partly covered pixels, which use antia
     img.put16(3, 1, 10, 0, 0, 6);
     for (int dx = -1; dx <= 1; ++dx) { img.put16(3 + dx, 0, 20, 0, 0, 7); img.put16(3 + dx, 2, 20, 0, 0, 7); }
     // Full neighbours: (2,0),(4,0),(2,2),(4,2) = 4, all 0xA0; centre 0x50, coverage 6.
-    // Set {0x50, 0xA0 x4}: penmin = penmax = 0xA0: ((0x140 - 0xA0) * 1 + 4) >> 3 = (0xA0 + 4) >> 3 = 20;
-    // 0x50 + 20 = 100.
-    CHECK(fetch_filtered(img.view(), 3, 1, true).r == 100);
+    // penmin = the centre's 0x50, penmax = 0xA0: ((0xF0 - 0xA0) * 1 + 4) >> 3 = 10; 0x50 + 10 = 90.
+    CHECK(fetch_filtered(img.view(), 3, 1, true).r == 90);
+}
+
+// The first black line under Super Mario 64's picture came out brighter than the picture.
+TEST_CASE("VI antialias never goes past the neighbours") {
+    for (int coverage = 0; coverage < 7; ++coverage) {
+        for (const int centre : {0, 31}) {
+            CAPTURE(coverage);
+            CAPTURE(centre);
+            Image img;
+            img.put16(3, 1, centre, centre, centre, coverage);
+            for (const int x : {2, 4}) img.put16(x, 0, 12, 20, 9, 7);
+            const Color c = fetch_filtered(img.view(), 3, 1, false), full = fetch(img.view(), 2, 0), old = fetch(img.view(), 3, 1);
+            CHECK(std::clamp(c.r, std::min(full.r, old.r), std::max(full.r, old.r)) == c.r);
+            CHECK(std::clamp(c.g, std::min(full.g, old.g), std::max(full.g, old.g)) == c.g);
+            CHECK(std::clamp(c.b, std::min(full.b, old.b), std::max(full.b, old.b)) == c.b);
+        }
+    }
 }
 
 TEST_CASE("VI divot takes the median only on edges") {
@@ -576,18 +592,18 @@ TEST_CASE("VI output pixels stay identical across modes and geometries") {
                     }
                 }
     const std::vector<std::uint64_t> expected = {
-        17553323221106896361ULL, 11669288372512022957ULL, 17550512805807679845ULL,
-        2897776835038246661ULL, 11629831721871682345ULL, 16983412679623657851ULL,
-        6024847123326275411ULL, 10186586777697991339ULL, 2707133164878912938ULL,
-        11656338985942362987ULL, 8620338588348541846ULL, 5535305326677580360ULL,
+        12106738666174111721ULL, 3412158839189369105ULL, 8811981062677784477ULL,
+        11070696218207990957ULL, 4067854652430576845ULL, 156391033603142685ULL,
+        14807740266068303731ULL, 6478440012747304123ULL, 8827010494065345582ULL,
+        15295550386027576277ULL, 12991684910998826180ULL, 15796835319230483263ULL,
         6555840167066825669ULL, 474954212060856541ULL, 17274856174372994781ULL,
         2670701352275071021ULL, 2841442856813745303ULL, 3505764302227094119ULL,
         6158881912910697795ULL, 14645971949011481709ULL, 18419970014330885914ULL,
         11992078974836833170ULL, 2047666190298847875ULL, 15702407665923199527ULL,
-        8660823312610508789ULL, 17517699174379774817ULL, 9950574364927809565ULL,
-        1377593670553904461ULL, 17135204741236327379ULL, 2271791998506446317ULL,
-        785103568014782211ULL, 1108759975767289739ULL, 8687197767477151095ULL,
-        1456743993712934955ULL, 15353911356103300996ULL, 13819783114828930580ULL,
+        471699717357682237ULL, 14196698164422046421ULL, 10842198848922264229ULL,
+        7779918515057929165ULL, 14594430394272048099ULL, 3155497924124685559ULL,
+        3086883047483983763ULL, 10724146147628326705ULL, 4789151915745580212ULL,
+        6388044773744490190ULL, 7905068435901972733ULL, 6084530295289116582ULL,
         10401714732780565245ULL, 12083942271623207461ULL, 15166594224619470485ULL,
         13130923209543022677ULL, 5116080261666543925ULL, 7150536070026572193ULL,
         4053552069046008317ULL, 639307317742329479ULL, 6425249660585260808ULL,

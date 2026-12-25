@@ -32,9 +32,9 @@ enum ExitKind : std::uint32_t { kExitNormal, kExitBefore, kExitAfter };
 class BlockBuilder {
 public:
     // `vaddr`: the virtual address of the block's first instruction; `ram_size`: Context::ram_size.
-    BlockBuilder(jit::IrBuilder& ir, const GuestOffsets& offsets, std::uint64_t vaddr, bool allow_64bit,
+    BlockBuilder(jit::IrBuilder& ir, const GuestOffsets& offsets, std::uint64_t vaddr, bool allow_64bit, bool fr,
                  std::uint32_t ram_size)
-        : ir_(ir), offsets_(offsets), vaddr_(vaddr), allow_64bit_(allow_64bit), ram_size_(ram_size) {
+        : ir_(ir), offsets_(offsets), vaddr_(vaddr), allow_64bit_(allow_64bit), fr_(fr), ram_size_(ram_size) {
         cached_.fill(kNone);
     }
 
@@ -50,6 +50,13 @@ public:
     void set_lo(jit::Value value) { set_reg(kLo, value); }
     jit::Value i64(std::uint64_t value) { return ir_.constant(jit::Type::I64, value); }
     jit::Value i32(std::uint32_t value) { return ir_.constant(jit::Type::I32, value); }
+    // Before a COP1 instruction writes anything: leaves the block before it without Status.CU1.
+    void require_fpu();
+    // Guest offsets of what a COP1 move, load or store of `reg` uses under Status.FR.
+    [[nodiscard]] std::uint32_t fpr32(int reg) const;
+    [[nodiscard]] std::uint32_t fpr64(int reg) const;
+    [[nodiscard]] std::uint32_t fcr31() const { return offsets_.fcr31; }
+    [[nodiscard]] std::uint64_t fpu() const { return offsets_.fpu; }  // the Cop1's host address
     // The current instruction's virtual address.
     [[nodiscard]] std::uint64_t address() const { return vaddr_; }
     // Vr4300::idle_candidate_ (I64), stored right away: it is not part of the lazy state.
@@ -111,6 +118,8 @@ private:
     const GuestOffsets& offsets_;
     std::uint64_t vaddr_;  // the current instruction's address
     bool allow_64bit_;
+    bool fr_;                     // Status.FR
+    bool fpu_checked_ = false;    // require_fpu() already did its check
     std::uint32_t ram_size_;
     std::array<std::uint32_t, kRegs> cached_{};  // IR value id per register, kNone if not loaded
     std::uint64_t dirty_ = 0;                     // registers written since their last store
@@ -127,12 +136,24 @@ private:
 // false (emitting nothing) when it is not one under the builder's mode (alu_cycles == 0).
 bool emit_alu(BlockBuilder& builder, std::uint32_t instr);
 // Native branches (vr4300_jit_branch.cpp): J JAL JR JALR, B* and B*L, the REGIMM
-// branches and their -AL forms (not BC1*). Emits `instr` and ends it (end_branch), or
+// branches and their -AL forms, BC1* and BC1*L. Emits `instr` and ends it (end_branch), or
 // returns false (emitting nothing) when it is not one.
 bool emit_branch(BlockBuilder& builder, std::uint32_t instr);
-// Native loads and stores (vr4300_jit_memory.cpp): LB LBU LH LHU LW SB SH SW, and LWU LD SD
+// Native loads and stores (vr4300_jit_memory.cpp): LB LBU LH LHU LW SB SH SW and COP1's, and LWU LD SD
 // under allow_64bit (is_native_memory). Emits `instr` (the caller ends it, 1 static cycle),
 // or returns false (emitting nothing) when it is not one.
 bool emit_memory(BlockBuilder& builder, std::uint32_t instr);
+// Native COP1 but for its branches, loads and stores (vr4300_jit_fpu.cpp): emits `instr` (the
+// caller ends it, fpu_cycles() static cycles), or returns false (emitting nothing) when it is
+// not one.
+bool emit_fpu(BlockBuilder& builder, std::uint32_t instr);
+
+// A COP1 operation on registers as a function of (instruction, Cop1*): 0 if it is done, else it
+// changed nothing, since it raises an exception. No function (0 cycles) for one it does not cover.
+struct Cop1Native {
+    jit::Helper function = nullptr;
+    std::uint32_t cycles = 0;
+};
+[[nodiscard]] Cop1Native cop1_native(std::uint32_t instr);  // cop1.cpp
 
 }  // namespace ezy::n64

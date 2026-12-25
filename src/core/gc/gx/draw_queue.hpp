@@ -278,6 +278,12 @@ public:
         if (failure_) std::rethrow_exception(failure_);
     }
 
+    // Whether wait() would return at once.
+    [[nodiscard]] bool finished(std::uint64_t number) {
+        std::lock_guard lock(mutex_);
+        return pushed_ - count_ >= number || failure_;
+    }
+
     // Until every raw batch so far has been read from MEM1.
     void wait_loaded() {
         ScopedTimer timer(backend_.profile, &Profile::drain);

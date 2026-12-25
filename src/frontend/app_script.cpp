@@ -66,6 +66,7 @@ struct App::Script {
     std::vector<Step> steps;  // the next one last
     SDL_JoystickID id = 0;
     SDL_Joystick* pad = nullptr;
+    bool motor = false;
     // The wait under way
     bool waiting = false;
     double left = 0, started = 0, last = 0;
@@ -78,6 +79,13 @@ struct App::Script {
         desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
         desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
         desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        desc.userdata = this;
+        desc.Rumble = [](void* self, Uint16 low, Uint16) {
+            auto& script = *static_cast<Script*>(self);
+            if ((low != 0) != script.motor) std::cout << "motor " << (low ? "on" : "off") << std::endl;
+            script.motor = low != 0;
+            return true;
+        };
         id = SDL_AttachVirtualJoystick(&desc);
         pad = id ? SDL_OpenJoystick(id) : nullptr;
         if (!pad) std::cout << "no virtual pad: " << SDL_GetError() << '\n';

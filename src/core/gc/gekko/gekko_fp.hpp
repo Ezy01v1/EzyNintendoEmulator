@@ -20,6 +20,10 @@
 #include <cstdint>
 #include <limits>
 
+#if defined(_M_X64) || defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
+
 #include "gc/gekko/gekko.hpp"
 #include "gc/gekko/gekko_ops.hpp"
 
@@ -68,22 +72,35 @@ void needs_fp(Gekko& cpu, u32 word) {
 class HostRounding {
 public:
     explicit HostRounding(u32 fpscr) : rn_(fpscr & Gekko::kFpscrRn) {
-        if (rn_ != 0) {
-            saved_ = std::fegetround();
-            std::fesetround(kHostMode[rn_]);
-        }
+        if (rn_ != 0) saved_ = swap(kHostMode[rn_]);
     }
     ~HostRounding() {
-        if (rn_ != 0) std::fesetround(saved_);
+        if (rn_ != 0) swap(saved_);
     }
     HostRounding(const HostRounding&) = delete;
     HostRounding& operator=(const HostRounding&) = delete;
 
 private:
     // RN: 0 nearest (ties to even), 1 toward zero, 2 toward +infinity, 3 toward -infinity.
+#if defined(_M_X64) || defined(__x86_64__)
+    // In place: the <cfenv> functions also go through the x87 unit, several times slower.
+    static constexpr unsigned kHostMode[4] = {_MM_ROUND_NEAREST, _MM_ROUND_TOWARD_ZERO, _MM_ROUND_UP, _MM_ROUND_DOWN};
+    static unsigned swap(unsigned mode) {
+        const unsigned csr = _mm_getcsr();
+        _mm_setcsr((csr & ~static_cast<unsigned>(_MM_ROUND_MASK)) | mode);
+        return csr & _MM_ROUND_MASK;
+    }
+    unsigned saved_ = _MM_ROUND_NEAREST;
+#else
     static constexpr int kHostMode[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD};
-    u32 rn_;
+    static int swap(int mode) {
+        const int old = std::fegetround();
+        std::fesetround(mode);
+        return old;
+    }
     int saved_ = FE_TONEAREST;
+#endif
+    u32 rn_;
 };
 
 // A result rounded to single precision (in the current rounding mode), as a double. With

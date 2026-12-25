@@ -86,6 +86,7 @@ private:
         std::uint32_t requirements = 0;
         std::uint32_t physical = 0;
         bool valid = false;
+        bool split = false;  // it ends before the first instruction that needs a unit
     };
     // The start of the arena, which generated code addresses from the context register.
     struct Chain {

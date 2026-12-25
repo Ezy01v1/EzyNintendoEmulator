@@ -33,6 +33,8 @@ public:
     // Game controllers (SDL gamepad layout). Systems without gamepad support ignore them.
     virtual void handle_gamepad_button(SDL_GamepadButton /*button*/, bool /*pressed*/) {}
     virtual void handle_gamepad_axis(SDL_GamepadAxis /*axis*/, std::int16_t /*value*/) {}
+    // The game has the pad's motor on now.
+    [[nodiscard]] virtual bool rumble() const { return false; }
     // Lets go of everything held on the keyboard and the pad (a menu takes the input).
     virtual void release_input() {}
 

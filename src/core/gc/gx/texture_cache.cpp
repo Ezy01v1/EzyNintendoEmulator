@@ -4,6 +4,7 @@
 #include <bit>
 #include <cstring>
 #include <iterator>
+#include <optional>
 
 #include "gc/gx/gx_state.hpp"
 #include "gc/gx/texture_decode.hpp"
@@ -77,8 +78,8 @@ TextureHandle TextureCache::lookup(const State& state, unsigned unit, std::uint6
     }
     const auto mem1 = state.mem1();
     if (address + size > mem1.size()) throw GxError("GX texture is outside MEM1", 0x94);
-    if (resident_ && levels == 1 && palette_size(format) == 0) {
-        if (const auto handle = resident_(address, format, width(image), height(image)); handle.id) return handle;
+    if (resident_ && palette_size(format) == 0) {
+        if (const auto handle = resident_(address, format, width(image), height(image), levels); handle.id) return handle;
     }
     if (before_read_) before_read_(address, size);
     const auto bytes = mem1.subspan(address, size);
@@ -93,25 +94,30 @@ TextureHandle TextureCache::lookup(const State& state, unsigned unit, std::uint6
     }
     // The byte comparison detects changes from every MEM1 writer, including DMA. It is not
     // needed while no page of the texture has been written.
-    // Only a new backend texture needs a content hash.
+    // A texture drawn anew every frame (the shadows of Super Smash Bros. Melee) leaves hundreds of
+    // versions at its address: after a first one that differs, the content hash tells which of the
+    // others is worth comparing. Otherwise only a new backend texture needs it.
+    std::optional<std::uint64_t> content;
     const auto written = writes_.generations && size ? writes_.sum(address, size) : 0;
     const auto [first, last] = by_address_.equal_range(address);
     for (auto it = first; it != last; ++it) {
         const auto entry = it->second;
-        if (entry->key.image == image && entry->key.palette == palette_reg &&
-            entry->key.levels == levels && std::ranges::equal(entry->palette, palette) &&
-            ((epoch && entry->verified_epoch == epoch) || (writes_.generations && entry->written == written) ||
-             std::ranges::equal(entry->bytes, bytes))) {
+        if (entry->key.image != image || entry->key.palette != palette_reg || entry->key.levels != levels ||
+            !std::ranges::equal(entry->palette, palette)) continue;
+        if ((epoch && entry->verified_epoch == epoch) || (writes_.generations && entry->written == written) ||
+            ((!content || entry->key.content == *content) && std::ranges::equal(entry->bytes, bytes))) {
             // TLUT loads can change the palette even within a single display list.
             entry->verified_epoch = epoch;
             entry->written = written;
             entries_.splice(entries_.begin(), entries_, entry);
             return entry->handle;
         }
+        if (!content) content = content_hash(bytes, palette);
     }
+    if (!content) content = content_hash(bytes, palette);
 
     ScopedTimer timer(backend_.profile, &Profile::new_texture);
-    const TextureKey key{address, image, palette_reg, content_hash(bytes, palette), levels};
+    const TextureKey key{address, image, palette_reg, *content, levels};
     auto decoded = decode_texture(format, width(image), height(image), bytes, palette, tlut);
     auto offset = texture_size(format, width(image), height(image));
     for (unsigned level = 1; level < levels; ++level) {

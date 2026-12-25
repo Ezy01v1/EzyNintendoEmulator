@@ -102,8 +102,10 @@ void compare_texels(gx::Backend& b) {
 }
 
 // Draws `texture` one texel per pixel and reads it back.
-std::vector<std::uint32_t> show(gx::Backend& b, gx::TextureHandle texture, int w, int h) {
+std::vector<std::uint32_t> show(gx::Backend& b, gx::TextureHandle texture, int w, int h, unsigned level = 0) {
     gx::DrawState draw;
+    draw.samplers[0].min_lod = draw.samplers[0].max_lod = 16 * level;
+    w >>= level, h >>= level;
     draw.textures[0] = texture;
     draw.pixel.texgens = 1;
     draw.pixel.stage[0].texture = true;
@@ -128,7 +130,7 @@ void compare_textures(gx::Backend& b) {
     using C = EfbCopyFormat;
     using T = TextureFormat;
     const std::vector<std::pair<C, std::vector<T>>> cases{
-        {C::R8_0x1, {T::I8}}, {C::RA4, {T::IA4, T::I8}}, {C::RA8, {T::IA8, T::RGB565}},
+        {C::R4, {T::I4}}, {C::R8_0x1, {T::I8}}, {C::RA4, {T::IA4, T::I8}}, {C::RA8, {T::IA8, T::RGB565}},
         {C::RGB565, {T::RGB565, T::RGB5A3}}, {C::RGB5A3, {T::RGB5A3, T::IA8}}, {C::RGBA8, {T::RGBA8}}, {C::A8, {T::I8}},
         {C::R8, {T::I8, T::IA4}}, {C::G8, {T::I8}}, {C::B8, {T::I8}}, {C::RG8, {T::IA8, T::RGB5A3}}, {C::GB8, {T::IA8}}};
     unsigned seed = 100;
@@ -141,7 +143,7 @@ void compare_textures(gx::Backend& b) {
             const gx::Rect src{33, 40, 64, 48};
             const auto texels = cpu_texels(b, copy, src);
             std::vector<std::uint8_t> bytes(gx::texture_size(texture, 64, 48));
-            gx::encode_efb_copy(format, texels, 64, 48, bytes, 0, static_cast<std::uint32_t>(bytes.size() / 12));
+            gx::encode_efb_copy(format, texels, 64, 48, bytes, 0, static_cast<std::uint32_t>(bytes.size() / (texture == T::I4 ? 6 : 12)));
             const auto decoded = gx::decode_texture(texture, 61, 47, bytes);
             const auto ticket = b.begin_texture_copy(copy, src);
             const auto gpu = b.copy_texture(ticket, format, texture, 61, 47);
@@ -355,8 +357,12 @@ TEST_CASE("the shared pages at the edges of a deferred copy") {
         static_cast<volatile std::uint8_t&>(p.b[0x20050]) = 0x11;
         CHECK(p.n().faults == 0);
     }
-    SUBCASE("written at the second end of field, once") {
-        p.deferred.end_field();
+    const auto end_fields = [&](int n) {
+        for (; n > 0; --n) p.deferred.end_field();
+    };
+    constexpr int kFields = gx::DeferredCopies::kEdgeFields;
+    SUBCASE("written after a few fields, once") {
+        end_fields(kFields - 1);
         CHECK(first == 0xAA);
         p.deferred.end_field();
         CHECK(first == p.a[0x20060]);
@@ -375,8 +381,7 @@ TEST_CASE("the shared pages at the edges of a deferred copy") {
         SUBCASE("a resolve") {}
         SUBCASE("a field end") { p.deferred.end_field(); }
         p.a[0x20060] = 0x3D, first = 0x3D;
-        p.deferred.end_field();
-        p.deferred.end_field();
+        end_fields(kFields);
     }
     SUBCASE("and a later copy replaces them") {
         p.a[0x20060] = 0x3D, first = 0x3D;
@@ -386,8 +391,7 @@ TEST_CASE("the shared pages at the edges of a deferred copy") {
         p.copy(0x20040 - 0x40, {4, 4, 2, 2}, 64, 12u << 3);
         p.fill(5);
         p.copy(0x20060, {204, 164, 200, 120}, 1600, kRgb565);
-        p.deferred.end_field();
-        p.deferred.end_field();
+        end_fields(kFields);
         CHECK(first == p.a[0x20060]);
     }
     p.deferred.resolve_all();
@@ -422,6 +426,30 @@ TEST_CASE("replaced, neighbouring and overlapping deferred copies") {
         p.copy(0x24000, {16, 16, 64, 64}, 1024, kRgb565);
         CHECK(p.n().resolved == 1);
     }
+    SUBCASE("a picture replaced piece by piece, some of it read in between") {
+        for (unsigned i = 0; i < 12; ++i) {
+            // The pages at both ends hold data of the guest too.
+            constexpr std::uint32_t kAt = 0x20720, kStride = 2048, kRgb5a3 = 10u << 3;
+            p.copy(kAt, {0, 0, 256, 224}, kStride, kRgb5a3);
+            p.fill(80 + 2 * i);
+            const std::array<gx::Rect, 4> parts{{{0, 0, 128, 128}, {128, 0, 128, 128}, {0, 128, 128, 96}, {128, 128, 128, 96}}};
+            for (unsigned part = 0; part < 4; ++part) {
+                const auto& r = parts[(part + i) % 4];
+                const auto at = kAt + static_cast<std::uint32_t>(r.y / 4 * 2048 + r.x * 8);
+                p.copy(at, r, kStride, kRgb5a3);
+                if (i % 3 == 1 && part == i / 3) {  // the guest reads a byte, or writes one
+                    const auto byte = kAt + 0x3000 * (i + 1) + 5;
+                    CHECK(static_cast<volatile std::uint8_t&>(p.b[byte]) == p.a[byte]);
+                }
+                if (i % 3 == 2 && part == i / 3) {
+                    // At an edge, which is not protected: its own data beside the copy.
+                    for (auto* ram : {&p.a, &p.b}) (*ram)[kAt - 3] = static_cast<std::uint8_t>(i), (*ram)[kAt + kStride * 56 + 9] = static_cast<std::uint8_t>(i);
+                }
+            }
+            if (i % 3 == 0) CHECK(p.n().dropped >= 1 + i / 3);
+            p.fill(81 + 2 * i);
+        }
+    }
     SUBCASE("interleaved rows") {
         p.copy(0x20000, {0, 0, 640, 200}, 2560, kXfb);
         p.fill(31);
@@ -442,7 +470,9 @@ TEST_CASE("the texture cache draws from a deferred copy without MEM1") {
     Pair p;
     gx::TextureCache sync(*p.sync), async(*p.async);
     async.set_before_read([&](std::uint32_t at, std::size_t n) { p.deferred.prepare_access(at, n); });
-    async.set_resident([&](std::uint32_t at, TextureFormat f, int w, int h) { return p.deferred.texture(at, f, w, h); });
+    async.set_resident([&](std::uint32_t at, TextureFormat f, int w, int h, unsigned levels) {
+        return p.deferred.texture(at, f, w, h, levels);
+    });
     p.bp(0x88, 4u << 20 | 199u | 119u << 10);  // 200x120 RGB565
     p.bp(0x94, 0x20000 >> 5);
     for (unsigned i = 0; i < 3; ++i) {
@@ -461,6 +491,72 @@ TEST_CASE("the texture cache draws from a deferred copy without MEM1") {
     CHECK((show(*p.async, before, 200, 120) == old));
     CHECK((show(*p.sync, sync.get(p.sa, 0), 200, 120) == show(*p.async, async.get(p.sb, 0), 200, 120)));
     CHECK(p.n().gpu_textures == 4);
+    p.deferred.resolve_all();
+    CHECK((p.a == p.b));
+}
+
+// Spider-Man 2 copies the screen in four parts to one texture, and an environment map with its
+// smaller levels.
+TEST_CASE("the texture cache draws from several deferred copies without MEM1") {
+    if (!gx::DeferredCopies::available()) return;
+    Pair p;
+    gx::TextureCache sync(*p.sync), async(*p.async);
+    async.set_before_read([&](std::uint32_t at, std::size_t n) { p.deferred.prepare_access(at, n); });
+    async.set_resident([&](std::uint32_t at, TextureFormat f, int w, int h, unsigned levels) {
+        return p.deferred.texture(at, f, w, h, levels);
+    });
+    const auto same = [&](int w, int h, unsigned level = 0) {
+        return show(*p.sync, sync.get(p.sa, 0), w, h, level) == show(*p.async, async.get(p.sb, 0), w, h, level);
+    };
+    SUBCASE("a picture in four parts") {
+        p.bp(0x88, 5u << 20 | 254u | 221u << 10);  // 255x222 RGB5A3, in tiles 256x224
+        p.bp(0x94, 0x20000 >> 5);
+        constexpr std::uint32_t kStride = 2048, kRgb5a3 = 10u << 3;
+        const auto parts = [&](bool all) {
+            p.copy(0x20000, {0, 0, 128, 128}, kStride, kRgb5a3);
+            p.copy(0x20000 + 1024, {128, 0, 128, 128}, kStride, kRgb5a3);
+            p.copy(0x20000 + 32 * kStride, {0, 128, 128, 96}, kStride, kRgb5a3);
+            if (all) p.copy(0x20000 + 32 * kStride + 1024, {128, 128, 128, 96}, kStride, kRgb5a3);
+        };
+        for (unsigned i = 0; i < 3; ++i) {
+            parts(true);
+            CHECK(same(255, 222));
+            CHECK(same(255, 222));
+            CHECK(p.n().resolved == 0);
+            CHECK(p.n().gpu_textures == 2 * (i + 1));
+            p.fill(50 + i);
+        }
+        // With one part changed by the guest it is MEM1's again.
+        p.a[0x20000 + 1024 + 40 * kStride] ^= 0xFF, p.b[0x20000 + 1024 + 40 * kStride] ^= 0xFF;
+        CHECK(p.n().resolved > 0);
+        CHECK(same(255, 222));
+        CHECK(p.n().gpu_textures == 6);
+        // Nor with one missing.
+        p.deferred.resolve_all();
+        p.fill(60);
+        parts(false);
+        CHECK(same(255, 222));
+        CHECK(p.n().gpu_textures == 6);
+    }
+    SUBCASE("the levels of a mipmap") {
+        p.bp(0x80, 1u << 5 | 1u << 4);              // nearest level
+        p.bp(0x84, 64u << 8);                        // LOD 0 to 4
+        p.bp(0x88, 4u << 20 | 127u | 127u << 10);  // 128x128 RGB565
+        p.bp(0x94, 0x20000 >> 5);
+        for (unsigned i = 0; i < 2; ++i) {
+            std::uint32_t at = 0x20000;
+            for (int size = 128, y = 0; size >= 8; y += size, size /= 2) {
+                p.copy(at, {8, y, size, size}, static_cast<std::uint32_t>(size) * 8, kRgb565);
+                at += static_cast<std::uint32_t>(size * size) * 2;
+            }
+            for (unsigned level = 0; level < 5; ++level) {
+                CAPTURE(level);
+                CHECK(same(128, 128, level));
+            }
+            CHECK(p.n().gpu_textures == 5 * (i + 1));  // (the small levels reach MEM1 in passing)
+            p.fill(70 + i);
+        }
+    }
     p.deferred.resolve_all();
     CHECK((p.a == p.b));
 }

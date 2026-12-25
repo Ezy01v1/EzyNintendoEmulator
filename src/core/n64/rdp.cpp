@@ -284,8 +284,9 @@ void RdpRasterizer::draw_flat_rectangle(std::uint64_t word, std::span<std::uint8
                 coverage += covers_x(sample + 2);
             }
             if (coverage == 0) continue;
-            if (use_depth && !depth_test(x, y, z, dz, coverage, rdram)) continue;
-            if (write_opaque_pixel(x, y, color, Rgba{}, coverage, rdram) && use_depth) write_depth(x, y, z, dz, rdram);
+            bool same_surface = true;
+            if (use_depth && !depth_test(x, y, z, dz, coverage, same_surface, rdram)) continue;
+            if (write_opaque_pixel(x, y, color, Rgba{}, coverage, same_surface, rdram) && use_depth) write_depth(x, y, z, dz, rdram);
         }
     }
 }
@@ -312,7 +313,7 @@ bool RdpRasterizer::try_constant_rectangle(unsigned left, unsigned top, unsigned
         const auto count = std::min<std::size_t>((right - left) >> 2, (rdram.size() - address) / bytes);
         if (count == 0) continue;
         if (!ready) {
-            if (!write_opaque_pixel(left >> 2, y, color, Rgba{}, 8, rdram)) return true;
+            if (!write_opaque_pixel(left >> 2, y, color, Rgba{}, 8, true, rdram)) return true;
             std::copy_n(rdram.begin() + static_cast<std::ptrdiff_t>(address), bytes, pattern.begin());
             pattern_hidden = hidden_bits(address);  // RGBA5551's two low coverage bits
             ready = true;
@@ -410,6 +411,15 @@ void RdpRasterizer::draw_triangle(std::span<std::uint8_t> rdram) const {
     const unsigned pixel_dz = (solid_.modes & (1U << 2)) ? highest_power_of_two(prim_depth_ & 0xFFFF)
                                                          : triangle_dz(z.dx, z.dy);
     const bool late = (major.step < 0) == major_left;
+    CombinerSetup combiner = combiner_setup();
+    std::array<Sampler, 8> samplers;
+    if (sample) {
+        for (unsigned level = 0; level <= std::min(lod ? last_tile : 1, 7U); ++level) {
+            const unsigned tile = (base_tile + level) & 7;
+            samplers[tile] = sampler(texture_.tiles[tile]);
+        }
+    }
+    const bool want_next = sample && combiner.next_texel0;
     for (int y = top >> 2; 4 * y < bottom; ++y) {
         if (!field_matches(static_cast<unsigned>(y))) continue;
         reseed_noise(static_cast<std::uint32_t>(y));
@@ -453,15 +463,29 @@ void RdpRasterizer::draw_triangle(std::span<std::uint8_t> rdram) const {
             for (unsigned i = 0; i < shade.size(); ++i) start_shade[i] = shade[i].scanline_start(lines, x_fraction, late);
             start_z = z.scanline_start(lines, x_fraction, late);
         }
+        // Between these every sample of a pixel is covered (at 0, 2, 4 and 6 eighths of it).
+        int full_left = samples[0].left, full_right = samples[0].right;
+        for (const auto& span : samples) full_left = std::max(full_left, span.left), full_right = std::min(full_right, span.right);
+        struct Texel {  // the last one read ahead
+            int at = 0, u = 0, v = 0, fraction = 0;
+            unsigned second = 0;
+            Rgba color{};
+            bool valid = false;
+        } ahead;
         for (int x = left >> 3; x <= (right >> 3); ++x) {
             if (!antialias && !samples[0].covers(x * 8)) continue;
             unsigned coverage = 0;
-            for (unsigned row = 0; row < samples.size(); ++row) {
-                const int sample = x * 8 + static_cast<int>(row & 1) * 2;
-                coverage += samples[row].covers(sample);
-                coverage += samples[row].covers(sample + 4);
+            if (x * 8 >= full_left && x * 8 + 6 < full_right) {
+                coverage = 8;
+            } else {
+                for (unsigned row = 0; row < samples.size(); ++row) {
+                    const int sample = x * 8 + static_cast<int>(row & 1) * 2;
+                    coverage += samples[row].covers(sample);
+                    coverage += samples[row].covers(sample + 4);
+                }
             }
             std::uint32_t pixel_z = 0;
+            bool same_surface = true;
             if (coverage != 0 && use_depth) {
                 if (solid_.modes & (1U << 2)) {
                     pixel_z = ((prim_depth_ >> 16) & 0x7FFF) << 3;
@@ -469,7 +493,7 @@ void RdpRasterizer::draw_triangle(std::span<std::uint8_t> rdram) const {
                     // The first covered subsample: topmost row, then leftmost of its two
                     // samples (even rows sit at quarter-pixel columns 0 and 2, odd rows at 1 and 3).
                     int offset_x = 0, offset_y = 0;
-                    for (unsigned row = 0; row < samples.size(); ++row) {
+                    for (unsigned row = 0; coverage != 8 && row < samples.size(); ++row) {
                         const int odd = static_cast<int>(row & 1);
                         const int sample = x * 8 + odd * 2;
                         if (samples[row].covers(sample)) {
@@ -484,7 +508,8 @@ void RdpRasterizer::draw_triangle(std::span<std::uint8_t> rdram) const {
                     pixel_z = correct_depth(start_z + std::int64_t{z.dx} * (x - texture_x), coverage, offset_x,
                                             offset_y, z.dx, z.dy);
                 }
-                if (!depth_test(static_cast<unsigned>(x), static_cast<unsigned>(y), pixel_z, pixel_dz, coverage, rdram)) {
+                if (!depth_test(static_cast<unsigned>(x), static_cast<unsigned>(y), pixel_z, pixel_dz, coverage, same_surface,
+                                rdram)) {
                     continue;
                 }
             }
@@ -499,8 +524,8 @@ void RdpRasterizer::draw_triangle(std::span<std::uint8_t> rdram) const {
                         return perspective ? project_texture_coordinates(sample_s, sample_t, w.sample(w_start, at))
                                            : std::array{sample_s, sample_t};
                     };
-                    // Samples one pixel's texels; returns its LOD fraction.
-                    const auto sample_pixel = [&](int at, Rgba& out0, Rgba* out1) {
+                    // One pixel's TEXEL0, its LOD fraction and where its TEXEL1 is.
+                    const auto sample_pixel = [&](int at) {
                         const auto [u, v] = coordinates(start_s, start_t, start_w, at);
                         unsigned first = base_tile, second = base_tile + 1;
                         int fraction = 0;
@@ -515,22 +540,26 @@ void RdpRasterizer::draw_triangle(std::span<std::uint8_t> rdram) const {
                             second = base_tile + level.second;
                             fraction = level.fraction;
                         }
-                        if (texels & 1) out0 = sample_texel(texture_.tiles[first & 7], u, v);
-                        if (out1 && (texels & 2)) *out1 = sample_texel(texture_.tiles[second & 7], u, v);
-                        return fraction;
+                        return Texel{at, u, v, fraction, second & 7,
+                                     (texels & 1) ? this->sample(samplers[first & 7], u, v) : Rgba{}, true};
                     };
-                    lod_fraction = sample_pixel(dx, texel0, &texel1);
+                    const Texel here = ahead.valid && ahead.at == dx ? ahead : sample_pixel(dx);
+                    texel0 = here.color;
+                    lod_fraction = here.fraction;
+                    if (texels & 2) texel1 = this->sample(samplers[here.second], here.u, here.v);
                     // Two-cycle mode pipelines texels: cycle 1's TEXEL1 is the next pixel's TEXEL0.
-                    if (cycle_type_ == 1) sample_pixel(dx + 1, next_texel0, nullptr);
+                    if (want_next) {
+                        ahead = sample_pixel(dx + 1);
+                        next_texel0 = ahead.color;
+                    }
                 }
                 if (shaded) {
                     for (unsigned i = 0; i < shade.size(); ++i) shade_color[i] = clamp_shade(start_shade[i], shade[i], dx);
                 }
                 // Z is only updated for pixels the blender actually writes (alpha compare can drop them).
                 if (write_opaque_pixel(static_cast<unsigned>(x), static_cast<unsigned>(y),
-                                       combine(texel0, texel1, shade_color, lod_fraction, &next_texel0),
-                                       shade_color, coverage,
-                                       rdram) &&
+                                       combine(combiner, texel0, texel1, shade_color, lod_fraction, next_texel0),
+                                       shade_color, coverage, same_surface, rdram) &&
                     use_depth) {
                     write_depth(static_cast<unsigned>(x), static_cast<unsigned>(y), pixel_z, pixel_dz, rdram);
                 }
@@ -774,7 +803,7 @@ unsigned RdpRasterizer::memory_coverage(unsigned x, unsigned y, std::span<const 
 }
 
 bool RdpRasterizer::depth_test(unsigned x, unsigned y, std::uint32_t z, unsigned dz, unsigned& coverage,
-                     std::span<std::uint8_t> rdram) const {
+                               bool& same_surface, std::span<std::uint8_t> rdram) const {
     const std::size_t address = (mask_address_ & ~1U) + (static_cast<std::size_t>(y) * color_width_ + x) * 2;
     if (address + 2 > rdram.size()) return false;
     if (!(solid_.modes & (1U << 4))) return true;
@@ -784,11 +813,12 @@ bool RdpRasterizer::depth_test(unsigned x, unsigned y, std::uint32_t z, unsigned
     EZY_RDP_COUNT(depth_mode, mode);
     const bool in_front = z < memory_z;
     const bool max = memory_z == 0x3FFFF;
-    // Transparent Z never uses DZ. Full opaque pixels also only compare Z, so avoid
-    // looking up hidden DZ bits and calculating a tolerance that cannot affect them.
-    if (mode == 2) return in_front || max;
+    // Transparent Z never uses DZ, and full opaque pixels also only compare Z. Neither does the
+    // blender ask whether the surface is the same for a full pixel, with force blend or without
+    // antialiasing: avoid looking up hidden DZ bits and a tolerance that cannot affect them.
     const bool overflow = ((coverage + memory_coverage(x, y, rdram)) & 8) != 0;
-    if (mode == 0 && (overflow || max)) return in_front || max;
+    const bool blends = overflow || (solid_.modes & (1U << 14)) != 0 || !(solid_.modes & (1U << 3));
+    if (blends && (mode == 2 || (mode == 0 && (overflow || max)))) return in_front || max;
     // The DZ code's low two bits live in the RDRAM hidden bits of the same halfword.
     const unsigned memory_dz_code = ((stored & 3) << 2) | hidden_bits(address);
     unsigned memory_dz = 1U << memory_dz_code;
@@ -803,11 +833,11 @@ bool RdpRasterizer::depth_test(unsigned x, unsigned y, std::uint32_t z, unsigned
     const std::int64_t pixel = z, memory = memory_z;
     const bool farther = coplanar || pixel + range >= memory;
     const bool nearer = coplanar || pixel - range <= memory;
+    same_surface = farther;
     switch (mode) {
         case 1:  // interpenetrating
             // Where a full pixel pierces the stored surface within the DZ range, coverage is
             // scaled by how far in front it is, so intersecting surfaces antialias their seam.
-            // TODO: the blender shift for the non-piercing case.
             if (in_front && farther && overflow) {
                 const unsigned depth_coverage = static_cast<unsigned>(((memory >> range_shift) - (pixel >> range_shift)) & 15);
                 coverage = ((depth_coverage * coverage) >> 3) & 15;
@@ -840,7 +870,7 @@ void RdpRasterizer::write_depth(unsigned x, unsigned y, std::uint32_t z, unsigne
 }
 
 bool RdpRasterizer::write_opaque_pixel(unsigned x, unsigned y, const Rgba& combined, const Rgba& shade, unsigned coverage,
-                             std::span<std::uint8_t> rdram) const {
+                                       bool same_surface, std::span<std::uint8_t> rdram) const {
     EZY_RDP_COUNT(pixel_cycle, cycle_type_);
     EZY_RDP_COUNT(pixel_size, pixel_size_);
     EZY_RDP_COUNT(pixel_exit, 0);
@@ -852,12 +882,14 @@ bool RdpRasterizer::write_opaque_pixel(unsigned x, unsigned y, const Rgba& combi
     if (address + bytes > rdram.size()) return false;
 
     // Coverage times alpha scales the 0-8 coverage count by the combined alpha; alpha
-    // coverage select then replaces the pixel alpha with the (scaled) coverage.
+    // coverage select then replaces the pixel alpha with the (scaled) coverage. An alpha of 255
+    // is a whole 256 here, so that an opaque pixel keeps its coverage and the two sides of an
+    // edge still add up to a full pixel (angrylion's combiner_1cycle).
     unsigned alpha = combined[3];
-    const unsigned scaled = alpha * coverage + 4;
-    if (solid_.modes & (1U << 12)) coverage = (scaled >> 8) & 15;
+    const unsigned scaled = ((alpha == 255 ? 256 : alpha) * coverage + 4) >> 3;  // 256 for a full pixel
+    if (solid_.modes & (1U << 12)) coverage = (scaled >> 5) & 15;
     if (solid_.modes & (1U << 13)) {
-        alpha = (solid_.modes & (1U << 12)) ? std::min(255U, scaled >> 5) : std::min(255U, coverage << 5);
+        alpha = std::min(255U, (solid_.modes & (1U << 12)) ? scaled : coverage << 5);
     }
     // Alpha compare drops pixels whose alpha is below the blend color alpha.
     // With dither alpha the threshold is random instead of the blend color alpha.
@@ -892,13 +924,15 @@ bool RdpRasterizer::write_opaque_pixel(unsigned x, unsigned y, const Rgba& combi
 
     // Each blender cycle computes (P * A + M * B) / (A + B). One cycle uses cycle 0's
     // selectors. Two-cycle mode always blends cycle 0 without dividing and feeds the
-    // result to cycle 1 as its pixel input. In the final cycle, without force blend,
-    // only pixels whose coverage does not overflow memory coverage (edges) are blended.
+    // result to cycle 1 as its pixel input. In the final cycle, without force blend, only
+    // the edges inside a surface are blended: with antialiasing, a coverage that does not
+    // overflow the memory's, and a depth not clearly in front of it.
     const bool overflow = coverage + memory_coverage >= 8;
     // Color on coverage: a pixel that does not fill up the memory coverage (the edge between two
     // translucent triangles) only adds its coverage and leaves the memory input's color.
     const bool keep_memory = (solid_.modes & (1U << 7)) != 0 && !overflow;
     const bool force_blend = (solid_.modes & (1U << 14)) != 0;
+    const bool blend_enabled = force_blend || (!overflow && (solid_.modes & (1U << 3)) != 0 && same_surface);
     const auto constant = [](std::uint32_t rgba) {
         return std::array<unsigned, 3>{rgba >> 24, (rgba >> 16) & 255, (rgba >> 8) & 255};
     };
@@ -914,10 +948,10 @@ bool RdpRasterizer::write_opaque_pixel(unsigned x, unsigned y, const Rgba& combi
         };
         const auto first = input(p_shift);
         if (final) {
-            EZY_RDP_COUNT(blend_bypass, !force_blend && overflow);
+            EZY_RDP_COUNT(blend_bypass, !blend_enabled);
             EZY_RDP_COUNT(final_blend_source, (solid_.modes >> p_shift) & 3);
         }
-        if (final && !force_blend && overflow) return first;
+        if (final && !blend_enabled) return first;
         const unsigned factor = [&] {
             switch ((solid_.modes >> a_shift) & 3) {
                 case 0: return alpha;
@@ -965,12 +999,12 @@ bool RdpRasterizer::write_opaque_pixel(unsigned x, unsigned y, const Rgba& combi
         b = dither_channel(b, threshold);
     }
 
-    // Coverage destination: clamp, wrap, zap or save. An overflowing pixel that replaces
-    // memory keeps its own coverage, stored as count - 1.
+    // Coverage destination: clamp, wrap, zap or save. A pixel that replaces the memory's keeps
+    // its own coverage, stored as count - 1.
     const unsigned sum = coverage + memory_coverage;
     const unsigned stored = [&] {
         switch ((solid_.modes >> 8) & 3) {
-            case 0: return overflow ? (force_blend ? 7U : coverage - 1) : sum;
+            case 0: return !blend_enabled ? coverage - 1 : std::min(sum, 7U);
             case 1: return sum & 7;
             case 2: return 7U;
             default: return memory_coverage;

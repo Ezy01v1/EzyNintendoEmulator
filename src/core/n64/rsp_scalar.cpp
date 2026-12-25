@@ -13,6 +13,47 @@ namespace {
 bool stalls(std::uint32_t word) { return (word & 0xFFE0FFFF) == 0x40003800; }
 constexpr std::uint64_t kStalledCycles = 6;
 
+// What an instruction left to the interpreter does to a loop that waits for something.
+// MFC0 of a register that only an event, the CPU or the RSP's own MTC0 changes:
+// SP_STATUS, SP_DMA_FULL, SP_DMA_BUSY, DPC_START, DPC_END, DPC_CURRENT, DPC_STATUS.
+bool polls(std::uint32_t word) {
+    if ((word & 0xFFE007FF) != 0x40000000) return false;
+    const unsigned rd = (word >> 11) & 31;
+    return (rd >= 4 && rd <= 6) || (rd >= 8 && rd <= 11);
+}
+
+// It changes nothing but general registers and the PC, and always in the same way.
+bool repeatable(std::uint32_t word) {
+    const unsigned op = word >> 26;
+    if (op == 0) return (word & 63) != 0x0D;  // not BREAK
+    return op < 0x10 || (op >= 0x20 && op <= 0x27) || polls(word);
+}
+
+// Finds a loop that waits: the RSP is again as it was, having only done repeatable things. Until
+// something outside it happens it will go round in the same time. Compares with one earlier
+// visit, kept for 1, 2, 4... visits (Brent's algorithm), so that loops of any length are found.
+struct WaitLoop {
+    std::array<std::uint32_t, 32> gpr{};
+    std::uint32_t pc = 0, next_pc = 0;
+    bool short_step = false;
+    std::uint64_t when = 0;
+    unsigned visits = 0, limit = 0;  // limit 0: nothing kept
+
+    void forget() { limit = 0; }
+    // The time the loop takes, or 0.
+    std::uint64_t visit(const std::array<std::uint32_t, 32>& now_gpr, std::uint32_t now_pc, std::uint32_t now_next_pc,
+                        bool now_short_step, std::uint64_t now) {
+        if (limit != 0 && pc == now_pc && next_pc == now_next_pc && short_step == now_short_step && gpr == now_gpr) {
+            return now - when;
+        }
+        if (limit == 0 || ++visits == limit) {
+            gpr = now_gpr, pc = now_pc, next_pc = now_next_pc, short_step = now_short_step, when = now;
+            visits = 0, limit = limit == 0 ? 1 : limit * 2;
+        }
+        return 0;
+    }
+};
+
 }  // namespace
 
 void RspRegs::step(Mi& mi, Rdp& rdp, Scheduler& scheduler, std::uint64_t when) {
@@ -43,32 +84,49 @@ void RspRegs::step(Mi& mi, Rdp& rdp, Scheduler& scheduler, std::uint64_t when) {
 // stop_on_line, returning that step's time.
 std::optional<std::uint64_t> RspRegs::run(Mi& mi, Rdp& rdp, Scheduler& scheduler, std::uint64_t when,
                                           bool stop_on_line) {
+    WaitLoop loop;
     for (;;) {
         if (sp_status_ & kHalt) return std::nullopt;
-        if (jit_active() && !(sp_status_ & kSingleStep) &&
-            next_pc_ == ((sp_pc_ + 4) & kPcMask) && when < scheduler.others_bound()) {
+#if EZY_N64_RSP_JIT
+        // A block runs if all of its steps would: the last one is due and before every other event.
+        if (jit_active() && !(sp_status_ & kSingleStep) && !(stop_on_line && mi.line()) &&
+            next_pc_ == ((sp_pc_ + 4) & kPcMask)) {
             if (jit_generation_ != imem_generation_) {
                 jit_->invalidate();
                 jit_generation_ = imem_generation_;
             }
-            const auto limit = std::min(scheduler.now() + 1, scheduler.others_bound());
-            RspJitView view{gpr_.data(),mem_.data(),&sp_pc_,&next_pc_,&short_step_,this,&RspRegs::jit_vector,
-                           vector_.registers_.data()};
-            RspJitRun native{when,limit,stop_on_line && mi.line() ? 1U : ~std::uint32_t{0},0};
-            jit_->run(view,std::span(mem_).subspan<0x1000,0x1000>(),native);
-            if (native.retired != 0) {
-                if (stop_on_line && mi.line()) {
-                    scheduler.schedule(EventType::RspStep,native.when);
-                    return when; // MI was already set at entry; exactly one retired.
-                }
-                if (native.when > scheduler.now() || native.when >= scheduler.others_bound()) {
-                    scheduler.schedule(EventType::RspStep,native.when);
+            const std::uint64_t limit = std::min(scheduler.now() + 1, scheduler.others_bound());
+            // Steps take two and one cycles in turn. No block changes the limit, IMEM or the status.
+            bool short_step = short_step_;
+            const auto cycles = [&short_step](std::uint32_t steps) {
+                return std::uint64_t{steps / 2} * 3 + ((steps & 1) ? (short_step ? 1 : 2) : 0);
+            };
+            const auto imem = std::span<const std::uint8_t, 0x2000>(mem_).subspan<0x1000, 0x1000>();
+            std::uint32_t at = sp_pc_, instructions = 0;
+            bool repeatable = true;
+            for (;;) {
+                const RspJit::Block& block = jit_->find(at, imem);
+                if (!block.function || when + cycles(block.instructions - 1) >= limit) break;
+                at = block.function(gpr_.data(), mem_.data(), &vector_) & kPcMask;
+                when += cycles(block.instructions);
+                short_step ^= (block.instructions & 1) != 0;
+                instructions += block.instructions;
+                repeatable &= block.repeatable;
+                if (when >= limit) break;
+            }
+            if (instructions != 0) {
+                sp_pc_ = at;
+                next_pc_ = (at + 4) & kPcMask;
+                short_step_ = short_step;
+                jit_->ran(instructions);
+                if (!repeatable) loop.forget();
+                if (when >= limit) {
+                    scheduler.schedule(EventType::RspStep, when);
                     return std::nullopt;
                 }
-                when = native.when;
-                continue;
             }
         }
+#endif
         if (jit_) jit_->record_fallback();
         const std::uint32_t pc = sp_pc_ & kPcMask;
         const std::uint8_t* imem = mem_.data() + 0x1000 + pc;
@@ -79,6 +137,21 @@ std::optional<std::uint64_t> RspRegs::run(Mi& mi, Rdp& rdp, Scheduler& scheduler
             if (skip_dma_wait(word, pc, when, limit) && when >= limit) {
                 scheduler.schedule(EventType::RspStep, when);
                 return std::nullopt;
+            }
+        }
+        // Any other wait, such as for room in the RDP's list (Donkey Kong 64): jumps over the
+        // rounds that end before anything else happens.
+        if (!repeatable(word)) {
+            loop.forget();
+        } else if (polls(word) && !(sp_status_ & kSingleStep) && !(stop_on_line && mi.line())) {
+            if (const std::uint64_t round = loop.visit(gpr_, sp_pc_, next_pc_, short_step_, when)) {
+                const std::uint64_t limit = std::min(scheduler.now() + 1, scheduler.others_bound());
+                if (when < limit) {
+                    const std::uint64_t rounds = (limit - 1 - when) / round;
+                    when += rounds * round;
+                    skipped_wait_rounds_ += rounds;
+                }
+                loop.forget();
             }
         }
         sp_pc_ = next_pc_ & kPcMask;

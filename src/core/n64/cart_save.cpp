@@ -61,6 +61,12 @@ SaveType detect_save_type(const Cartridge& cart) {
     return SaveType::Unknown;
 }
 
+bool wants_controller_pak(const Cartridge& cart) {
+    const std::string id(reinterpret_cast<const char*>(&cart.rom()[0x3B]), 3);
+    // Mario Kart 64 (its ghosts) and Wave Race 64 came out before the Rumble Pak.
+    return detect_save_type(cart) == SaveType::Unknown || id == "NKT" || id == "NWR";
+}
+
 std::string_view save_type_name(SaveType type) {
     switch (type) {
         case SaveType::Unknown: return "unknown";

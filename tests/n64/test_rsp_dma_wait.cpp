@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <vector>
@@ -42,6 +43,9 @@ struct World {
                     else rsp.step(mi, rdp, scheduler, due->when);
                     break;
                 case EventType::SpDma: rsp.finish_dma_row(scheduler, rdram, due->when); break;
+                case EventType::RdpWord:
+                    rdp.step(mi, scheduler, rdram, rsp.dmem(), due->when);
+                    break;
                 case EventType::ViLine: scheduler.schedule(EventType::ViLine, due->when + vi_period); break;
                 default: break;
             }
@@ -100,6 +104,60 @@ TEST_CASE("RSP run skips DMA wait loops with the same state and timing as steppi
                 CHECK(reference.rsp.halted());
                 CHECK(reference.rsp.skipped_dma_wait_iterations() == 0);
                 if (bound_step >= 64 && vi_period >= 37) CHECK(skipping.rsp.skipped_dma_wait_iterations() > 0);
+            }
+        }
+    }
+}
+
+// Donkey Kong 64 waits for room in the RDP's list: MFC0 of DPC_CURRENT, then a few instructions.
+TEST_CASE("RSP run skips any wait that repeats itself, with the same state and timing as stepping") {
+    // The RDP reads 0x200 bytes of zeros (no operation) from RDRAM 0x1000 on.
+    const std::vector<std::uint32_t> start{
+        mips::addiu(1, 0, 0x1000), mips::addiu(2, 0, 0x1200), mips::addiu(5, 0, 0x1180),
+        mips::mtc0(1, 8), mips::mtc0(2, 9),
+    };
+    const std::vector<std::uint32_t> tail{mips::mfc0(6, 11), mips::addiu(4, 0, 1), mips::r(0, 0, 0, 0, 0, 13)};
+    const std::vector<std::vector<std::uint32_t>> loops{
+        // An odd number of steps, so the two rhythms of the steps alternate.
+        {mips::mfc0(3, 10), mips::special(3, 5, 7, 0, 0x2B), mips::addiu(8, 7, 3), mips::bne(7, 0, -4), mips::nop()},
+        // Two reads, one in the delay slot of the branch.
+        {mips::mfc0(3, 10), mips::special(3, 5, 7, 0, 0x2B), mips::bne(7, 0, -3), mips::mfc0(9, 11)},
+        // It counts its rounds, so none may be skipped.
+        {mips::mfc0(3, 10), mips::special(3, 5, 7, 0, 0x2B), mips::addiu(8, 8, 1), mips::bne(7, 0, -4), mips::nop()},
+        // It counts them in memory.
+        {mips::mfc0(3, 10), mips::lw(8, 0, 0x40), mips::addiu(8, 8, 1), mips::sw(8, 0, 0x40),
+         mips::special(3, 5, 7, 0, 0x2B), mips::addiu(8, 0, 0), mips::bne(7, 0, -7), mips::nop()},
+    };
+    for (std::size_t which = 0; which < loops.size(); ++which) {
+        for (const RspMode mode : {RspMode::Interpreter, RspMode::Jit}) {
+            for (std::uint64_t bound_step : {1ULL, 7ULL, 64ULL, 1000ULL}) {
+                for (std::uint64_t vi_period : {13ULL, 41ULL, 100000ULL}) {
+                    CAPTURE(which);
+                    CAPTURE(bound_step);
+                    CAPTURE(vi_period);
+                    auto words = start;
+                    words.insert(words.end(), loops[which].begin(), loops[which].end());
+                    words.insert(words.end(), tail.begin(), tail.end());
+                    World reference, skipping{RspRegs{mode}};
+                    for (World* world : {&reference, &skipping}) {
+                        world->rdp.set_burst(32);
+                        world->load(words);
+                        std::fill(world->rdram.begin() + 0x1000, world->rdram.begin() + 0x1200, std::uint8_t{0});
+                        world->scheduler.schedule(EventType::ViLine, vi_period);
+                    }
+                    for (std::uint64_t bound = 0; bound < 3000; bound += bound_step) {
+                        reference.advance(bound, vi_period, false);
+                        skipping.advance(bound, vi_period, true);
+                        if (reference.state() != skipping.state() ||
+                            reference.scheduler.next_event_time() != skipping.scheduler.next_event_time()) {
+                            CAPTURE(bound);
+                            FAIL("RSP state diverged");
+                        }
+                    }
+                    CHECK(reference.rsp.halted());
+                    if (which >= 2) CHECK(skipping.rsp.skipped_wait_rounds() == 0);
+                    else if (bound_step >= 64 && vi_period > 41) CHECK(skipping.rsp.skipped_wait_rounds() > 0);
+                }
             }
         }
     }

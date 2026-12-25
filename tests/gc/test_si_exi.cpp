@@ -91,6 +91,11 @@ TEST_CASE("SI reports a standard pad and its buttons") {
     CHECK(si.read32(kBuffer + 4) == lo);
 
     // Polling: channel 0 every X = 10 lines with RDSTINT enabled. Nothing before the 10th line.
+    CHECK_FALSE(si.motor());
+    si.write32(0x00, 0x00400301);  // the motor on, and stopped at once
+    CHECK(si.motor());
+    si.write32(0x00, 0x00400302);
+    CHECK_FALSE(si.motor());
     si.write32(0x00, 0x00400300);  // OUT0: poll command, mode 3, motor off (the SDK's PADInit)
     si.write32(kComCsr, kTcint | kRdstIntMask);
     si.write32(kPoll, (10u << 16) | (2u << 8) | 0x80);  // X = 10, Y = 2, EN0

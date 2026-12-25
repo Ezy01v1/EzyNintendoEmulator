@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 
+#include "jit/context.hpp"
 #include "n64/cpu/cop0.hpp"
 #include "n64/cpu/cop1.hpp"
 #include "n64/cpu/cpu_bus.hpp"
@@ -44,7 +45,7 @@ public:
     // Cycles of one iteration if the CPU sits at the start of an idle loop that no pending
     // interrupt would leave, else 0. skip_idle_cycles() then runs that many of its
     // one-cycle instructions at once.
-    [[nodiscard]] int idle_loop_cycles() const;
+    [[nodiscard]] int idle_loop_cycles();
     void skip_idle_cycles(std::uint64_t cycles);
     // The next step() would take an interrupt.
     [[nodiscard]] bool interrupt_pending() const;
@@ -119,6 +120,12 @@ private:
     bool require_64bit();
     // TLB miss/invalid/modified: BadVAddr, Context, XContext, EntryHi, then the vector.
     void raise_tlb(ExceptionCode code, std::uint64_t vaddr, bool refill, bool wide);
+    // The recent translations of kuseg pages in RAM, up to date with the TLB, for the interpreter
+    // and for native code (jit::Context::address_map). None with ERL set, when kuseg is unmapped.
+    [[nodiscard]] const jit::AddressMapEntry* address_map();
+    // It has the page: a cached access there cannot fail.
+    [[nodiscard]] bool recently_mapped(std::uint64_t vaddr, bool write, std::uint32_t& paddr);
+    void remember_page(std::uint64_t vaddr, const Tlb::Result& valid);  // after recently_mapped() did not have it
     [[nodiscard]] bool wide_addressing() const;  // 64-bit addressing in the current mode
     void eret();
     void raise_address_error(std::uint64_t vaddr, bool write);
@@ -140,6 +147,9 @@ private:
     bool llbit_ = false;
     std::uint64_t cop2_latch_ = 0;  // what the last COP2 move-to put on the coprocessor bus
     std::uint32_t last_paddr_ = 0;  // physical address of the last load (LL sets LLAddr from it)
+    std::array<jit::AddressMapEntry, jit::kAddressMapEntries> address_map_{};
+    std::uint32_t address_map_key_ = 0;  // the ASID and ERL it is for; none of these is saved
+    std::uint32_t address_map_version_ = 0;
     int cycles_ = 0;                // cycles of the instruction being executed
     bool exception_ = false;        // the instruction being executed raised an exception
     // Target of the last taken branch that jumped to its own address (not saved: it only

@@ -175,6 +175,38 @@ TEST_CASE("the Controller Pak comes formatted and keeps what is written") {
     CHECK(ram[37] == 0);  // the CRC of zeros
 }
 
+TEST_CASE("the Rumble Pak answers its probe and runs its motor") {
+    Pif pif;
+    const auto ram = pif.ram();
+    CHECK_FALSE(pif.pak_has_notes());
+    pif.set_rumble_pak(true);
+    // libultra's osMotorInit: with 0xFE at the probe it does not answer, with 0x80 it does.
+    pak_command(pif, 0x03, 0x8000, 0xFE);
+    pak_command(pif, 0x02, 0x8000);
+    CHECK(ram[5] == 0x00);
+    pak_command(pif, 0x03, 0x8000, 0x80);
+    pak_command(pif, 0x02, 0x8000);
+    CHECK(ram[5] == 0x80);
+    CHECK(ram[36] == 0x80);
+    CHECK_FALSE(pif.motor());
+    pak_command(pif, 0x03, 0xC000, 0x01);
+    CHECK(pif.motor());
+    pak_command(pif, 0x03, 0xC000, 0x00);
+    CHECK_FALSE(pif.motor());
+    // It has no memory, and the other pak's stays as it was.
+    pak_command(pif, 0x03, 0x0300, 0x41);
+    pak_command(pif, 0x02, 0x0300);
+    CHECK(ram[5] == 0);
+    CHECK_FALSE(pif.pak_dirty());
+    pak_command(pif, 0x03, 0xC000, 0x01);
+    pif.set_rumble_pak(false);
+    CHECK_FALSE(pif.motor());
+    pak_command(pif, 0x03, 0xC000, 0x01);
+    CHECK_FALSE(pif.motor());
+    pak_command(pif, 0x03, 0x0300, 0x41);
+    CHECK(pif.pak_has_notes());
+}
+
 TEST_CASE("a save state keeps the save memories") {
     auto n64 = N64::create(game("CZL"));
     REQUIRE(n64);

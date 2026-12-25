@@ -234,6 +234,7 @@ int run(int raw_argc, char* raw_argv[]) {
     const char* profile_path = nullptr;
     const char* final_state_path = nullptr;
     const char* load_state_path = nullptr;
+    std::uint64_t cpu_lead = 0;
     const char* trace_path = nullptr;
     int trace_from = 0;
     bool audio_hle = false, audio_hle_check = false, gfx_hle = false, cpu_jit = false, cpu_jit_check = false;
@@ -255,6 +256,7 @@ int run(int raw_argc, char* raw_argv[]) {
         else if (std::strcmp(raw_argv[i], "--cpu-jit") == 0) cpu_jit = true;
         else if (std::strcmp(raw_argv[i], "--cpu-jit-check") == 0) cpu_jit = cpu_jit_check = true;
         else if (std::strcmp(raw_argv[i], "--audio-hle") == 0) audio_hle = true;
+        else if (std::strcmp(raw_argv[i], "--cpu-lead") == 0 && i + 1 < raw_argc) cpu_lead = std::strtoull(raw_argv[++i], nullptr, 10);
         else if (std::strcmp(raw_argv[i], "--gfx-hle") == 0) gfx_hle = true;
         else if (std::strcmp(raw_argv[i], "--vi-output") == 0) vi_output = true;
         else if (std::strcmp(raw_argv[i], "--audio-hle-check") == 0) audio_hle_check = true;
@@ -313,7 +315,8 @@ int run(int raw_argc, char* raw_argv[]) {
                      "         --audio-hle, --audio-hle-check (run audio tasks on the RSP and compare),\n"
                      "         --gfx-hle (F3DEX/F3DLX 0.95 graphics tasks in C++, not bit-exact),\n"
                      "         --cpu-jit (the CPU through the JIT), --cpu-jit-check (--cpu-jit, and compare\n"
-                     "         every compiled block with RAM before running it)\n";
+                     "         every compiled block with RAM before running it),\n"
+                     "         --cpu-lead <cycles> (with --cpu-jit: how far the CPU may run ahead of the RSP)\n";
         return 2;
     }
     const std::vector<std::uint8_t> rom = read_file(args[1]);
@@ -322,6 +325,7 @@ int run(int raw_argc, char* raw_argv[]) {
         std::cerr << "Not an N64 ROM: " << args[1] << '\n';
         return 2;
     }
+    n64->set_cpu_lead(cpu_lead);
     n64->bus().set_audio_hle(audio_hle);
     n64->bus().set_audio_hle_check(audio_hle_check);
     n64->bus().set_gfx_hle(gfx_hle);

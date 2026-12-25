@@ -13,17 +13,25 @@ constexpr std::uint64_t sext32(std::uint32_t v) { return static_cast<std::uint64
 
 }  // namespace
 
-// An idle loop is a branch to itself with a NOP in its delay slot, in cached kseg0 RDRAM:
-// libultra's idle thread ("b ." / "j .") spins there until an interrupt. Each iteration
+// An idle loop is a branch to itself with a NOP in its delay slot, in cached RDRAM (kseg0, or
+// kuseg through the TLB, where GoldenEye 007 has it): libultra's idle thread ("b ." / "j .") spins there until an interrupt. Each iteration
 // is two one-cycle instructions that change nothing but the time, Count and Random.
-int Vr4300::idle_loop_cycles() const {
+int Vr4300::idle_loop_cycles() {
     if (pc_ != idle_candidate_) return 0;  // only after a branch that jumped to itself
     if (branch_taken_ || next_pc_ != pc_ + 4) return 0;  // must be at the branch itself
     const std::uint32_t status = cop0_.status();
     const std::uint32_t ksu = (status >> 3) & 3;
     if (!(ksu == 0 || ksu == 3 || (status & 6) != 0)) return 0;  // kernel mode
-    if (pc_ - 0xFFFFFFFF80000000ULL >= 0x20000000ULL) return 0;  // kseg0 only (cached)
-    const auto paddr = static_cast<std::uint32_t>(pc_ & 0x1FFFFFFF);
+    auto paddr = static_cast<std::uint32_t>(pc_ & 0x1FFFFFFF);
+    if (pc_ - 0xFFFFFFFF80000000ULL >= 0x20000000ULL) {
+        if ((pc_ & 0xFFF) > 0xFF8 || pc_ >= 0x80000000ULL || (status & Cop0::kERL) != 0) return 0;
+        if (!recently_mapped(pc_, false, paddr)) {
+            const Tlb::Result r = tlb_.translate(pc_, static_cast<std::uint8_t>(cop0_.read(Cop0::kEntryHi)));
+            if (!r.hit || !r.valid || !r.cached) return 0;
+            remember_page(pc_, r);
+            paddr = r.paddr;
+        }
+    }
     if (paddr + 8 > bus_.direct_ram_size()) return 0;
     if (interrupt_pending()) return 0;  // the next step leaves the loop
     bus_.guard_memory(paddr, 8, false);
@@ -101,9 +109,14 @@ Vr4300::InPlace Vr4300::execute_memory_in_place(std::uint32_t instr, int& cycles
                           static_cast<std::uint64_t>(static_cast<std::int16_t>(instr & 0xFFFF));
     if (access.aligned_down) vaddr &= ~(bytes - 1);
     if (bytes != 0 && (vaddr & (bytes - 1)) == 0) {  // misaligned: in place, it raises the error
-        if (mode() != Mode::Kernel || vaddr - 0xFFFFFFFF80000000ULL >= 0x40000000ULL) return InPlace::ExitBefore;
-        const std::uint64_t paddr = vaddr & 0x1FFFFFFF;
-        if (paddr + bytes > bus_.direct_ram_size()) return InPlace::ExitBefore;
+        std::uint32_t mapped = 0;
+        if (mode() != Mode::Kernel) return InPlace::ExitBefore;
+        if (vaddr - 0xFFFFFFFF80000000ULL < 0x40000000ULL) {
+            const std::uint64_t paddr = vaddr & 0x1FFFFFFF;
+            if (paddr + bytes > bus_.direct_ram_size()) return InPlace::ExitBefore;
+        } else if (!recently_mapped(vaddr, access.store, mapped)) {
+            return InPlace::ExitBefore;
+        }
     }
     return execute_in_place(instr, cycles);
 }
@@ -226,6 +239,10 @@ bool Vr4300::wide_addressing() const {
 //           (kernel), plus the 32-bit compatibility segments at the top.
 // In 32-bit addressing an address must be a sign-extended 32-bit value.
 bool Vr4300::translate_mapped(std::uint64_t vaddr, bool write, Translation& out) {
+    if (recently_mapped(vaddr, write, out.paddr)) {
+        out.cached = true;
+        return true;
+    }
     const Mode m = mode();
     const bool wide = wide_addressing();
     const auto sext = static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(vaddr)));
@@ -277,6 +294,33 @@ bool Vr4300::translate_mapped(std::uint64_t vaddr, bool write, Translation& out)
     }
     out.paddr = r.paddr;
     out.cached = r.cached;
+    remember_page(vaddr, r);
+    return true;
+}
+
+void Vr4300::remember_page(std::uint64_t vaddr, const Tlb::Result& r) {
+    if (vaddr >= 0x80000000ULL || !r.cached || (r.paddr | 0xFFFU) >= bus_.direct_ram_size()) return;
+    const auto page = static_cast<std::uint32_t>(vaddr >> 12);
+    address_map_[page % address_map_.size()] = {page, r.dirty ? page : ~0U, r.paddr - static_cast<std::uint32_t>(vaddr)};
+}
+
+const jit::AddressMapEntry* Vr4300::address_map() {
+    const std::uint32_t key = static_cast<std::uint32_t>(cop0_.read(Cop0::kEntryHi) & 0xFF) |
+                              ((cop0_.status() & Cop0::kERL) != 0 ? 0x100U : 0U);
+    if (address_map_version_ != tlb_.version() || address_map_key_ != key) {
+        address_map_.fill({});
+        address_map_version_ = tlb_.version();
+        address_map_key_ = key;
+    }
+    return address_map_.data();
+}
+
+bool Vr4300::recently_mapped(std::uint64_t vaddr, bool write, std::uint32_t& paddr) {
+    if (vaddr >= 0x80000000ULL) return false;
+    const auto page = static_cast<std::uint32_t>(vaddr >> 12);
+    const jit::AddressMapEntry& entry = address_map()[page % address_map_.size()];
+    if ((write ? entry.writable : entry.readable) != page) return false;
+    paddr = static_cast<std::uint32_t>(vaddr) + entry.delta;
     return true;
 }
 

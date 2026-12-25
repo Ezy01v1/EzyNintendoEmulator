@@ -13,6 +13,7 @@
 
 #include "disc_builder.hpp"
 #include "gc/gamecube.hpp"
+#include "gc/gx/deferred_copies.hpp"
 #include "gc/gekko/gekko.hpp"
 #include "gc/gx_fifo.hpp"
 #include "gc/gx/backend.hpp"
@@ -693,6 +694,74 @@ TEST_CASE("an EFB copy reads the EFB through the backend, writes the XFB, then c
     }
 }
 
+// Twilight Princess asks for the depth where the sun is, to know whether something hides it.
+TEST_CASE("the Gekko reads and writes EFB pixels through their window") {
+    struct Pixels final : gx::Backend {
+        std::vector<std::uint32_t> color = std::vector<std::uint32_t>(640 * 528, 0xFF000000), depth = std::vector<std::uint32_t>(640 * 528);
+        void draw(const gx::DrawState&, std::span<const gx::ClipVertex>) override {}
+        void clear(gx::Rect r, std::uint32_t rgba, std::uint32_t z, bool c, bool a, bool d) override {
+            auto& pixel = color[static_cast<std::size_t>(r.y * 640 + r.x)];
+            if (c) pixel = (pixel & 0xFF000000) | (rgba & 0xFFFFFF);
+            if (a) pixel = (pixel & 0xFFFFFF) | (rgba & 0xFF000000);
+            if (d) depth[static_cast<std::size_t>(r.y * 640 + r.x)] = z;
+        }
+        void read_color(gx::Rect r, std::span<std::uint32_t> p) override { p[0] = color[static_cast<std::size_t>(r.y * 640 + r.x)]; }
+        void read_depth(gx::Rect r, std::span<std::uint32_t> p) override { p[0] = depth[static_cast<std::size_t>(r.y * 640 + r.x)]; }
+        gx::TextureHandle texture(const gx::TextureKey&, int, int, std::span<const std::uint32_t>) override { return {1}; }
+    } pixels;
+    GxRig rig;
+    rig.gx.set_backend(&pixels);
+    rig.linked_fifo(0x20000, 0x20FE0);
+    Memory memory;
+    CHECK_THROWS_AS(memory.read32(0x08000000), BusError);
+    memory.set_efb(&rig.gx.efb());
+    const auto at = [](std::uint32_t x, std::uint32_t y) { return 0x08000000u | y << 12 | x << 2; };
+    constexpr std::uint32_t kZ = 1u << 22;
+    const auto format = [&](std::uint32_t f) { rig.send(Cmds{}.bp(0x43, f).pad()); };
+    const auto alpha_read = [&](std::uint16_t mode) { rig.gx.pe().write16(0x08, mode); };
+
+    pixels.depth[200 * 640 + 300] = 0x123456;
+    pixels.color[527 * 640 + 639] = 0x80112233;  // ABGR
+    format(0);  // RGB8_Z24
+    CHECK(memory.read32(at(300, 200) | kZ) == 0x123456);
+    CHECK(memory.read32(at(299, 200) | kZ) == 0);
+    alpha_read(2);
+    CHECK(memory.read32(at(639, 527)) == 0xFF332211);
+    alpha_read(0);
+    CHECK(memory.read32(at(639, 527)) == 0x00332211);
+    format(1);  // RGBA6_Z24
+    alpha_read(2);
+    CHECK(memory.read32(at(639, 527)) == 0x82302010);
+    alpha_read(1);
+    CHECK(memory.read32(at(639, 527)) == 0xFF302010);
+    format(2);  // RGB565_Z16
+    CHECK(memory.read32(at(639, 527)) == 0xFF312010);
+    CHECK(memory.read32(at(300, 200) | kZ) == 0x1234);
+
+    format(0);
+    memory.write32(at(10, 20), 0x40102030);
+    CHECK(pixels.color[20 * 640 + 10] == 0x40302010);
+    CHECK(pixels.depth[20 * 640 + 10] == 0);
+    memory.write32(at(10, 20) | kZ, 0xFFABCDEF);
+    CHECK(pixels.color[20 * 640 + 10] == 0x40302010);
+    CHECK(pixels.depth[20 * 640 + 10] == 0xABCDEF);
+    // With deferred copies a backend that cannot fetch without waiting is asked each time.
+    std::vector<std::uint8_t> ram(0x4000);
+    gx::DeferredCopies deferred(pixels, ram);
+    rig.gx.set_deferred_copies(&deferred);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        pixels.depth[200 * 640 + 300 + i] = 0x1000 + i;
+        CHECK(memory.read32(at(300 + i, 200) | kZ) == 0x1000 + i);
+        rig.gx.end_field();
+    }
+    rig.gx.set_deferred_copies(nullptr);
+    // Beyond the EFB, and other widths.
+    CHECK(memory.read32(at(640, 0)) == 0);
+    CHECK(memory.read32(at(0, 528)) == 0);
+    memory.write32(at(0, 528), 1);
+    CHECK_THROWS_AS(memory.read16(at(0, 0)), BusError);
+}
+
 TEST_CASE("without a backend the FIFO copies the null backend's black") {
     GxRig rig;
     rig.linked_fifo(0x20000, 0x20FE0);
@@ -849,6 +918,68 @@ TEST_CASE("CP status, watermarks and the breakpoint interrupt") {
     CHECK_THROWS_AS(rig.gx.pe().read32(kPeCtrl), BusError);
     rig.gx.pe().write16(0x00, 0x1234);  // ZCONF: stored
     CHECK(rig.gx.pe().read16(0x00) == 0x1234);
+}
+
+// As Spider-Man 2 does: a frame piles up behind the breakpoint, which then moves to its end.
+TEST_CASE("the CP reads up to a breakpoint on its thread while the guest goes on") {
+    GxRig plain, threaded;
+    threaded.gx.start_thread(threaded.ram);
+    std::uint32_t seed = 7;
+    const auto random = [&](std::uint32_t n) { return (seed = seed * 1664525 + 1013904223) / 65536 % n; };
+    for (auto* rig : {&plain, &threaded}) {
+        rig->linked_fifo(0x60000, 0x67FE0);
+        rig->pi.write32(kPiMask, 1u << Pi::kCp);
+        rig->cp_write32(kCpHiMark, 0x7000);
+        rig->gx.pe().write16(kPeCtrl, kTokenEnable | kFinishEnable);
+    }
+    std::uint32_t end = 0x60000;  // where the last frame ends
+    constexpr std::uint16_t kRunning = kGpRead | kGpLink | kBpEnable | kBpInt;
+    const auto cause = [](GxRig& rig, unsigned bit) { return (rig.pi.cause() >> bit & 1) != 0; };
+    for (auto* rig : {&plain, &threaded}) {
+        rig->cp_write32(kCpBreakpoint, end);
+        rig->gx.cp().write16(kCpCtrl, kRunning);
+    }
+    for (int frame = 0; frame < 300; ++frame) {
+        CAPTURE(frame);
+        Cmds commands;
+        const auto token = random(0x10000);
+        for (auto n = random(40); n > 0; --n) commands.nop(static_cast<int>(random(64))).bp(0x47, random(0x10000));
+        commands.bp(0x48, token);
+        if (random(2)) commands.bp(0x45, 2);
+        commands.pad();
+        for (auto* rig : {&plain, &threaded}) rig->send(commands);
+        const auto behind = plain.cp_read32(kCpDistance);
+        CHECK(threaded.cp_read32(kCpDistance) == behind);
+        end = plain.cp_read32(kCpWptr);
+        CHECK(threaded.cp_read32(kCpWptr) == end);
+        Cmds more;  // the next frame begins at once
+        more.bp(0x47, 0x1234).nop(static_cast<int>(random(900))).pad();
+        for (auto* rig : {&plain, &threaded}) {
+            rig->gx.cp().write16(kCpCtrl, kRunning & ~kGpRead & ~kBpInt);
+            rig->cp_write32(kCpBreakpoint, end);
+            rig->gx.cp().write16(kCpCtrl, kRunning);
+            rig->send(more);
+            // The interrupt comes with nothing but the guest running.
+            for (int i = 0; i < 100'000'000 && !cause(*rig, Pi::kCp); ++i) rig->gx.poll();
+            REQUIRE(cause(*rig, Pi::kCp));
+            CHECK(cause(*rig, Pi::kPeToken));
+        }
+        CHECK(cause(threaded, Pi::kPeFinish) == cause(plain, Pi::kPeFinish));
+        CHECK(threaded.gx.pe().read16(kPeToken) == plain.gx.pe().read16(kPeToken));
+        CHECK(threaded.cp_read32(kCpRptr) == end);
+        CHECK(threaded.cp_read32(kCpDistance) == plain.cp_read32(kCpDistance));
+        CHECK(count(threaded.gx, GxCommand::Nop) == count(plain.gx, GxCommand::Nop));
+        for (auto* rig : {&plain, &threaded}) rig->gx.pe().write16(kPeCtrl, kTokenEnable | kFinishEnable | kTokenAck | kFinishAck);
+    }
+    // A FIFO that fills up meanwhile says so.
+    for (auto* rig : {&plain, &threaded}) {
+        rig->cp_write32(kCpHiMark, 0x400);
+        rig->gx.cp().write16(kCpCtrl, kRunning | kOverflowInt);
+        rig->send(Cmds{}.nop(0x800));
+        CHECK(cause(*rig, Pi::kCp));
+        CHECK((rig->status() & kHiMark) != 0);
+    }
+    threaded.gx.stop_thread();
 }
 
 TEST_CASE("the PI FIFO reset drops the gathered bytes and the CP's partial command") {
