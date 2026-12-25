@@ -851,6 +851,68 @@ TEST_CASE("CP status, watermarks and the breakpoint interrupt") {
     CHECK(rig.gx.pe().read16(0x00) == 0x1234);
 }
 
+// As Spider-Man 2 does: a frame piles up behind the breakpoint, which then moves to its end.
+TEST_CASE("the CP reads up to a breakpoint on its thread while the guest goes on") {
+    GxRig plain, threaded;
+    threaded.gx.start_thread(threaded.ram);
+    std::uint32_t seed = 7;
+    const auto random = [&](std::uint32_t n) { return (seed = seed * 1664525 + 1013904223) / 65536 % n; };
+    for (auto* rig : {&plain, &threaded}) {
+        rig->linked_fifo(0x60000, 0x67FE0);
+        rig->pi.write32(kPiMask, 1u << Pi::kCp);
+        rig->cp_write32(kCpHiMark, 0x7000);
+        rig->gx.pe().write16(kPeCtrl, kTokenEnable | kFinishEnable);
+    }
+    std::uint32_t end = 0x60000;  // where the last frame ends
+    constexpr std::uint16_t kRunning = kGpRead | kGpLink | kBpEnable | kBpInt;
+    const auto cause = [](GxRig& rig, unsigned bit) { return (rig.pi.cause() >> bit & 1) != 0; };
+    for (auto* rig : {&plain, &threaded}) {
+        rig->cp_write32(kCpBreakpoint, end);
+        rig->gx.cp().write16(kCpCtrl, kRunning);
+    }
+    for (int frame = 0; frame < 300; ++frame) {
+        CAPTURE(frame);
+        Cmds commands;
+        const auto token = random(0x10000);
+        for (auto n = random(40); n > 0; --n) commands.nop(static_cast<int>(random(64))).bp(0x47, random(0x10000));
+        commands.bp(0x48, token);
+        if (random(2)) commands.bp(0x45, 2);
+        commands.pad();
+        for (auto* rig : {&plain, &threaded}) rig->send(commands);
+        const auto behind = plain.cp_read32(kCpDistance);
+        CHECK(threaded.cp_read32(kCpDistance) == behind);
+        end = plain.cp_read32(kCpWptr);
+        CHECK(threaded.cp_read32(kCpWptr) == end);
+        Cmds more;  // the next frame begins at once
+        more.bp(0x47, 0x1234).nop(static_cast<int>(random(900))).pad();
+        for (auto* rig : {&plain, &threaded}) {
+            rig->gx.cp().write16(kCpCtrl, kRunning & ~kGpRead & ~kBpInt);
+            rig->cp_write32(kCpBreakpoint, end);
+            rig->gx.cp().write16(kCpCtrl, kRunning);
+            rig->send(more);
+            // The interrupt comes with nothing but the guest running.
+            for (int i = 0; i < 100'000'000 && !cause(*rig, Pi::kCp); ++i) rig->gx.poll();
+            REQUIRE(cause(*rig, Pi::kCp));
+            CHECK(cause(*rig, Pi::kPeToken));
+        }
+        CHECK(cause(threaded, Pi::kPeFinish) == cause(plain, Pi::kPeFinish));
+        CHECK(threaded.gx.pe().read16(kPeToken) == plain.gx.pe().read16(kPeToken));
+        CHECK(threaded.cp_read32(kCpRptr) == end);
+        CHECK(threaded.cp_read32(kCpDistance) == plain.cp_read32(kCpDistance));
+        CHECK(count(threaded.gx, GxCommand::Nop) == count(plain.gx, GxCommand::Nop));
+        for (auto* rig : {&plain, &threaded}) rig->gx.pe().write16(kPeCtrl, kTokenEnable | kFinishEnable | kTokenAck | kFinishAck);
+    }
+    // A FIFO that fills up meanwhile says so.
+    for (auto* rig : {&plain, &threaded}) {
+        rig->cp_write32(kCpHiMark, 0x400);
+        rig->gx.cp().write16(kCpCtrl, kRunning | kOverflowInt);
+        rig->send(Cmds{}.nop(0x800));
+        CHECK(cause(*rig, Pi::kCp));
+        CHECK((rig->status() & kHiMark) != 0);
+    }
+    threaded.gx.stop_thread();
+}
+
 TEST_CASE("the PI FIFO reset drops the gathered bytes and the CP's partial command") {
     GxRig rig;
     rig.pi.set_fifo_reset_sink([&] { rig.gx.reset_pipe(); });

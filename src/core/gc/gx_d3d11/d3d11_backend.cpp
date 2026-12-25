@@ -185,7 +185,7 @@ void cs_texture(uint3 id : SV_DispatchThreadID) {
 // 8 or 16 bits as the encoder stores them, big-endian.
 Texture2D<uint> copied : register(t0);
 RWTexture2D<uint> decoded : register(u0);
-cbuffer DecodeParams : register(b3) { uint2 dc_size; uint dc_copy; uint dc_texture; };
+cbuffer DecodeParams : register(b3) { uint2 dc_size; uint dc_copy; uint dc_texture; uint2 dc_at; };
 uint grey(uint i, uint a) { return i | (i << 8) | (i << 16) | (a << 24); }
 uint x4(uint v) { return v * 17; }
 uint x5(uint v) { return (v << 3) | (v >> 2); }
@@ -197,6 +197,7 @@ void cs_decode(uint3 id : SV_DispatchThreadID) {
     uint t = copied.Load(int3(id.xy, 0));
     uint r = t & 255, g = (t >> 8) & 255, b = (t >> 16) & 255, a = t >> 24, v = 0;
     switch (dc_copy) {  // EfbCopyFormat
+        case 0: v = r >> 4; break;
         case 2: v = (a & 0xF0) | (r >> 4); break;
         case 3: v = (a << 8) | r; break;
         case 4: v = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3); break;
@@ -211,6 +212,7 @@ void cs_decode(uint3 id : SV_DispatchThreadID) {
     }
     uint o = t;  // RGBA8
     switch (dc_texture) {  // TextureFormat
+        case 0: o = grey(x4(v), x4(v)); break;
         case 1: o = grey(v, v); break;
         case 2: o = grey(x4(v & 15), x4(v >> 4)); break;
         case 3: o = grey(v & 255, v >> 8); break;
@@ -218,7 +220,7 @@ void cs_decode(uint3 id : SV_DispatchThreadID) {
         case 5: o = (v & 0x8000) ? x5((v >> 10) & 31) | (x5((v >> 5) & 31) << 8) | (x5(v & 31) << 16) | 0xFF000000
                                  : x4((v >> 8) & 15) | (x4((v >> 4) & 15) << 8) | (x4(v & 15) << 16) | (x3(v >> 12) << 24); break;
     }
-    decoded[id.xy] = o;
+    decoded[dc_at + id.xy] = o;
 }
 
 // Vi::xfb_image's picture: yuv_to_argb in the same integers.
@@ -261,6 +263,8 @@ struct TextureCopyParams {
 };
 struct DecodeParams {
     UINT width, height, copy, texture;
+    UINT x = 0, y = 0;  // where in the target
+    UINT unused[2]{};
 };
 
 ComPtr<ID3DBlob> compile(const char* entry, const char* target) {
@@ -367,6 +371,8 @@ public:
     void read_copy(std::uint32_t ticket, std::span<std::uint32_t> out) override;
     TextureHandle copy_texture(std::uint32_t ticket, EfbCopyFormat copy, TextureFormat format, int w, int h) override;
     SharedPicture show_copy(std::uint32_t ticket, int height) override;
+    TextureHandle compose_texture(std::span<const CopyPart> parts, EfbCopyFormat copy, TextureFormat format, int w, int h,
+                                  unsigned levels) override;
     void release_copy(std::uint32_t ticket) noexcept override;
     TextureHandle texture(const TextureKey& key, int w, int h, std::span<const std::uint32_t> rgba8) override;
     void release_texture(TextureHandle handle) noexcept override;
@@ -429,7 +435,9 @@ private:
     ComPtr<ID3D11Texture2D> xfb_, xfb_staging_;
     ComPtr<ID3D11Buffer> copy_params_;
     std::vector<UINT> xfb_rows_;
-    static constexpr std::size_t kSmallCopy = 64;
+    // In texels: copies up to the first are for the game and never larger, and those up to the
+    // second are fetched as they are made.
+    static constexpr std::size_t kSmallCopy = 64, kFetchedCopy = 1024;
     // A deferred copy: its image, the staging texture it was copied to as it was made, and the
     // decoded texture, if a draw asked for it. Free slots are reused by size; a slot's texture
     // keeps its handle.
@@ -443,7 +451,7 @@ private:
         std::vector<std::uint32_t> pixels;
         // Small copies are read soon after: the drawing thread fetches them in passing.
         std::uint64_t serial = 0;
-        std::array<std::uint32_t, kSmallCopy> few{};
+        std::vector<std::uint32_t> few;
         std::atomic<std::uint64_t> small_ready{0};  // the serial of what `few` holds
         std::uint64_t shown = 0;    // the queued decoding to `picture`
         bool picture_queued = false;
@@ -463,6 +471,18 @@ private:
         TextureHandle texture{};
     };
     std::deque<CopySlot> copies_;
+    // The textures made of several copies, reused by size as the slots are.
+    struct ComposedTexture {
+        int width = 0, height = 0;  // with the scale
+        unsigned levels = 0;
+        bool used = false;
+        ComPtr<ID3D11ShaderResourceView> view;
+        std::vector<ComPtr<ID3D11UnorderedAccessView>> targets;  // by level
+        TextureHandle texture{};
+    };
+    std::vector<ComposedTexture> composed_;
+    void decode(const DecodeParams& params, const ComPtr<ID3D11ShaderResourceView>& source,
+                const ComPtr<ID3D11UnorderedAccessView>& target);
     std::uint64_t copy_serial_ = 0;
     struct SmallFetch {
         CopySlot* slot;
@@ -1214,6 +1234,7 @@ std::uint32_t D3d11Backend::copy_slot(UINT width, UINT height) {
         auto& slot = copies_.emplace_back();
         slot.width = width;
         slot.height = height;
+        if (std::size_t{width} * height <= kFetchedCopy) slot.few.resize(std::size_t{width} * height);
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = width;
         desc.Height = height;
@@ -1306,8 +1327,9 @@ std::uint32_t D3d11Backend::begin_texture_copy(const TextureCopy& copy, Rect src
     auto& slot = copies_[ticket - 1];
     slot.used = true;
     slot.fetching = false;
-    slot.serial = std::size_t{slot.width} * slot.height <= kSmallCopy ? ++copy_serial_ : 0;
-    slot.big = scale_ > 1 && !slot.serial;  // the game reads the small ones itself
+    const auto texels = std::size_t{slot.width} * slot.height;
+    slot.serial = texels <= kFetchedCopy ? ++copy_serial_ : 0;
+    slot.big = scale_ > 1 && texels > kSmallCopy;  // the game reads the small ones itself
     if (slot.big && !slot.big_view) {
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = slot.width * static_cast<UINT>(scale_);
@@ -1449,7 +1471,13 @@ TextureHandle D3d11Backend::copy_texture(std::uint32_t ticket, EfbCopyFormat cop
     }
     const DecodeParams params{static_cast<UINT>(w) * scale, static_cast<UINT>(h) * scale, static_cast<UINT>(copy),
                               static_cast<UINT>(format)};
-    post([this, params, source = slot.big ? slot.big_view : slot.image_view, target = slot.texture_target] {
+    decode(params, slot.big ? slot.big_view : slot.image_view, slot.texture_target);
+    return slot.texture;
+}
+
+void D3d11Backend::decode(const DecodeParams& params, const ComPtr<ID3D11ShaderResourceView>& source,
+                          const ComPtr<ID3D11UnorderedAccessView>& target) {
+    post([this, params, source, target] {
         submit();
         // A slot's last draw may have left its texture bound; a bound source cannot be a target.
         std::array<ID3D11ShaderResourceView*, 8> none{};
@@ -1458,7 +1486,58 @@ TextureHandle D3d11Backend::copy_texture(std::uint32_t ticket, EfbCopyFormat cop
         context_->CSSetConstantBuffers(3, 1, decode_params_.GetAddressOf());
         dispatch(cs_decode_.Get(), (params.width + 7) / 8, (params.height + 7) / 8, {source.Get(), nullptr}, target.Get());
     });
-    return slot.texture;
+}
+
+TextureHandle D3d11Backend::compose_texture(std::span<const CopyPart> parts, EfbCopyFormat copy, TextureFormat format, int w,
+                                            int h, unsigned levels) {
+    if (w <= 0 || h <= 0 || levels == 0) return {};
+    // The levels of a mipmap keep the console's size: with other ones the GPU would pick others.
+    const bool big = levels == 1 && std::ranges::all_of(parts, [&](const CopyPart& p) { return used_slot(p.ticket).big; });
+    const int scale = big ? scale_ : 1, width = w * scale, height = h * scale;
+    auto it = std::ranges::find_if(composed_, [&](const ComposedTexture& c) {
+        return !c.used && c.width == width && c.height == height && c.levels == levels;
+    });
+    if (it == composed_.end()) {
+        ComposedTexture made{.width = width, .height = height, .levels = levels};
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = static_cast<UINT>(width);
+        desc.Height = static_cast<UINT>(height);
+        desc.MipLevels = levels;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> texture;
+        check(device_->CreateTexture2D(&desc, nullptr, &texture), "CreateTexture2D (composed texture)");
+        for (unsigned level = 0; level < levels; ++level) {
+            D3D11_UNORDERED_ACCESS_VIEW_DESC target{};
+            target.Format = DXGI_FORMAT_R32_UINT;
+            target.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+            target.Texture2D.MipSlice = level;
+            check(device_->CreateUnorderedAccessView(texture.Get(), &target, &made.targets.emplace_back()),
+                  "CreateUnorderedAccessView (composed texture)");
+        }
+        D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        view.Texture2D.MipLevels = levels;
+        check(device_->CreateShaderResourceView(texture.Get(), &view, &made.view), "CreateShaderResourceView (composed texture)");
+        it = composed_.insert(composed_.end(), std::move(made));
+    }
+    it->used = true;
+    it->texture = add_view(it->view);
+    for (const auto& part : parts) {
+        const auto& slot = used_slot(part.ticket);
+        const int level_w = std::max(1, w >> part.level) * scale, level_h = std::max(1, h >> part.level) * scale;
+        const int x = part.x * scale, y = part.y * scale;
+        if (part.level >= levels || x >= level_w || y >= level_h) continue;  // all of it is padding
+        const DecodeParams params{static_cast<UINT>(std::min(static_cast<int>(slot.width) * scale, level_w - x)),
+                                  static_cast<UINT>(std::min(static_cast<int>(slot.height) * scale, level_h - y)),
+                                  static_cast<UINT>(copy), static_cast<UINT>(format), static_cast<UINT>(x), static_cast<UINT>(y)};
+        decode(params, big ? slot.big_view : slot.image_view, it->targets[part.level]);
+    }
+    return it->texture;
 }
 
 bool D3d11Backend::share_picture(CopySlot& slot, int height, int scale) {
@@ -1615,6 +1694,8 @@ void D3d11Backend::release_texture(TextureHandle handle) noexcept {
     if (handle.id == 0 || handle.id > texture_used_.size() || !texture_used_[handle.id - 1]) return;
     // The number can be given out again at once: the draws that used it are queued before this.
     texture_used_[handle.id - 1] = false;
+    for (auto& c : composed_)
+        if (c.used && c.texture == handle) c.used = false;
     try {
         post([this, id = handle.id] {
             submit();

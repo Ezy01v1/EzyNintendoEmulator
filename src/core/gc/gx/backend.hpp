@@ -239,6 +239,17 @@ public:
                                        int /*h*/) {
         return {};
     }
+    // The same for a texture made of several copies of one format, each a rectangle of one level.
+    // Not theirs: pass it to release_texture. Id 0 if that is not supported.
+    struct CopyPart {
+        std::uint32_t ticket = 0;
+        unsigned level = 0;
+        int x = 0, y = 0;  // of the level's texels
+    };
+    virtual TextureHandle compose_texture(std::span<const CopyPart>, EfbCopyFormat, TextureFormat /*format*/, int /*w*/,
+                                          int /*h*/, unsigned /*levels*/) {
+        return {};
+    }
     // Decodes the first `height` rows of an XFB copy to RGB, as Vi::xfb_image does, in a texture
     // another device of this process can open. An empty picture if that is not supported.
     virtual SharedPicture show_copy(std::uint32_t /*ticket*/, int /*height*/) { return {}; }

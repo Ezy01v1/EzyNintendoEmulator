@@ -20,8 +20,8 @@ public:
 
     TextureHandle get(const State& state, unsigned unit);
     void set_draw_fence(std::function<void()> fence) { fence_ = std::move(fence); }
-// Offers a texture the GPU already holds for an unmipmapped, unpaletted image.
-    using Resident = std::function<TextureHandle(std::uint32_t address, TextureFormat, int width, int height)>;
+    // Offers a texture the GPU already holds for an unpaletted image.
+    using Resident = std::function<TextureHandle(std::uint32_t address, TextureFormat, int width, int height, unsigned levels)>;
     void set_resident(Resident resident) { resident_ = std::move(resident); }
     // Called before the bytes of a texture are read from MEM1.
     void set_before_read(std::function<void(std::uint32_t address, std::size_t bytes)> f) { before_read_ = std::move(f); }

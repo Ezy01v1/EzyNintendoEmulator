@@ -165,10 +165,21 @@ public:
     // access to the CP's or PE's registers, and sync(). Sinks and the backend are then called
     // on that thread. (What the guest changes in MEM1 before one of those points can reach
     // earlier commands, as on the console.)
+    // A game can also let a whole frame pile up behind a breakpoint and then set the CP reading.
+    // The Gekko goes on meanwhile: poll() lets the thread have it still for a copy or a token, and
+    // brings the interrupt at the end.
     void start_thread(std::span<const std::uint8_t> mem1);
     void stop_thread();
     // Until every command written so far is done. Throws what one threw.
     void sync();
+    // Between instructions, often.
+    void poll() {
+        if (worker_ && (worker_->reading || worker_->gate.load(std::memory_order_relaxed) == Worker::kWanted)) attend();
+    }
+    // The Gekko only waits for an interrupt: until the CP has read what it is reading, if it is.
+    void finish_reading() {
+        if (worker_ && worker_->reading) sync();
+    }
 
     jit::GatherBuffer* buffer() noexcept override { return &gather_; }
     void write(std::span<const std::uint8_t> bytes) override;
@@ -267,6 +278,10 @@ private:
     void submit();
     void work();
     void await_gekko();   // on it, before what the Gekko can see at once
+    void release_gekko();  // and after
+    void start_reading();  // the thread reads the FIFO up to the breakpoint while the Gekko goes on
+    void attend();
+    void grant();
     // Runs the complete commands at the start of `data`. `pos` ends as the bytes they took (a
     // command cut short by the end of `data` is left); it moves past each command as it
     // completes, so after a throw it is the offending command's offset.
@@ -320,17 +335,24 @@ private:
     std::vector<gx::LoadedVertex> batch_;
     BpSink bp_sink_;
 
-    // The thread, if it runs. Counts are bursts since it started.
+    // The thread, if it runs. `written`, `given`, `submitted` and `done` count the bursts since it
+    // started, and the times the CP was set reading.
     struct Worker {
+        static constexpr int kOpen = 0, kWanted = 1, kGranted = 2;
         std::thread thread;
         std::uint64_t written = 0;                 // the Gekko's: completed, submitted or not
+        std::uint64_t bursts = 0;                  // of those, the bursts
+        std::uint32_t unread = 0;                  // while `reading`: the most the FIFO can hold
+        bool reading = false;                      // set going by start_reading(); its end is still to be seen
+        bool holding = false;                      // the thread's: it has the gate
         std::uint64_t given = 0;                   // the Gekko's copy of `submitted`
         std::uint8_t last = 0;                     // the last byte written
         bool sync_next = false;                    // a command to wait for may end in the next burst
         alignas(64) std::atomic<std::uint64_t> submitted{0};
+        std::atomic<std::uint64_t> bursts_given{0};
         alignas(64) std::atomic<std::uint64_t> done{0};
         std::atomic<bool> waiting{false};          // the Gekko is in sync()
-        std::atomic<bool> wanted{false};           // the thread needs it there
+        std::atomic<int> gate{kOpen};              // the thread wants the Gekko to stop, and it has
         std::exception_ptr failure;                // with it nothing more runs
     };
     std::unique_ptr<Worker> worker_;

@@ -28,6 +28,7 @@ namespace {
 constexpr std::size_t kPage = 4096;
 // More than any frame makes; also bounds the per-page counts and the GPU images held.
 constexpr std::size_t kMaxPending = 64;
+constexpr std::size_t kMaxKept = 32, kMaxKeptBytes = 64 * 1024;
 // The widest access made to MEM1 (an AVX copy), for one of unknown width.
 constexpr std::size_t kMaxAccess = 32;
 // A step costs two exceptions, some microseconds; reading a copy back, a wait for the GPU, which
@@ -89,13 +90,14 @@ int row_bytes_of(EfbCopyFormat format, int padded_width) {
         default: return padded_width * 8;                                     // 4x4 in 32 bytes
     }
 }
-int block_height(EfbCopyFormat format) { return efb_copy_texture_format(format) == TextureFormat::I4 ? 8 : 4; }
 int block_width(TextureFormat format) {
-    return format == TextureFormat::I8 || format == TextureFormat::IA4 ? 8 : 4;
+    return format == TextureFormat::I4 || format == TextureFormat::I8 || format == TextureFormat::IA4 ? 8 : 4;
 }
+int block_height(TextureFormat format) { return format == TextureFormat::I4 ? 8 : 4; }
 // Bits per texel of the formats a GPU copy can be reinterpreted between; 0 for the others.
 int texel_bits(TextureFormat format) {
     switch (format) {
+        case TextureFormat::I4: return 4;
         case TextureFormat::I8:
         case TextureFormat::IA4: return 8;
         case TextureFormat::IA8:
@@ -137,6 +139,8 @@ DeferredCopies::~DeferredCopies() {
         // The machine is going away. resolve() has already lifted the protection.
     }
     for (const auto ticket : retired_) backend_.release_copy(ticket);
+    for (const auto& c : composed_) backend_.release_texture(c.texture);
+    for (const auto& k : kept_) backend_.release_copy(k.copy.ticket);
 #ifdef _WIN32
     std::lock_guard lock(registry_mutex);
     std::erase(registry, this);
@@ -145,6 +149,14 @@ DeferredCopies::~DeferredCopies() {
         handler = nullptr;
     }
 #endif
+}
+
+bool DeferredCopies::Pending::overlaps(const Pending& o) const {
+    if (dest >= o.end() || o.dest >= end()) return false;
+    if (stride != o.stride || xfb || o.xfb) return true;
+    // With the same stride they can be side by side, in other columns.
+    const auto column = dest >= o.dest ? (dest - o.dest) % stride : (stride - (o.dest - dest) % stride) % stride;
+    return column < o.row_bytes || column + row_bytes > stride;
 }
 
 void DeferredCopies::check() {
@@ -213,10 +225,19 @@ void DeferredCopies::begin_copy() {
     resolve_fetched();
     for (const auto ticket : retired_) backend_.release_copy(ticket);
     retired_.clear();
+    std::erase_if(composed_, [&](const Composed& c) {
+        const bool whole = std::ranges::all_of(c.serials, [&](std::uint64_t serial) {
+            return std::ranges::any_of(pending_, [&](const Pending& p) { return p.serial == serial; }) ||
+                   std::ranges::any_of(kept_, [&](const Kept& k) { return k.copy.serial == serial; });
+        });
+        if (!whole) backend_.release_texture(c.texture);
+        return !whole;
+    });
 }
 
 void DeferredCopies::add(Pending p) {
     p.serial = ++counters_.deferred;
+    forget_kept(p);
     const auto pages = guarded(p);
     page_steps_[pages.first] = page_steps_[pages.last] = 0;
     const auto old = std::ranges::find_if(pending_, [&](const Pending& o) { return o.same_place(p); });
@@ -252,6 +273,89 @@ void DeferredCopies::add(Pending p) {
         throw;
     }
     pending_.push_back(std::move(p));
+    // The pieces may now cover an older copy.
+    const auto& last = pending_.back();
+    const auto under = std::ranges::find_if(pending_, [&](const Pending& o) { return o.serial < last.serial && o.overlaps(last); });
+    if (under == pending_.end()) return;
+    std::vector<const Pending*> pieces;
+    std::size_t covered = 0;
+    for (const auto& q : pending_) {
+        if (q.serial <= under->serial || !under->covers(q)) continue;
+        if (std::ranges::any_of(pieces, [&](const Pending* other) { return other->overlaps(q); })) return;
+        pieces.push_back(&q);
+        covered += std::size_t{q.row_bytes} * q.rows;
+    }
+    if (covered == under->bytes()) discard([serial = under->serial](const Pending& o) { return o.serial == serial; });
+}
+
+template <typename Which>
+void DeferredCopies::discard(Which which) {
+    const auto chosen = std::stable_partition(pending_.begin(), pending_.end(), [&](const Pending& p) { return !which(p); });
+    if (chosen == pending_.end()) return;
+    const std::vector<Pending> gone(std::make_move_iterator(chosen), std::make_move_iterator(pending_.end()));
+    pending_.erase(chosen, pending_.end());
+    for (const auto& p : gone) {
+        const auto pages = guarded(p);
+        for (auto page = pages.first; page <= pages.last; ++page) --page_refs_[page];
+        retired_.push_back(p.ticket);
+        ++counters_.dropped;
+    }
+    for (const auto& p : gone) {
+        open(p);
+        close(p);
+    }
+}
+
+bool DeferredCopies::still_there(const Kept& k) const {
+    return std::ranges::equal(raw_.subspan(k.copy.dest, k.bytes.size()), k.bytes);
+}
+
+// `p` has just been written, `exact` if every byte.
+void DeferredCopies::keep(Pending& p, bool exact) {
+    const auto on_it = [&](const Pending& o) { return o.serial > p.serial && o.overlaps(p); };
+    if (!exact || !aliased_ || p.xfb || !p.contiguous() || p.bytes() > kMaxKeptBytes || std::ranges::any_of(pending_, on_it)) {
+        retired_.push_back(p.ticket);
+        return;
+    }
+    forget_kept(p);
+    if (kept_.size() >= kMaxKept) {
+        retired_.push_back(kept_.front().copy.ticket);
+        kept_.erase(kept_.begin());
+    }
+    const auto bytes = raw_.subspan(p.dest, p.bytes());
+    kept_.push_back({p, {bytes.begin(), bytes.end()}});
+}
+
+void DeferredCopies::forget_kept(const Pending& under) {
+    std::erase_if(kept_, [&](const Kept& k) {
+        if (!k.copy.overlaps(under)) return false;
+        retired_.push_back(k.copy.ticket);
+        return true;
+    });
+}
+
+// The bytes a copy saved at its edges tell what the guest changes afterwards, not what an older
+// copy under it writes now.
+template <typename Write>
+void DeferredCopies::write_under(const Pending& p, std::span<Pending> others, Write write) {
+    struct Edge {
+        std::vector<std::uint8_t>* saved;
+        std::span<const std::uint8_t> now;
+        std::vector<std::uint8_t> before;
+    };
+    std::vector<Edge> edges;
+    for (const auto list : {others, std::span(pending_)}) {
+        for (auto& q : list) {
+            if (q.serial <= p.serial || !q.overlaps(p)) continue;
+            const auto all = raw_.subspan(q.dest, q.bytes());
+            for (auto [saved, now] : {std::pair{&q.head, all.first(q.head.size())}, std::pair{&q.tail, all.last(q.tail.size())}})
+                if (!now.empty()) edges.push_back({saved, now, {now.begin(), now.end()}});
+        }
+    }
+    write();
+    for (auto& e : edges)
+        for (std::size_t i = 0; i < e.now.size(); ++i)
+            if ((*e.saved)[i] == e.before[i]) (*e.saved)[i] = e.now[i];
 }
 
 bool DeferredCopies::defer_xfb(Rect src, std::uint32_t dest, std::uint32_t stride, float y_scale, float gamma,
@@ -269,9 +373,8 @@ bool DeferredCopies::defer_xfb(Rect src, std::uint32_t dest, std::uint32_t strid
     p.y_scale = y_scale;
     // Rows that overlap each other depend on the write order. Leave them to the simple path.
     if (p.stride < p.row_bytes || !guardable(p)) return false;
-    resolve([&](const Pending& o) {
-        return !o.same_place(p) && o.dest < p.dest + p.bytes() && p.dest < o.dest + o.bytes();
-    });
+    discard([&](const Pending& o) { return !o.same_place(p) && p.covers(o); });
+    resolve([&](const Pending& o) { return !o.same_place(p) && o.overlaps(p); });
     if (pending_.size() >= kMaxPending) return false;
     p.ticket = backend_.begin_xfb_copy(src, gamma, filter_sum);
     if (!p.ticket) return false;
@@ -288,13 +391,13 @@ std::size_t DeferredCopies::defer_texture(const TextureCopy& copy, Rect src, std
     p.dest = dest;
     p.stride = stride;
     p.row_bytes = static_cast<std::uint32_t>(row_bytes_of(copy.format, size.padded_width));
-    p.rows = static_cast<std::uint32_t>(size.padded_height / block_height(copy.format));
+    p.rows = static_cast<std::uint32_t>(size.padded_height / block_height(efb_copy_texture_format(copy.format)));
     p.width = size.padded_width;
     p.height = size.padded_height;
     if (p.stride < p.row_bytes || p.dest + p.bytes() > mem1_.size() || !guardable(p)) return 0;
-    resolve([&](const Pending& o) {
-        return !o.same_place(p) && o.dest < p.dest + p.bytes() && p.dest < o.dest + o.bytes();
-    });
+    // Nobody will see what it covers. It can lie on part of an older copy; both wait then.
+    discard([&](const Pending& o) { return !o.same_place(p) && p.covers(o); });
+    resolve([&](const Pending& o) { return !o.same_place(p) && o.overlaps(p) && !(!o.xfb && o.covers(p)); });
     if (pending_.size() >= kMaxPending) return 0;
     p.ticket = backend_.begin_texture_copy(copy, src);
     if (!p.ticket) return 0;
@@ -319,15 +422,17 @@ void DeferredCopies::prepare_access(std::uint32_t at, std::size_t bytes) {
 
 // The copies without a page of their own whose bytes are here: an access beside one costs more.
 void DeferredCopies::resolve_fetched() {
-    resolve([&](const Pending& p) { return p.bytes() < kPage && p.head.empty() && p.tail.empty() && backend_.copy_fetched(p.ticket); });
+    resolve([&](const Pending& p) {
+        return p.bytes() < 2 * kPage && !p.xfb && backend_.copy_fetched(p.ticket);
+    });
 }
 
 void DeferredCopies::end_field() {
     std::lock_guard lock(mutex_);
     check();
     for (auto& p : pending_) {
-        if ((p.head.empty() && p.tail.empty()) || ++p.fields > 2) continue;
-        if (p.fields == 1) {
+        if ((p.head.empty() && p.tail.empty()) || ++p.fields < kEdgeFields - 1 || p.fields > kEdgeFields) continue;
+        if (p.fields == kEdgeFields - 1) {
             backend_.prefetch_copy(p.ticket);
         } else {
             write_edges(p);
@@ -336,11 +441,20 @@ void DeferredCopies::end_field() {
     }
 }
 
-TextureHandle DeferredCopies::texture(std::uint32_t address, TextureFormat format, int width, int height) {
+TextureHandle DeferredCopies::texture(std::uint32_t address, TextureFormat format, int width, int height, unsigned levels) {
     std::lock_guard lock(mutex_);
-    const auto it = std::ranges::find_if(pending_, [&](const Pending& p) { return !p.xfb && p.dest == address; });
-    if (it == pending_.end()) return {};
-    auto& p = *it;
+    if (levels != 1) return compose(address, format, width, height, levels);
+    const auto here = [&](const Pending& p) { return !p.xfb && p.dest == address; };
+    Pending* found = nullptr;
+    if (const auto it = std::ranges::find_if(pending_, here); it != pending_.end()) {
+        // Not with another on it.
+        if (std::ranges::none_of(pending_, [&](const Pending& o) { return o.serial != it->serial && o.overlaps(*it); })) found = &*it;
+    } else if (const auto old = std::ranges::find_if(kept_, [&](const Kept& k) { return here(k.copy); });
+               old != kept_.end() && still_there(*old)) {
+        found = &old->copy;
+    }
+    if (!found) return compose(address, format, width, height, levels);
+    auto& p = *found;
     if (p.texture.id && p.texture_format == format && p.texture_width == width && p.texture_height == height) {
         ++counters_.gpu_textures;
         return p.texture;
@@ -350,13 +464,69 @@ TextureHandle DeferredCopies::texture(std::uint32_t address, TextureFormat forma
     const auto tile = block_width(format);
     if (p.texture.id || !bits || bits != texel_bits(efb_copy_texture_format(p.format)) ||
         p.stride != p.row_bytes || (width + tile - 1) / tile * tile != p.width || height > p.height)
-        return {};
+        return compose(address, format, width, height, levels);
     p.texture = backend_.copy_texture(p.ticket, p.format, format, width, height);
     p.texture_format = format;
     p.texture_width = width;
     p.texture_height = height;
     if (p.texture.id) ++counters_.gpu_textures;
     return p.texture;
+}
+
+TextureHandle DeferredCopies::compose(std::uint32_t address, TextureFormat format, int width, int height, unsigned levels) {
+    const auto bits = texel_bits(format);
+    if (!bits) return {};
+    std::size_t size = 0;
+    for (unsigned level = 0; level < levels; ++level)
+        size += texture_size(format, std::max(1, width >> level), std::max(1, height >> level));
+    std::vector<const Pending*> copies;
+    const auto inside = [&](const Pending& p) { return address < p.end() && p.dest < address + size; };
+    for (const auto& p : pending_)
+        if (inside(p)) copies.push_back(&p);
+    for (const auto& k : kept_)
+        if (inside(k.copy) && still_there(k)) copies.push_back(&k.copy);
+    std::ranges::sort(copies, {}, &Pending::serial);
+    std::vector<Backend::CopyPart> parts;
+    std::vector<std::uint64_t> serials;
+    EfbCopyFormat copied{};
+    std::size_t covered = 0;
+    const auto tile = block_width(format), tile_height = block_height(format);
+    const std::uint32_t tile_bytes = bits == 32 ? 64 : 32;
+    for (const auto* copy : copies) {
+        const auto& p = *copy;
+        if (p.xfb || p.dest < address || bits != texel_bits(efb_copy_texture_format(p.format)) ||
+            (!parts.empty() && p.format != copied)) return {};
+        // Its level, and the place in it.
+        std::size_t at = p.dest - address, bytes = 0;
+        unsigned level = 0;
+        for (;; at -= bytes, ++level) {
+            bytes = texture_size(format, std::max(1, width >> level), std::max(1, height >> level));
+            if (at < bytes) break;
+        }
+        const int w = (std::max(1, width >> level) + tile - 1) / tile * tile, 
+                  h = (std::max(1, height >> level) + tile_height - 1) / tile_height * tile_height;
+        const auto stride = static_cast<std::uint32_t>(w / tile) * tile_bytes;
+        if ((p.stride != stride && p.rows != 1) || at % tile_bytes) return {};
+        const int x = static_cast<int>(at % stride / tile_bytes) * tile, y = static_cast<int>(at / stride) * tile_height;
+        if (x + p.width > w || y + p.height > h) return {};
+        copied = p.format;
+        covered += std::size_t{p.row_bytes} * p.rows;
+        parts.push_back({p.ticket, level, x, y});
+        serials.push_back(p.serial);
+    }
+    if (parts.empty() || covered != size) return {};
+    for (const auto& c : composed_) {
+        if (c.address == address && c.format == format && c.width == width && c.height == height && c.levels == levels &&
+            c.serials == serials) {
+            ++counters_.gpu_textures;
+            return c.texture;
+        }
+    }
+    const auto texture = backend_.compose_texture(parts, copied, format, width, height, levels);
+    if (!texture.id) return {};
+    composed_.push_back({address, format, width, height, levels, std::move(serials), texture});
+    ++counters_.gpu_textures;
+    return texture;
 }
 
 SharedPicture DeferredCopies::show(std::uint32_t address, std::uint32_t stride, int width, int height) {
@@ -403,8 +573,11 @@ void DeferredCopies::update_edges(Pending& p) {
     update(all.last(p.tail.size()), p.tail, bytes_.data() + bytes_.size() - p.tail.size());
 }
 
-void DeferredCopies::write(Pending& p) {
-    if (p.head.empty() && p.tail.empty()) return render(p, raw_, p.dest);
+bool DeferredCopies::write(Pending& p) {
+    if (p.head.empty() && p.tail.empty()) {
+        render(p, raw_, p.dest);
+        return true;
+    }
     // The guest may be using the edges.
     const auto all = raw_.subspan(p.dest, p.bytes());
     bytes_.assign(all.begin(), all.end());
@@ -414,6 +587,7 @@ void DeferredCopies::write(Pending& p) {
     const auto middle = p.bytes() - p.head.size() - p.tail.size();
     std::memcpy(all.data() + p.head.size(), bytes_.data() + p.head.size(), middle);
     update_edges(p);
+    return std::ranges::equal(all, bytes_);
 }
 
 void DeferredCopies::write_edges(Pending& p) {
@@ -423,30 +597,43 @@ void DeferredCopies::write_edges(Pending& p) {
     std::ranges::copy(p.tail, bytes_.end() - static_cast<std::ptrdiff_t>(p.tail.size()));
     render(p, bytes_, 0);
     if (!aliased_) open(p);
-    update_edges(p);
+    write_under(p, {}, [&] { update_edges(p); });
     if (!aliased_) close(p);
 }
 
 template <typename Which>
 void DeferredCopies::resolve(Which which) {
-    const auto chosen = std::stable_partition(pending_.begin(), pending_.end(), [&](const Pending& p) { return !which(p); });
+    auto chosen = std::stable_partition(pending_.begin(), pending_.end(), [&](const Pending& p) { return !which(p); });
     if (chosen == pending_.end()) return;
+    // With each, the older ones it lies on.
+    for (auto before = pending_.end(); before != chosen;) {
+        before = chosen;
+        chosen = std::stable_partition(pending_.begin(), before, [&](const Pending& o) {
+            return std::none_of(before, pending_.end(), [&](const Pending& p) { return o.serial < p.serial && o.overlaps(p); });
+        });
+    }
     std::vector<Pending> work(std::make_move_iterator(chosen), std::make_move_iterator(pending_.end()));
     pending_.erase(chosen, pending_.end());
+    std::ranges::sort(work, {}, &Pending::serial);
     for (const auto& p : work) {
         const auto pages = guarded(p);
         for (auto page = pages.first; page <= pages.last; ++page) --page_refs_[page];
         if (!aliased_) open(p);
-        retired_.push_back(p.ticket);
     }
     std::exception_ptr failure;
+    std::size_t written = 0;
     try {
-        for (auto& p : work) {
-            write(p);
+        for (; written < work.size(); ++written) {
+            auto& p = work[written];
+            const auto later = std::span(work).subspan(written + 1);
+            bool exact = false;
+            write_under(p, later, [&] { exact = write(p); });
+            keep(p, exact && std::ranges::none_of(later, [&](const Pending& o) { return o.overlaps(p); }));
             ++counters_.resolved;
         }
     } catch (...) {
         failure = std::current_exception();
+        for (; written < work.size(); ++written) retired_.push_back(work[written].ticket);
     }
     // Another copy may protect the first or last page of these. With an alias the pages open now
     // that the bytes are there.

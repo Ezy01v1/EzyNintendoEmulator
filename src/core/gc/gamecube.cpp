@@ -199,8 +199,9 @@ bool GameCube::set_deferred_copies(bool enabled) {
     if (enabled && !deferred_) {
         deferred_ = std::make_unique<gx::DeferredCopies>(*backend_, memory_.mem1(), memory_.mem1_alias());
         gx_.set_deferred_copies(deferred_.get());
-        texture_cache_.set_resident([this](std::uint32_t address, gx::TextureFormat format, int width, int height) {
-            return deferred_->texture(address, format, width, height);
+        texture_cache_.set_resident([this](std::uint32_t address, gx::TextureFormat format, int width, int height,
+                                           unsigned levels) {
+            return deferred_->texture(address, format, width, height, levels);
         });
         texture_cache_.set_before_read([this](std::uint32_t at, std::size_t bytes) { deferred_->prepare_access(at, bytes); });
     } else if (!enabled && deferred_) {
@@ -292,6 +293,7 @@ void GameCube::execute_field(InstructionProfile* profile) {
                 }
             }
         }
+        gx_.poll();
         if (idle_skip_ && last - 8u == cpu_.pc() && vi_.fields() == fields_before) skip_idle_loop();
     }
 }
@@ -379,6 +381,7 @@ void GameCube::skip_idle_loop() {
     if (!poll || (*poll & 3u) != 0 || std::uint64_t{*poll} + 4u > ram_size ||
         memory_.read32(*poll) != 0) return;
 
+    gx_.finish_reading();  // the interrupt it brings may be the one waited for
     // Leave the boundary instruction to step(), so events and interrupts keep their normal
     // ordering. The bound also keeps arithmetic and the decrementer's bulk update in range.
     constexpr std::uint64_t max_cycles = 8'108'100;

@@ -78,8 +78,8 @@ TextureHandle TextureCache::lookup(const State& state, unsigned unit, std::uint6
     }
     const auto mem1 = state.mem1();
     if (address + size > mem1.size()) throw GxError("GX texture is outside MEM1", 0x94);
-    if (resident_ && levels == 1 && palette_size(format) == 0) {
-        if (const auto handle = resident_(address, format, width(image), height(image)); handle.id) return handle;
+    if (resident_ && palette_size(format) == 0) {
+        if (const auto handle = resident_(address, format, width(image), height(image), levels); handle.id) return handle;
     }
     if (before_read_) before_read_(address, size);
     const auto bytes = mem1.subspan(address, size);
