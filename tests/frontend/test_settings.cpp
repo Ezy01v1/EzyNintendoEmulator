@@ -51,6 +51,7 @@ TEST_CASE("a file that is not ours is kept aside") {
 
     Settings s;
     s.dead_zone = 20;
+    s.rumble = false;
     REQUIRE(save_settings(s, path));
     CHECK(load_settings(path) == s);
     fs::remove(path);

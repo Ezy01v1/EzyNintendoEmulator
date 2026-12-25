@@ -24,7 +24,8 @@ double seconds_since(std::uint64_t counter) {
     return static_cast<double>(SDL_GetPerformanceCounter() - counter) / static_cast<double>(SDL_GetPerformanceFrequency());
 }
 
-std::unique_ptr<System> create_system(const Game& game, const ImageSettings& image, const std::filesystem::path& folder) {
+std::unique_ptr<System> create_system(const Game& game, const ImageSettings& image, const std::filesystem::path& folder,
+                                      bool rumble) {
     if (game.console == Console::Wii) return nullptr;
     if (game.console == Console::GameCube) {  // read from the disc on demand, never loaded whole
         raise_process_priority();
@@ -43,7 +44,7 @@ std::unique_ptr<System> create_system(const Game& game, const ImageSettings& ima
             return GameBoySystem::create(rom, save, std::move(settings));
         }
         case Console::Gba: return GbaSystem::create(rom, {}, save);
-        case Console::N64: return N64System::create(rom, game.path, image.n64_fast, true, !image.n64_filter);
+        case Console::N64: return N64System::create(rom, game.path, image.n64_fast, true, !image.n64_filter, rumble);
         default: return nullptr;
     }
 }
@@ -62,10 +63,10 @@ std::filesystem::path slot_picture_path(const Game& game, int slot) {
 bool has_states(Console console) { return console == Console::GameBoy || console == Console::Gba || console == Console::N64; }
 
 std::unique_ptr<GameSession> GameSession::open(const Game& game, const ImageSettings& image, SDL_Renderer* renderer,
-                                               const std::filesystem::path& folder) {
+                                               const std::filesystem::path& folder, bool rumble) {
     std::unique_ptr<System> system;
     try {
-        system = create_system(game, image, folder);
+        system = create_system(game, image, folder, rumble);
     } catch (const std::exception& e) {
         std::cerr << "Could not open " << to_utf8(game.path) << ": " << e.what() << '\n';
     }

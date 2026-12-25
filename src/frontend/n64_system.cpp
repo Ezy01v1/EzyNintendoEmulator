@@ -162,11 +162,11 @@ std::unique_ptr<n64::N64> create_n64(std::span<const std::uint8_t> rom, bool gfx
 }  // namespace
 
 std::unique_ptr<N64System> N64System::create(std::span<const std::uint8_t> rom, std::filesystem::path rom_path,
-                                             bool gfx_hle, bool cpu_jit, bool vi_raw) {
+                                             bool gfx_hle, bool cpu_jit, bool vi_raw, bool rumble) {
     auto n64 = create_n64(rom, gfx_hle, cpu_jit);
     if (!n64) return nullptr;
     std::unique_ptr<N64System> system(
-        new N64System({rom.begin(), rom.end()}, std::move(n64), std::move(rom_path), gfx_hle, cpu_jit, vi_raw));
+        new N64System({rom.begin(), rom.end()}, std::move(n64), std::move(rom_path), gfx_hle, cpu_jit, vi_raw, rumble));
     system->load_saves();
     return system;
 }
@@ -176,6 +176,12 @@ std::filesystem::path N64System::save_path(const char* extension) const {
 }
 
 void N64System::load_saves() {
+    load_save_files();
+    n64::Pif& pif = n64_->bus().pif();
+    pif.set_rumble_pak(rumble_ && !pif.pak_has_notes() && !n64::wants_controller_pak(n64_->cartridge()));
+}
+
+void N64System::load_save_files() {
     if (rom_path_.empty()) return;
     // Hands the file's bytes, if there is one, to `load`, which refuses a size that does not fit.
     const auto from_file = [this](const char* extension, auto&& load) {

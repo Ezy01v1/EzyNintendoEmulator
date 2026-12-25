@@ -197,6 +197,9 @@ private:
     std::vector<View> views_{View::Boot};
     bool running_ = true, full_screen_ = false, sample_ = false;
     std::map<SDL_JoystickID, SDL_Gamepad*> pads_;
+    bool rumbling_ = false;
+    double rumble_asked_ = 0;
+    void update_rumble();
     float stick_x_ = 0, stick_y_ = 0;
     std::string toast_;
     double toast_until_ = 0, boot_start_ = 0;

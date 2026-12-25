@@ -22,10 +22,12 @@ public:
     // EEPROM (<rom>.eep), SRAM (<rom>.sra) or FlashRAM (<rom>.fla) and the Controller Pak (<rom>.mpk).
     // gfx_hle runs F3DEX/F3DLX 0.95 graphics tasks at a high level (Bus::set_gfx_hle);
     // cpu_jit runs the CPU through the JIT (N64::set_cpu_mode), or warns and interprets.
+    // rumble puts a Rumble Pak in the controller, unless the game needs the Controller Pak or has
+    // already saved to it: only one of them fits.
     // vi_raw shows the framebuffer as it is (N64::image) instead of the VI's filtered output.
     [[nodiscard]] static std::unique_ptr<N64System> create(std::span<const std::uint8_t> rom,
                                                            std::filesystem::path rom_path = {}, bool gfx_hle = false,
-                                                           bool cpu_jit = false, bool vi_raw = false);
+                                                           bool cpu_jit = false, bool vi_raw = false, bool rumble = false);
     ~N64System() override { flush_saves(); }
 
     [[nodiscard]] std::string_view name() const override { return "Nintendo 64"; }
@@ -40,6 +42,7 @@ public:
     void handle_key(SDL_Scancode scancode, bool pressed) override;
     void handle_gamepad_button(SDL_GamepadButton button, bool pressed) override;
     void handle_gamepad_axis(SDL_GamepadAxis axis, std::int16_t value) override;
+    [[nodiscard]] bool rumble() const override { return n64_->bus().pif().motor(); }
     void release_input() override;
     [[nodiscard]] bool supports_states() const override { return true; }
     bool save_state_to(const std::filesystem::path& path) override;
@@ -54,9 +57,9 @@ public:
 
 private:
     N64System(std::vector<std::uint8_t> rom, std::unique_ptr<n64::N64> n64, std::filesystem::path rom_path, bool gfx_hle,
-              bool cpu_jit, bool vi_raw)
+              bool cpu_jit, bool vi_raw, bool rumble)
         : rom_(std::move(rom)), n64_(std::move(n64)), rom_path_(std::move(rom_path)), gfx_hle_(gfx_hle),
-          cpu_jit_(cpu_jit), vi_raw_(vi_raw) {}
+          cpu_jit_(cpu_jit), vi_raw_(vi_raw), rumble_(rumble) {}
 
     void render_raw(std::span<std::uint32_t> argb_pixels) const;
 
@@ -64,7 +67,8 @@ private:
     // Moves the AI's samples to audio_, resampled from the AI rate to kAudioRate.
     void collect_audio();
     [[nodiscard]] std::filesystem::path save_path(const char* extension) const;
-    void load_saves();
+    void load_saves();  // and picks the pak
+    void load_save_files();
     void flush_saves();  // writes the files of the save memories the game wrote since the last time
 
     std::vector<std::uint8_t> rom_;
@@ -73,6 +77,7 @@ private:
     bool gfx_hle_ = false;  // kept across resets
     bool cpu_jit_ = false;  // kept across resets
     bool vi_raw_ = false;   // kept across resets
+    bool rumble_ = false;   // kept across resets
     mutable n64::Vi::Image frame_;  // render()'s VI output, reused frame to frame
     bool frame_ready_ = false;      // run_frame() has made it already (interlaced fields)
     std::uint16_t buttons_ = 0;

@@ -32,7 +32,7 @@ class GameSession {
 public:
     // nullptr if the game cannot be opened. `folder` is the user's ezyemu folder (compiled shaders).
     [[nodiscard]] static std::unique_ptr<GameSession> open(const Game& game, const ImageSettings& image, SDL_Renderer* renderer,
-                                                           const std::filesystem::path& folder);
+                                                           const std::filesystem::path& folder, bool rumble);
     ~GameSession();
     GameSession(const GameSession&) = delete;
     GameSession& operator=(const GameSession&) = delete;
@@ -51,6 +51,9 @@ public:
     void key(SDL_Scancode scancode, bool down);
     void pad_button(PadButton button, bool down);
     void pad_axis(SDL_GamepadAxis axis, std::int16_t value);
+
+    // The game has the pad's motor on (never in a pause).
+    [[nodiscard]] bool rumble() const { return !paused_ && error_.empty() && system_->rumble(); }
 
     bool save_slot(int slot);
     bool load_slot(int slot);

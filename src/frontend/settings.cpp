@@ -92,6 +92,8 @@ Settings parse_settings(std::string_view text) {
             read_bool(value, settings.mute);
         } else if (key == "dead_zone") {
             read_number(value, settings.dead_zone, 0, 50);
+        } else if (key == "rumble") {
+            read_bool(value, settings.rumble);
         } else if (key == "animations") {
             read_bool(value, settings.animations);
         } else if (key == "show_speed") {
@@ -120,6 +122,7 @@ std::string format_settings(const Settings& settings) {
     out += "menu_volume=" + std::to_string(settings.menu_volume) + '\n';
     out += "mute=" + std::to_string(settings.mute) + '\n';
     out += "dead_zone=" + std::to_string(settings.dead_zone) + '\n';
+    out += "rumble=" + std::to_string(settings.rumble) + '\n';
     out += "animations=" + std::to_string(settings.animations) + '\n';
     out += "show_speed=" + std::to_string(settings.show_speed) + '\n';
     out += "covers_online=" + std::to_string(settings.covers_online) + '\n';

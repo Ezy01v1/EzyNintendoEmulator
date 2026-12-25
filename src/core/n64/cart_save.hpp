@@ -23,6 +23,9 @@ enum class SaveType : std::uint8_t {
 // Cartridges do not say which chip they carry: the game's ID (header 0x3B-0x3D) does.
 [[nodiscard]] SaveType detect_save_type(const Cartridge& cart);
 [[nodiscard]] std::string_view save_type_name(SaveType type);
+// Whether the controller had better hold the Controller Pak than a Rumble Pak: the game may have
+// nowhere else to save, or it has things to keep there and does not vibrate.
+[[nodiscard]] bool wants_controller_pak(const Cartridge& cart);
 
 // SRAM and FlashRAM, on PI domain 2 (n64brew "SRAM", "Flash RAM").
 //

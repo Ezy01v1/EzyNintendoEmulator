@@ -212,6 +212,7 @@ void App::run() {
         if (playing() && go) {
             SDL_DelayPrecise(static_cast<std::uint64_t>(session_->wait_seconds() * 1e9));
             session_->run();
+            update_rumble();
             if (const std::string reason = session_->stop_reason(); !reason.empty()) {
                 session_->set_paused(true);
                 ask({"El juego se detuvo",
@@ -254,6 +255,17 @@ void App::render(bool present) {
     if (present) SDL_RenderPresent(renderer_);
     else SDL_FlushRenderer(renderer_);  // while the game's picture is still ours
     if (session_) session_->unlock();
+}
+
+// The pad stops by itself after a moment: ask again while the game keeps its motor on.
+void App::update_rumble() {
+    constexpr double kAskAgain = 0.2;
+    constexpr Uint32 kLastsMs = 400;
+    const bool on = settings_.rumble && session_ && session_->rumble();
+    if (on == rumbling_ && (!on || now() - rumble_asked_ < kAskAgain)) return;
+    rumbling_ = on;
+    rumble_asked_ = now();
+    for (const auto& [id, pad] : pads_) SDL_RumbleGamepad(pad, on ? 0xC000 : 0, on ? 0x8000 : 0, on ? kLastsMs : 0);
 }
 
 void App::handle(const SDL_Event& event) {
@@ -1096,7 +1108,7 @@ void App::play(const Game& game, int slot) {
 void App::open_session() {
     const Game game = *loading_;
     const GameRecord entry = record(game);
-    session_ = GameSession::open(game, entry.image.value_or(settings_.image), renderer_, folder_);
+    session_ = GameSession::open(game, entry.image.value_or(settings_.image), renderer_, folder_, settings_.rumble);
     if (!session_) {
         pop();
         ask({"No se pudo abrir el juego", game.title + " est\xC3\xA1 da\xC3\xB1" "ado, incompleto o ya no est\xC3\xA1 en su carpeta.", {{"Entendido", {}}}});
@@ -1126,6 +1138,7 @@ void App::close_session() {
         ui_.forget_picture(path);
     }
     session_.reset();
+    update_rumble();
     while (views_.size() > 1) pop();
     home_row_ = recent_focus_ = 0;
     save();
@@ -1133,6 +1146,7 @@ void App::close_session() {
 
 void App::open_pause() {
     session_->set_paused(true);
+    update_rumble();
     edit_record(session_->game()).seconds += static_cast<std::int64_t>(now() - played_since_);
     save();
     pause_focus_ = 0;

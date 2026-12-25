@@ -101,6 +101,7 @@ public:
     // Controller 1 (PadState is in gc/si.hpp; the SI's channel 0 reports it).
     void set_pad(const PadState& pad) { si_.set_pad(pad); }
     [[nodiscard]] const PadState& pad() const { return si_.pad(); }
+    [[nodiscard]] bool pad_motor() const { return si_.motor(); }
 
     // The PC trace the runner prints when emulation stops: run_field() records the pc of every
     // instruction it steps, keeping the last `depth` (0, the default, turns it off).

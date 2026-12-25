@@ -202,7 +202,7 @@ std::vector<App::Row> App::rows() {
                                .change = [this, function](int by) { if (by == 0) assigning_ = function; },
                                .on = assigning_ == function, .text = std::string(button_name(physical))});
             }
-            out.push_back({.label = "Vibraci\xC3\xB3n", .help = "Pr\xC3\xB3ximamente", .kind = Kind::Switch, .enabled = false});
+            toggle("Vibraci\xC3\xB3n", "En los juegos que la usan. En N64, desde que abres el juego", &Settings::rumble);
             percent("Zona muerta", "S\xC3\xBA" "bela si el personaje se mueve solo", &Settings::dead_zone, 50);
             out.push_back({.label = "Restaurar controles", .help = "Vuelve a los botones de siempre en esta consola",
                            .change = [this](int by) {

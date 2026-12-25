@@ -43,6 +43,7 @@ public:
     void handle_key(SDL_Scancode scancode, bool pressed) override;
     void handle_gamepad_button(SDL_GamepadButton button, bool pressed) override;
     void handle_gamepad_axis(SDL_GamepadAxis axis, std::int16_t value) override;
+    [[nodiscard]] bool rumble() const override { return gameboy_->bus().cartridge().rumble_active(); }
     void release_input() override;
     [[nodiscard]] bool supports_states() const override { return true; }
     bool save_state_to(const std::filesystem::path& path) override;
