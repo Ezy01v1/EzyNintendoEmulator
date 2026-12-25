@@ -46,6 +46,18 @@ protected:
     [[nodiscard]] LodLevel select_lod(int step, unsigned max_level) const;
     [[nodiscard]] Rgba combine(const Rgba& texel0, const Rgba& texel1, const Rgba& shade, int lod_fraction = 0,
                                const Rgba* next_texel0 = nullptr) const;
+    // combine() with everything that stays the same over a primitive worked out before, so four
+    // channels are done at once (rdp_pixel.cpp). Same result and same use of the noise.
+    struct CombinerSetup {
+        struct Cycle { std::array<std::uint8_t, 4> rgb{}, alpha{}; };  // rows of `table` for A, B, C and D
+        alignas(16) std::array<std::array<std::int32_t, 4>, 23> table;
+        Cycle first, last;
+        bool two_cycles = false, simd = false;
+        bool next_texel0 = false;  // it reads the next pixel's TEXEL0
+    };
+    [[nodiscard]] CombinerSetup combiner_setup() const;
+    [[nodiscard]] Rgba combine(CombinerSetup& setup, const Rgba& texel0, const Rgba& texel1, const Rgba& shade,
+                               int lod_fraction, const Rgba& next_texel0) const;
     void write_depth(unsigned x, unsigned y, std::uint32_t z, unsigned dz, std::span<std::uint8_t> rdram) const;
     bool write_opaque_pixel(unsigned x, unsigned y, const Rgba& combined, const Rgba& shade, unsigned coverage,
                             std::span<std::uint8_t> rdram) const;
@@ -65,6 +77,23 @@ protected:
     [[nodiscard]] Rgba sample_texel(const Tile& tile, int s, int t) const;
     [[nodiscard]] std::uint16_t read_texel(const Tile& tile, unsigned s, unsigned t, unsigned bank) const;
     [[nodiscard]] Rgba sample_texture_rgba(const Tile& tile, int s, int t) const;
+
+    // The same for sample_texel(): the tile's fields and the modes that say how to read it.
+    struct Sampler {
+        struct Axis {
+            unsigned shift = 0, mirror = 0, mask = 0;
+            int origin = 0, high = 0, last = 0;
+            bool clamp = false;
+        };
+        enum class Kind : std::uint8_t { I, Ia4, Ia8, Ia16, Rgba16, Rgba32 };
+        const Tile* tile = nullptr;
+        Axis s, t;
+        unsigned size = 0, base = 0, row = 0, palette = 0;  // base and row in nibbles
+        Kind kind = Kind::I;
+        bool indexed = false, filter = false, average = false;
+    };
+    [[nodiscard]] Sampler sampler(const Tile& tile) const;
+    [[nodiscard]] Rgba sample(const Sampler& sampler, int s, int t) const;
 
     struct TextureState {
         std::uint64_t image = 0;

@@ -410,6 +410,15 @@ void RdpRasterizer::draw_triangle(std::span<std::uint8_t> rdram) const {
     const unsigned pixel_dz = (solid_.modes & (1U << 2)) ? highest_power_of_two(prim_depth_ & 0xFFFF)
                                                          : triangle_dz(z.dx, z.dy);
     const bool late = (major.step < 0) == major_left;
+    CombinerSetup combiner = combiner_setup();
+    std::array<Sampler, 8> samplers;
+    if (sample) {
+        for (unsigned level = 0; level <= std::min(lod ? last_tile : 1, 7U); ++level) {
+            const unsigned tile = (base_tile + level) & 7;
+            samplers[tile] = sampler(texture_.tiles[tile]);
+        }
+    }
+    const bool want_next = sample && combiner.next_texel0;
     for (int y = top >> 2; 4 * y < bottom; ++y) {
         if (!field_matches(static_cast<unsigned>(y))) continue;
         reseed_noise(static_cast<std::uint32_t>(y));
@@ -453,13 +462,26 @@ void RdpRasterizer::draw_triangle(std::span<std::uint8_t> rdram) const {
             for (unsigned i = 0; i < shade.size(); ++i) start_shade[i] = shade[i].scanline_start(lines, x_fraction, late);
             start_z = z.scanline_start(lines, x_fraction, late);
         }
+        // Between these every sample of a pixel is covered (at 0, 2, 4 and 6 eighths of it).
+        int full_left = samples[0].left, full_right = samples[0].right;
+        for (const auto& span : samples) full_left = std::max(full_left, span.left), full_right = std::min(full_right, span.right);
+        struct Texel {  // the last one read ahead
+            int at = 0, u = 0, v = 0, fraction = 0;
+            unsigned second = 0;
+            Rgba color{};
+            bool valid = false;
+        } ahead;
         for (int x = left >> 3; x <= (right >> 3); ++x) {
             if (!antialias && !samples[0].covers(x * 8)) continue;
             unsigned coverage = 0;
-            for (unsigned row = 0; row < samples.size(); ++row) {
-                const int sample = x * 8 + static_cast<int>(row & 1) * 2;
-                coverage += samples[row].covers(sample);
-                coverage += samples[row].covers(sample + 4);
+            if (x * 8 >= full_left && x * 8 + 6 < full_right) {
+                coverage = 8;
+            } else {
+                for (unsigned row = 0; row < samples.size(); ++row) {
+                    const int sample = x * 8 + static_cast<int>(row & 1) * 2;
+                    coverage += samples[row].covers(sample);
+                    coverage += samples[row].covers(sample + 4);
+                }
             }
             std::uint32_t pixel_z = 0;
             if (coverage != 0 && use_depth) {
@@ -469,7 +491,7 @@ void RdpRasterizer::draw_triangle(std::span<std::uint8_t> rdram) const {
                     // The first covered subsample: topmost row, then leftmost of its two
                     // samples (even rows sit at quarter-pixel columns 0 and 2, odd rows at 1 and 3).
                     int offset_x = 0, offset_y = 0;
-                    for (unsigned row = 0; row < samples.size(); ++row) {
+                    for (unsigned row = 0; coverage != 8 && row < samples.size(); ++row) {
                         const int odd = static_cast<int>(row & 1);
                         const int sample = x * 8 + odd * 2;
                         if (samples[row].covers(sample)) {
@@ -499,8 +521,8 @@ void RdpRasterizer::draw_triangle(std::span<std::uint8_t> rdram) const {
                         return perspective ? project_texture_coordinates(sample_s, sample_t, w.sample(w_start, at))
                                            : std::array{sample_s, sample_t};
                     };
-                    // Samples one pixel's texels; returns its LOD fraction.
-                    const auto sample_pixel = [&](int at, Rgba& out0, Rgba* out1) {
+                    // One pixel's TEXEL0, its LOD fraction and where its TEXEL1 is.
+                    const auto sample_pixel = [&](int at) {
                         const auto [u, v] = coordinates(start_s, start_t, start_w, at);
                         unsigned first = base_tile, second = base_tile + 1;
                         int fraction = 0;
@@ -515,20 +537,25 @@ void RdpRasterizer::draw_triangle(std::span<std::uint8_t> rdram) const {
                             second = base_tile + level.second;
                             fraction = level.fraction;
                         }
-                        if (texels & 1) out0 = sample_texel(texture_.tiles[first & 7], u, v);
-                        if (out1 && (texels & 2)) *out1 = sample_texel(texture_.tiles[second & 7], u, v);
-                        return fraction;
+                        return Texel{at, u, v, fraction, second & 7,
+                                     (texels & 1) ? this->sample(samplers[first & 7], u, v) : Rgba{}, true};
                     };
-                    lod_fraction = sample_pixel(dx, texel0, &texel1);
+                    const Texel here = ahead.valid && ahead.at == dx ? ahead : sample_pixel(dx);
+                    texel0 = here.color;
+                    lod_fraction = here.fraction;
+                    if (texels & 2) texel1 = this->sample(samplers[here.second], here.u, here.v);
                     // Two-cycle mode pipelines texels: cycle 1's TEXEL1 is the next pixel's TEXEL0.
-                    if (cycle_type_ == 1) sample_pixel(dx + 1, next_texel0, nullptr);
+                    if (want_next) {
+                        ahead = sample_pixel(dx + 1);
+                        next_texel0 = ahead.color;
+                    }
                 }
                 if (shaded) {
                     for (unsigned i = 0; i < shade.size(); ++i) shade_color[i] = clamp_shade(start_shade[i], shade[i], dx);
                 }
                 // Z is only updated for pixels the blender actually writes (alpha compare can drop them).
                 if (write_opaque_pixel(static_cast<unsigned>(x), static_cast<unsigned>(y),
-                                       combine(texel0, texel1, shade_color, lod_fraction, &next_texel0),
+                                       combine(combiner, texel0, texel1, shade_color, lod_fraction, next_texel0),
                                        shade_color, coverage,
                                        rdram) &&
                     use_depth) {

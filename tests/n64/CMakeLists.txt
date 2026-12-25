@@ -4,7 +4,7 @@ target_sources(ezy_n64_tests PRIVATE test_rsp_jit.cpp test_rsp_simd.cpp)
 target_sources(ezy_n64_tests PRIVATE test_rsp_vector_multiply.cpp test_rsp_dma_wait.cpp)
 target_sources(ezy_n64_tests PRIVATE test_rdp_hidden_bits.cpp)
 target_sources(ezy_n64_tests PRIVATE test_vi_filter.cpp test_cart_save.cpp)
-target_sources(ezy_n64_tests PRIVATE test_rdp_combiner.cpp)
+target_sources(ezy_n64_tests PRIVATE test_rdp_combiner.cpp test_rdp_pixel.cpp)
 target_sources(ezy_n64_tests PRIVATE test_rdp_constant_rectangle.cpp)
 target_sources(ezy_n64_tests PRIVATE test_cpu_jit.cpp test_cpu_jit_invalidation.cpp test_cpu_jit_alu.cpp test_cpu_jit_branch.cpp
     test_cpu_jit_memory.cpp test_runner_frame_stats.cpp)
