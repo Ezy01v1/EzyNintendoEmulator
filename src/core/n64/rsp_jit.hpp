@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -35,15 +36,22 @@ public:
     [[nodiscard]] bool available() const;
     // The block at a PC, compiled now if it is new; its function is null if the instruction there
     // is the interpreter's. Valid until the next find() or invalidate().
-    [[nodiscard]] const Block& find(std::uint32_t pc, std::span<const std::uint8_t, 4096> imem);
+    [[nodiscard]] const Block& find(std::uint32_t pc, std::span<const std::uint8_t, 4096> imem) {
+        const Block* known = entries_[(pc >> 2) & 1023];
+        return known != nullptr ? *known : look_up(pc, imem);
+    }
     void invalidate();  // IMEM changed
     void ran(std::uint32_t instructions);
     void record_fallback();
     [[nodiscard]] Stats stats() const;
 
 private:
+    [[nodiscard]] const Block& look_up(std::uint32_t pc, std::span<const std::uint8_t, 4096> imem);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    // The block at each PC, once found in this IMEM; into the Impl's, valid until it drops them.
+    std::array<const Block*, 1024> entries_{};
 };
 
 }  // namespace ezy::n64

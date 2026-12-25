@@ -96,21 +96,34 @@ std::optional<std::uint64_t> RspRegs::run(Mi& mi, Rdp& rdp, Scheduler& scheduler
                 jit_generation_ = imem_generation_;
             }
             const std::uint64_t limit = std::min(scheduler.now() + 1, scheduler.others_bound());
-            const RspJit::Block& block = jit_->find(sp_pc_, std::span(mem_).subspan<0x1000, 0x1000>());
-            // Steps take two and one cycles in turn.
-            const auto cycles = [this](std::uint32_t steps) { return std::uint64_t{steps / 2} * 3 + (steps % 2 ? (short_step_ ? 1 : 2) : 0); };
-            if (block.function && when + cycles(block.instructions - 1) < limit) {
-                sp_pc_ = block.function(gpr_.data(), mem_.data(), &vector_) & kPcMask;
-                next_pc_ = (sp_pc_ + 4) & kPcMask;
+            // Steps take two and one cycles in turn. No block changes the limit, IMEM or the status.
+            bool short_step = short_step_;
+            const auto cycles = [&short_step](std::uint32_t steps) {
+                return std::uint64_t{steps / 2} * 3 + ((steps & 1) ? (short_step ? 1 : 2) : 0);
+            };
+            const auto imem = std::span<const std::uint8_t, 0x2000>(mem_).subspan<0x1000, 0x1000>();
+            std::uint32_t at = sp_pc_, instructions = 0;
+            bool repeatable = true;
+            for (;;) {
+                const RspJit::Block& block = jit_->find(at, imem);
+                if (!block.function || when + cycles(block.instructions - 1) >= limit) break;
+                at = block.function(gpr_.data(), mem_.data(), &vector_) & kPcMask;
                 when += cycles(block.instructions);
-                short_step_ ^= (block.instructions & 1) != 0;
-                jit_->ran(block.instructions);
-                if (!block.repeatable) loop.forget();
+                short_step ^= (block.instructions & 1) != 0;
+                instructions += block.instructions;
+                repeatable &= block.repeatable;
+                if (when >= limit) break;
+            }
+            if (instructions != 0) {
+                sp_pc_ = at;
+                next_pc_ = (at + 4) & kPcMask;
+                short_step_ = short_step;
+                jit_->ran(instructions);
+                if (!repeatable) loop.forget();
                 if (when >= limit) {
                     scheduler.schedule(EventType::RspStep, when);
                     return std::nullopt;
                 }
-                continue;
             }
         }
 #endif

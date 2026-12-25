@@ -291,7 +291,8 @@ struct RspJit::Impl {
     bool enabled = false;
     std::size_t budget = 0, bytes = 0;
     JitRuntime runtime;
-    std::array<const Block*, 1024> entries{};
+    std::array<const Block*, 1024>& entries;  // RspJit::entries_
+    explicit Impl(std::array<const Block*, 1024>& table) : entries(table) {}
     std::unordered_map<Key, Block, Hash> blocks;
     Block none;
 
@@ -372,12 +373,12 @@ struct RspJit::Impl {
     }
 };
 
-RspJit::RspJit(bool deny_execution, std::size_t code_budget) : impl_(std::make_unique<Impl>()) {
+RspJit::RspJit(bool deny_execution, std::size_t code_budget) : impl_(std::make_unique<Impl>(entries_)) {
     impl_->budget = code_budget;
     impl_->enabled = !deny_execution;
 }
 bool RspJit::available() const { return impl_->enabled; }
-const RspJit::Block& RspJit::find(std::uint32_t pc, std::span<const std::uint8_t, 4096> imem) { return impl_->find(pc & kPcMask, imem); }
+const RspJit::Block& RspJit::look_up(std::uint32_t pc, std::span<const std::uint8_t, 4096> imem) { return impl_->find(pc & kPcMask, imem); }
 void RspJit::invalidate() {
     impl_->entries = {};
     ++impl_->stats.invalidations;
@@ -393,7 +394,7 @@ struct RspJit::Impl {
 };
 RspJit::RspJit(bool, std::size_t) : impl_(std::make_unique<Impl>()) {}
 bool RspJit::available() const { return false; }
-const RspJit::Block& RspJit::find(std::uint32_t, std::span<const std::uint8_t, 4096>) { return impl_->none; }
+const RspJit::Block& RspJit::look_up(std::uint32_t, std::span<const std::uint8_t, 4096>) { return impl_->none; }
 void RspJit::invalidate() {}
 void RspJit::ran(std::uint32_t) {}
 void RspJit::record_fallback() {}
