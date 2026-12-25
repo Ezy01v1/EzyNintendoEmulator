@@ -345,10 +345,10 @@ std::uint32_t GameCube::run_jit_block(std::uint32_t& last) {
     const auto limit = cycles_until_interrupt();
     std::uint32_t count;
     if (pc_trace_.empty()) {
-        count = cpu_jit_->run_chain(cpu_, limit, last);
+        count = cpu_jit_->run_chain(cpu_, limit, last, static_cast<std::uint32_t>(cycle_remainder_));
     } else {
         const auto pc = cpu_.pc();
-        count = cpu_jit_->run(cpu_, limit);
+        count = cpu_jit_->run(cpu_, limit, static_cast<std::uint32_t>(cycle_remainder_));
         if (!count) cpu_jit_->cool(pc);
         for (std::uint32_t i = 0; i < count; ++i) {
             last = pc + i * 4u;
