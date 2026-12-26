@@ -6,12 +6,13 @@
 #include <fstream>
 #include <system_error>
 
+#include "gc/gekko/gekko_ops.hpp"
+
 namespace ezy::gc {
 
 namespace {
 constexpr std::array<char, 8> kMagic{'E', 'Z', 'Y', 'C', 'O', 'D', 'E', '1'};
 constexpr std::uint64_t kMostBlocks = 1u << 20;
-constexpr std::uint32_t kRamEnd = 0x14000000u;  // the Wii's
 constexpr std::uint16_t kMostWords = 64;
 
 std::uint64_t mix(std::uint64_t hash, std::uint64_t value) {
@@ -43,7 +44,7 @@ std::vector<KnownBlock> load_known_code(const std::filesystem::path& path) {
     std::vector<KnownBlock> blocks(static_cast<std::size_t>(count));
     if (!file.read(reinterpret_cast<char*>(blocks.data()), static_cast<std::streamsize>(blocks.size() * sizeof(KnownBlock)))) return {};
     for (const auto& b : blocks) {
-        if ((b.physical & 3) || b.words == 0 || b.words > kMostWords || b.split > 1 || b.physical > kRamEnd - 4u * b.words) return {};
+        if ((b.physical & 3) || b.words == 0 || b.words > kMostWords || b.split > 1 || !is_ram(b.physical, 4u * b.words, kWiiRamEnd)) return {};
     }
     return blocks;
 }

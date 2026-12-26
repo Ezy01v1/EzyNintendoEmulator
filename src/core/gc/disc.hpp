@@ -8,10 +8,13 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "gc/wii/aes.hpp"
 
 namespace ezy::gc {
 
@@ -24,8 +27,12 @@ namespace ezy::gc {
 // Or a Wii disc (WiiBrew, "Wii disc"): magic 0x5D1C9EA3 at 0x018, and at 0x40000 the table of its
 // partitions, each with a ticket, a title metadata (TMD) and data of its own. The game is the
 // first partition of type 0; its data starts as a GameCube disc does, with every offset divided by
-// four. Everything here but read_raw() is about that data. Only images with the data in the clear
-// and without its hashes (0x60 and 0x61 of the header, as NKit leaves them) can be read.
+// four. Everything here but read_raw() is about that data. An image can have it in the clear and
+// without its hashes (0x60 and 0x61 of the header, as NKit leaves them), or as on the disc: in
+// clusters of 32 KiB, the first of them hashes, encrypted with the title's key, which is in the
+// ticket encrypted with the key all consoles share. That one is not here: the user has to bring it,
+// in a file "common-key.bin" (16 bytes, or 32 hexadecimal digits) beside the image or in the folder
+// above. A WBFS file has the image in blocks, without the empty ones.
 class Disc {
 public:
     static constexpr std::uint32_t kMagic = 0xC2339F3D, kWiiMagic = 0x5D1C9EA3;
@@ -81,6 +88,10 @@ private:
     Disc() = default;
     // Finds the game's partition; what is wrong with the image, or nothing.
     std::string open_partition();
+    std::string open_blocks();  // of a WBFS file
+    // The key of the partition's data, from its ticket.
+    std::string unlock();
+    bool read_image(std::uint64_t offset, std::span<std::uint8_t> out);  // of the disc as it is
     bool read_file(std::uint64_t offset, std::span<std::uint8_t> out);
     void serve();
 
@@ -103,6 +114,11 @@ private:
     bool wii_ = false;
     std::uint64_t partition_ = 0, data_ = 0;  // data_: where offset 0 is in the file
     std::vector<std::uint8_t> ticket_, tmd_;
+    std::optional<wii::Aes> key_;               // for encrypted data
+    std::vector<std::uint8_t> cluster_;         // the last one read, in the clear
+    std::uint64_t cluster_number_ = ~0ull;
+    std::vector<std::uint16_t> blocks_;         // of a WBFS file: where each block of the disc is, 0 if nowhere
+    unsigned block_shift_ = 0;
 };
 
 }  // namespace ezy::gc

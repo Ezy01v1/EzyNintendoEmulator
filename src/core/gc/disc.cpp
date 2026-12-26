@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <chrono>
 #include <iostream>
+#include <iterator>
+#include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -23,6 +25,9 @@ std::uint32_t be32(std::span<const std::uint8_t> bytes, std::size_t at) {
     return (static_cast<std::uint32_t>(bytes[at]) << 24) | (static_cast<std::uint32_t>(bytes[at + 1]) << 16) |
            (static_cast<std::uint32_t>(bytes[at + 2]) << 8) | bytes[at + 3];
 }
+
+// Of a Wii disc's data, and what is left of one without its hashes.
+constexpr std::uint64_t kCluster = 0x8000, kClusterData = 0x7C00;
 
 bool fits(std::uint64_t offset, std::uint64_t length, std::uint64_t size) {
     return offset <= size && length <= size - offset;
@@ -45,6 +50,7 @@ std::unique_ptr<Disc> Disc::open(const std::filesystem::path& path) {
     if (!disc->file_) return reject("cannot open the file");
     disc->size_ = size;
     disc->path_ = path;
+    if (const auto wrong = disc->open_blocks(); !wrong.empty()) return reject(wrong);
     if (!disc->read(0, disc->header_)) return reject("cannot read the header");
 
     const std::span<const std::uint8_t> h = disc->header_;
@@ -66,7 +72,6 @@ std::unique_ptr<Disc> Disc::open(const std::filesystem::path& path) {
 std::string Disc::open_partition() {
     constexpr std::uint64_t kTables = 0x40000;
     constexpr std::uint32_t kPartitionHeader = 0x2C0, kTicketSize = 0x2A4, kMostTmd = 0x49E4, kMostPartitions = 256;
-    if (!header_[0x60] || !header_[0x61]) return "this Wii image is encrypted, which is not supported: only decrypted ones (NKit) are";
     std::array<std::uint8_t, 32> groups{};
     if (!read(kTables, groups)) return "no partition table";
     for (std::size_t g = 0; g < 4 && !partition_; ++g) {
@@ -91,9 +96,64 @@ std::string Disc::open_partition() {
     if (data >= size_) return "the partition's data is outside the file";
     // A disc cut to what it has: the size in the header can be more than what there is.
     size_ = std::min(size_ - data, std::uint64_t{be32(h, 0x2BC)} << 2);
+    const bool encrypted = !header_[0x61];
+    if (encrypted != !header_[0x60]) return "its data is neither as on the disc nor in the clear";
+    if (encrypted) {
+        if (const auto wrong = unlock(); !wrong.empty()) return wrong;
+        size_ = size_ / kCluster * kClusterData;
+    }
     data_ = data;
     wii_ = true;
-    if (!read(0, header_) || be32(header_, 0x18) != kWiiMagic) return "the game partition has no disc header";
+    if (!read(0, header_) || be32(header_, 0x18) != kWiiMagic)
+        return encrypted ? "the common key is not the right one" : "the game partition has no disc header";
+    return {};
+}
+
+std::string Disc::unlock() {
+    std::string text;
+    std::error_code ec;
+    for (const auto& folder : {path_.parent_path(), path_.parent_path().parent_path()}) {
+        std::ifstream file(folder / "common-key.bin", std::ios::binary);
+        if (!file) continue;
+        text.assign(std::istreambuf_iterator<char>(file), {});
+        break;
+    }
+    if (text.empty()) return "it is encrypted, and there is no file common-key.bin with the console's key beside it";
+    wii::Aes::Block common{};
+    if (text.size() == common.size()) {
+        std::ranges::transform(text, common.begin(), [](char c) { return static_cast<std::uint8_t>(c); });
+    } else {
+        std::size_t digits = 0;
+        for (const char c : text) {
+            const int value = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+            if (value < 0) continue;
+            if (digits < 32) common[digits / 2] = static_cast<std::uint8_t>(common[digits / 2] << 4 | value);
+            ++digits;
+        }
+        if (digits != 32) return "common-key.bin does not have 16 bytes or 32 hexadecimal digits";
+    }
+    wii::Aes::Block key{}, iv{};
+    std::copy_n(ticket_.begin() + 0x1BF, key.size(), key.begin());
+    std::copy_n(ticket_.begin() + 0x1DC, 8, iv.begin());
+    wii::Aes(common).decrypt(iv, key);
+    key_.emplace(key);
+    cluster_.resize(kClusterData);
+    return {};
+}
+
+std::string Disc::open_blocks() {
+    std::array<std::uint8_t, 16> h{};
+    if (!read(0, h) || be32(h, 0) != 0x57424653) return {};  // "WBFS"
+    constexpr std::uint64_t kLargest = 143432ull * 2 * 0x8000;
+    const unsigned sector = h[8], shift = h[9];
+    if (sector < 9 || sector > 16 || shift < 15 || shift > 28 || !h[12]) return "a WBFS file with no disc";
+    const auto count = static_cast<std::size_t>((kLargest + (1ull << shift) - 1) >> shift);
+    std::vector<std::uint8_t> table(count * 2);
+    if (!read((1ull << sector) + 0x100, table)) return "a WBFS file cut short";
+    blocks_.resize(count);
+    for (std::size_t i = 0; i < count; ++i) blocks_[i] = static_cast<std::uint16_t>(table[2 * i] << 8 | table[2 * i + 1]);
+    block_shift_ = shift;
+    size_ = std::uint64_t{count} << shift;
     return {};
 }
 
@@ -172,7 +232,10 @@ void Disc::warm() {
     MEMORYSTATUSEX memory{};
     memory.dwLength = sizeof memory;
     constexpr std::uint64_t kLeftFree = 2ull << 30;
-    if (!GlobalMemoryStatusEx(&memory) || memory.ullAvailPhys < data_ + size_ + kLeftFree) return;
+    std::error_code ec;
+    const std::uint64_t size = std::filesystem::file_size(path_, ec);
+    if (ec) return;
+    if (!GlobalMemoryStatusEx(&memory) || memory.ullAvailPhys < size + kLeftFree) return;
     warmer_ = std::thread([this] {
         // The disk too serves what this thread asks for after everybody else.
         SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
@@ -184,9 +247,48 @@ void Disc::warm() {
 #endif
 }
 
+// `offset` is in the partition's data once it is known, before that in the image.
 bool Disc::read_file(std::uint64_t offset, std::span<std::uint8_t> out) {
+    if (!key_ || !wii_ || !data_) return read_image(data_ + offset, out);
+    while (!out.empty()) {
+        const auto number = offset / kClusterData, from = offset % kClusterData;
+        if (number != cluster_number_) {
+            cluster_number_ = ~0ull;
+            std::array<std::uint8_t, 0x400> hashes;
+            const auto at = data_ + number * kCluster;
+            if (!read_image(at, hashes) || !read_image(at + hashes.size(), cluster_)) return false;
+            wii::Aes::Block iv;
+            std::copy_n(hashes.begin() + 0x3D0, iv.size(), iv.begin());
+            key_->decrypt(iv, cluster_);
+            cluster_number_ = number;
+        }
+        const auto count = std::min<std::size_t>(out.size(), kClusterData - from);
+        std::copy_n(cluster_.begin() + static_cast<std::ptrdiff_t>(from), count, out.begin());
+        out = out.subspan(count);
+        offset += count;
+    }
+    return true;
+}
+
+bool Disc::read_image(std::uint64_t offset, std::span<std::uint8_t> out) {
+    while (!blocks_.empty() && !out.empty()) {
+        const auto number = offset >> block_shift_, from = offset & ((1ull << block_shift_) - 1);
+        const auto count = std::min<std::uint64_t>(out.size(), (1ull << block_shift_) - from);
+        const auto part = out.first(static_cast<std::size_t>(count));
+        if (number >= blocks_.size()) return false;
+        if (!blocks_[number]) {
+            std::ranges::fill(part, std::uint8_t{0});
+        } else {
+            file_.clear();
+            file_.seekg(static_cast<std::streamoff>((std::uint64_t{blocks_[number]} << block_shift_) + from));
+            if (!file_.read(reinterpret_cast<char*>(part.data()), static_cast<std::streamsize>(part.size()))) return false;
+        }
+        out = out.subspan(part.size());
+        offset += count;
+    }
+    if (out.empty()) return true;
     file_.clear();
-    file_.seekg(static_cast<std::streamoff>(data_ + offset));
+    file_.seekg(static_cast<std::streamoff>(offset));
     file_.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
     if (!file_) {
         file_.clear();

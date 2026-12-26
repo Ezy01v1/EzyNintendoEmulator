@@ -56,7 +56,7 @@ void Pi::write32(std::uint32_t offset, std::uint32_t value) {
             update_line();
             return;
         case 0x04:
-            mask_ = value & kMaskableBits;
+            mask_ = value & maskable_;
             update_line();
             return;
         case 0x0C: fifo_base_ = value & kFifoMask; return;

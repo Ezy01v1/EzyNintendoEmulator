@@ -99,7 +99,7 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
         ios_ = std::make_unique<wii::Ios>(scheduler_, *hollywood_, memory_.mem1(), *disc_);
         memory_.map_mmio(MmioBlock::Ipc, hollywood_.get());
         pi_.set_wii();
-        wii::wii_boot(cpu_, memory_, *disc_);
+        wii::wii_boot(cpu_, memory_, *disc_, {.seconds_since_2000 = Exi::host_rtc()});
     } else {
         hle_boot(cpu_, memory_, *disc_);
     }

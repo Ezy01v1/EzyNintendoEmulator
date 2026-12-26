@@ -21,6 +21,7 @@ std::optional<Console> disc_console(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
     std::array<char, 0x20> header{};
     if (!file.read(header.data(), header.size())) return std::nullopt;
+    if (std::string_view(header.data(), 4) == "WBFS") return Console::Wii;
     const auto word = [&](std::size_t at) {
         std::uint32_t value = 0;
         for (std::size_t i = 0; i < 4; ++i) value = value << 8 | static_cast<std::uint8_t>(header[at + i]);
@@ -63,7 +64,7 @@ std::optional<Console> console_of(const std::filesystem::path& path) {
     if (ext == ".gb" || ext == ".gbc") return Console::GameBoy;
     if (ext == ".gba") return Console::Gba;
     if (ext == ".z64" || ext == ".v64" || ext == ".n64") return Console::N64;
-    if (ext == ".iso" || ext == ".gcm") return disc_console(path);
+    if (ext == ".iso" || ext == ".gcm" || ext == ".wbfs") return disc_console(path);
     return std::nullopt;
 }
 

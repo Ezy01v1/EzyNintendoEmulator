@@ -38,7 +38,7 @@ public:
     static constexpr unsigned kGpuError = 0, kRsw = 1, kDi = 2, kSi = 3, kExi = 4, kAi = 5, kDsp = 6, kMi = 7,
                               kVi = 8, kPeToken = 9, kPeFinish = 10, kCp = 11, kDebug = 12, kHsp = 13, kIpc = 14,
                               kRswState = 16;
-    static constexpr std::uint32_t kMaskableBits = 0x7FFF;  // bits 0-14
+    static constexpr std::uint32_t kMaskableBits = 0x3FFF;  // bits 0-13
     static constexpr std::uint32_t kRevision = 0x246500B1;  // FLIPPER_REV_C
     static constexpr std::uint32_t kFifoMask = 0x1FFFFFE0;
     static constexpr std::size_t kCauseCount = 17;  // bit numbers 0..16, for the per-cause counters
@@ -73,7 +73,10 @@ public:
         fifo_wrapped_ = true;
     }
     // There that is bit 29: its addresses are longer.
-    void set_wii() { wrap_bit_ = 1u << 29; }
+    void set_wii() {
+        wrap_bit_ = 1u << 29;
+        maskable_ = kMaskableBits | 1u << kIpc;
+    }
     [[nodiscard]] std::uint32_t reset_code() const { return reset_code_; }
 
     std::uint16_t read16(std::uint32_t offset) override;
@@ -88,7 +91,7 @@ private:
     std::uint32_t mask_ = 0;
     std::uint32_t fifo_base_ = 0, fifo_end_ = 0, fifo_wptr_ = 0;
     bool fifo_wrapped_ = false;
-    std::uint32_t wrap_bit_ = 1u << 26;
+    std::uint32_t wrap_bit_ = 1u << 26, maskable_ = kMaskableBits;
     std::uint32_t reset_code_ = 0;
     bool line_ = false;
     std::array<std::uint64_t, kCauseCount> counts_{};
