@@ -203,6 +203,9 @@ TEST_CASE("mtspr DMAL moves locked-cache lines to and from MEM1") {
     Gekko cpu(memory);
     cpu.set_msr(0);
     cpu.set_spr(ezy::gc::spr::kHid2, Gekko::kHid2Lce);
+    // In one piece where the CPU reaches both sides, or word by word through the bus.
+    SUBCASE("through the bus") {}
+    SUBCASE("directly") { cpu.set_fastmem(memory.mem1()); }
     using namespace ppc;
     for (std::uint32_t i = 0; i < 0x40; i += 4) memory.write32(0x10000 + i, 0xA0000000 | i);
 

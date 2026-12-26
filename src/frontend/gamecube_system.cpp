@@ -12,6 +12,7 @@
 #include "gc/gekko/gekko.hpp"
 #include "gc/gx/backend.hpp"
 #include "gc/gx_d3d11/d3d11_backend.hpp"
+#include "gc/gx_d3d11/png_file.hpp"
 #include "gc/pi.hpp"
 #include "gc/disc.hpp"
 #include "gc/gx/deferred_copies.hpp"
@@ -99,7 +100,7 @@ std::unique_ptr<gc::gx::Backend> make_gx_backend(bool anisotropic, const std::fi
 std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::path& disc, bool cpu_jit,
                                                        bool idle_skip, bool threaded_gx, bool anisotropic,
                                                        bool async_copies, const std::filesystem::path& shader_cache, int scale,
-                                                       const std::filesystem::path& card) {
+                                                       const std::filesystem::path& card, bool textures) {
     // On by default: where one is missing, the game still runs, slower.
     if (cpu_jit && !gc::GekkoJit::available()) {
         std::cerr << "Warning: the GameCube CPU JIT is unavailable in this build; interpreting.\n";
@@ -127,8 +128,11 @@ std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::pa
     machine->set_threaded_gx(threaded_gx);
     machine->set_deferred_copies(async_copies);
     machine->disc().warm();
-    return std::unique_ptr<GameCubeSystem>(new GameCubeSystem(disc, std::move(machine), cpu_jit, idle_skip, threaded_gx, anisotropic,
-                                                                    async_copies, shader_cache, scale, card));
+    std::unique_ptr<GameCubeSystem> system(new GameCubeSystem(disc, std::move(machine), cpu_jit, idle_skip, threaded_gx, anisotropic,
+                                                              async_copies, shader_cache, scale, card));
+    system->textures_ = textures;
+    system->load_textures();
+    return system;
 }
 
 template <typename F>
@@ -148,7 +152,40 @@ void GameCubeSystem::run_frame() {
     collect_audio();
 }
 
+std::filesystem::path GameCubeSystem::code_path() const {
+    if (shader_cache_.empty() || !gc_->cpu_jit()) return {};
+    std::string id = gc_->disc().game_id();
+    for (char& c : id)
+        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z'))) c = '_';
+    return shader_cache_.parent_path() / "gc-code" / (id + ".bin");
+}
+
+void GameCubeSystem::load_textures() {
+    if (!textures_ || shader_cache_.empty()) return;
+    const auto folder = gc::gx::TexturePack::folder_of(shader_cache_.parent_path() / "textures", gc_->disc().game_id());
+    if (gc_->set_texture_pack(folder, gc::gx::read_png))
+        std::cerr << "Texture pack: " << gc_->texture_pack()->size() << " pictures in " << folder.string() << '\n';
+}
+
+void GameCubeSystem::load_code() {
+    const auto path = code_path();
+    if (path.empty()) return;
+    auto blocks = gc::load_known_code(path);
+    code_blocks_ = blocks.size();
+    gc_->set_known_code(std::move(blocks));
+}
+
+void GameCubeSystem::save_code() {
+    const auto path = code_path();
+    if (path.empty()) return;
+    const auto& blocks = gc_->cpu_jit()->known_code();
+    if (blocks.size() == code_blocks_) return;
+    if (gc::save_known_code(path, blocks)) code_blocks_ = blocks.size();
+    else std::cerr << "Could not write " << path.string() << '\n';
+}
+
 GameCubeSystem::~GameCubeSystem() {
+    save_code();
     if (card_ && gc_->exi().card()) card_->update(*gc_->exi().card(), true);
 }
 
@@ -178,6 +215,7 @@ void GameCubeSystem::step_instruction() {
 }
 
 void GameCubeSystem::reset() {
+    save_code();
     if (card_ && gc_->exi().card()) card_->update(*gc_->exi().card(), true);
     try {
         if (auto machine = gc::GameCube::create(disc_, make_gx_backend(anisotropic_, shader_cache_, scale_))) {
@@ -192,6 +230,8 @@ void GameCubeSystem::reset() {
                 card_.emplace(card_->path());  // the new card counts its writes from 0
                 insert_card();
             }
+            load_code();
+            load_textures();
             gc_->dsp().collect_samples(true);
             stop_reason_.clear();
         }

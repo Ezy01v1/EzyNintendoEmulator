@@ -1,8 +1,11 @@
 #include <doctest/doctest.h>
 
 #include <array>
+#include <filesystem>
+#include <vector>
 
 #include "gc/gx_d3d11/d3d11_backend.hpp"
+#include "gc/gx_d3d11/png_file.hpp"
 
 namespace gx = ezy::gc::gx;
 
@@ -63,4 +66,63 @@ TEST_CASE("WARP: textured quad with clamp, repeat, mirror and linear filtering")
     CHECK(sample(0.375f, gx::TextureWrap::Clamp) == red);
     // With zero gradients, magnification still reads the first level.
     CHECK(sample(0.25f, gx::TextureWrap::Clamp, true) == red);
+}
+
+TEST_CASE("WARP: a pack's picture of any size is drawn where the texture was") {
+    auto backend = gx::make_d3d11_backend(true);
+    gx::DrawState draw;
+    draw.pixel.texgens = 1;
+    draw.pixel.stage[0].texture = true;
+    draw.pixel.stage[0].color = 0x08FFF8;
+    draw.pixel.stage[0].alpha = 0x08FFC0;
+    draw.constants.texdims[0] = {4, 4, 4, 4};  // the console's
+    std::array<gx::ClipVertex, 6> vertices{};
+    constexpr float corners[6][2]{{-1, 1}, {1, 1}, {-1, -1}, {-1, -1}, {1, 1}, {1, -1}};
+    const auto sample = [&](float u) {
+        for (std::size_t i = 0; i < vertices.size(); ++i) {
+            vertices[i].pos[0] = corners[i][0], vertices[i].pos[1] = corners[i][1], vertices[i].pos[3] = 1;
+            vertices[i].tex[0][0] = u, vertices[i].tex[0][1] = 0.1f, vertices[i].tex[0][2] = 1;
+        }
+        backend->draw(draw, vertices);
+        std::array<std::uint32_t, 1> pixel{};
+        backend->read_color({1, 1, 1, 1}, pixel);
+        return pixel.front();
+    };
+    gx::PackPicture picture;
+    picture.width = 8, picture.height = 4;
+    SUBCASE("plain") {
+        for (int i = 0; i < 8 * 4; ++i) {
+            const bool left = i % 8 < 4;
+            for (const int c : {left ? 255 : 0, 0, left ? 0 : 255, 255}) picture.bytes.push_back(static_cast<std::uint8_t>(c));
+        }
+        SUBCASE("with its smaller levels") { gx::add_levels(picture); }
+    }
+    SUBCASE("compressed") {
+        picture.format = gx::PackPicture::Format::Bc1;
+        // A block of red and one of blue, in RGB565.
+        picture.bytes = {0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0, 0x1F, 0x00, 0x1F, 0x00, 0, 0, 0, 0};
+    }
+    const auto made = backend->make_pack_texture(picture);
+    REQUIRE(made);
+    draw.textures[0] = backend->add_pack_texture(made);
+    CHECK(sample(0.25f) == 0xFF0000FF);
+    CHECK(sample(0.75f) == 0xFFFF0000);
+    picture.bytes.resize(3);
+    CHECK(backend->make_pack_texture(picture) == nullptr);
+    CHECK(backend->pack_budget() >= 64u << 20);
+}
+
+TEST_CASE("a .png keeps its colours and transparency") {
+    const auto path = std::filesystem::temp_directory_path() / "ezy_png_test.png";
+    const std::vector<std::uint32_t> texels{0xFF0000FF, 0x8000FF00, 0x00FF0000, 0x01020304};
+    REQUIRE(gx::write_png(path, 2, 2, texels));
+    const auto picture = gx::read_png(path);
+    std::filesystem::remove(path);
+    REQUIRE(picture);
+    CHECK(picture->width == 2);
+    CHECK(picture->levels == 1);
+    REQUIRE(picture->bytes.size() == 16);
+    CHECK(std::vector<std::uint8_t>(picture->bytes.begin(), picture->bytes.begin() + 8) == std::vector<std::uint8_t>{255, 0, 0, 255, 0, 255, 0, 128});
+    CHECK(std::vector<std::uint8_t>(picture->bytes.begin() + 8, picture->bytes.end()) == std::vector<std::uint8_t>{0, 0, 255, 0, 4, 3, 2, 1});
+    CHECK_FALSE(gx::read_png(path));
 }

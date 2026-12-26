@@ -35,8 +35,10 @@ constexpr std::uint32_t kBlockWords = 64;
 static_assert(kBlockWords < 128);
 constexpr std::uint32_t kStoredPc = 0x80000000u;
 constexpr std::uint32_t pc_delta(std::uint32_t bytes) { return bytes << 5; }
-constexpr std::size_t kArenaBudget = 32 * 1024 * 1024;
-constexpr std::size_t kCodeBudget = 128 * 1024 * 1024; // allocated as blocks are compiled
+constexpr std::size_t kArenaBudget = 96 * 1024 * 1024;
+constexpr std::size_t kCodeBudget = 384 * 1024 * 1024; // used as blocks are compiled
+// Of it, what prepare() may use for the blocks earlier sessions ran, and for the ones that may never run.
+constexpr std::size_t kKnownBudget = 256 * 1024 * 1024, kGuessedBudget = 192 * 1024 * 1024;
 constexpr std::uint32_t kPageBytes = 1u << jit::CodePages::kPageShift;
 // The write-gather pipe through the SDK's uncached mapping, as an offset from 0x80000000.
 constexpr std::uint32_t kPipeWindow = 0xC0000000u + Memory::kPipeBase - 0x80000000u;
@@ -110,14 +112,6 @@ std::uint64_t arithmetic(jit::Context* ctx, std::uint64_t op, std::uint64_t word
 
 std::uint64_t leading_zeros(jit::Context*, std::uint64_t value, std::uint64_t, std::uint64_t) noexcept {
     return static_cast<unsigned>(std::countl_zero(static_cast<std::uint32_t>(value)));
-}
-
-// The instruction in the low half, how much of the RAM the block may reach directly in the high one.
-template <bool Store, bool One>
-std::uint64_t quantized_transfer(jit::Context* ctx, std::uint64_t what, std::uint64_t page, std::uint64_t ea) noexcept {
-    return !GekkoOps::try_psq<Store, One>(*static_cast<Gekko*>(ctx->user), static_cast<std::uint32_t>(what),
-                                          static_cast<std::uint32_t>(ea), {ctx->ram, static_cast<std::size_t>(what >> 32)},
-                                          static_cast<std::uint32_t>(page), ctx->scratchpad);
 }
 
 // Context::far_ram, at an offset from 0x80000000: what the pages or another BAT map.
@@ -505,8 +499,8 @@ private:
     // A paired transfer in the format its GQR has when it runs.
     void quantized(std::uint32_t word, std::uint32_t offset, Value ea, bool update, bool is_store, bool one) {
         flush_gprs();
-        const auto helper = is_store ? (one ? quantized_transfer<true, true> : quantized_transfer<true, false>)
-                                     : (one ? quantized_transfer<false, true> : quantized_transfer<false, false>);
+        const auto helper = is_store ? (one ? GekkoOps::transfer_pair<true, true> : GekkoOps::transfer_pair<true, false>)
+                                     : (one ? GekkoOps::transfer_pair<false, true> : GekkoOps::transfer_pair<false, false>);
         const auto failed = ir_.call(helper, wide(std::uint64_t{ram_size_} << 32 | word), wide(code_page_),
                                      ir_.convert(Op::Zext32, Type::I64, ea));
         ir_.exit_if(ir_.convert(Op::Trunc, Type::I32, failed), add_exit(offset, pc_delta(offset)));
@@ -899,6 +893,9 @@ bool GekkoJit::available() { return jit::available(); }
 void GekkoJit::flush() {
     for (std::size_t n = 1; n < linked_.size(); ++n) numbers_[linked_[n].physical >> 2] = 0;
     linked_.resize(1);
+    returns_.clear();
+    after_.clear();
+    next_target_ = 1;
     unlinked_.clear();
     std::fill_n(code_lines_, ram_.size() >> Mem1Writes::line_shift, std::uint8_t{0});
     cache_.flush();
@@ -968,7 +965,91 @@ GekkoJit::Translation& GekkoJit::translate(std::uint32_t physical, std::uint32_t
     t = {block->code.data(), block->fn, block->words, needs, physical, true, (key & kSplit) != 0};
     // run_chain() steps through cache loops without running them.
     if (linked) targets_[number] = t.fn && !(needs & kCacheLoop) ? reinterpret_cast<std::uintptr_t>(t.fn) : dispatcher_.miss;
+    // Nothing links to where a call comes back to, nor to the functions only called through a
+    // pointer, which are likely to follow the end of another one.
+    if (linked && t.fn && physical + 4 * t.words < ram_.size() && !numbers_[(physical + 4 * t.words) >> 2]) {
+        const auto end = instruction_word(t.code[t.words - 1]);
+        const auto opcode = end >> 26;
+        if (opcode == 16 || opcode == 18 || opcode == 19) (end & 1u ? returns_ : after_).push_back(physical + 4 * t.words);
+    }
     return t;
+}
+
+std::uint32_t GekkoJit::block_at(std::uintptr_t native) const {
+    const Translation* found = nullptr;
+    for (const auto& t : linked_) {
+        const auto at = reinterpret_cast<std::uintptr_t>(t.fn);
+        if (t.fn && at <= native && (!found || at > reinterpret_cast<std::uintptr_t>(found->fn))) found = &t;
+    }
+    constexpr std::uintptr_t kLongest = 16 * 1024;
+    return found && native - reinterpret_cast<std::uintptr_t>(found->fn) < kLongest ? 0x80000000u + found->physical : 0;
+}
+
+void GekkoJit::set_known_code(std::vector<KnownBlock> blocks) {
+    known_ = std::move(blocks);
+    known_keys_.clear();
+    for (const auto& b : known_) known_keys_.insert(b.hash ^ std::uint64_t{b.physical} << 32);
+    next_known_ = 0;
+    rest_ = 0;
+}
+
+void GekkoJit::remember(const Translation& t) {
+    constexpr std::size_t kMost = 200'000;
+    if (!t.fn || known_.size() >= kMost) return;
+    const auto hash = code_hash(reinterpret_cast<const std::uint8_t*>(t.code), t.words);
+    if (!known_keys_.insert(hash ^ std::uint64_t{t.physical} << 32).second) return;
+    known_.push_back({t.physical, static_cast<std::uint16_t>(t.words), static_cast<std::uint16_t>(t.split), hash});
+}
+
+void GekkoJit::prepare_block(std::uint32_t physical, bool split) {
+    auto& t = translate(physical, linked_key_ | (split ? kSplit : 0u));
+    ++prepared_;
+    if (!t.fn) return;
+    t.unused = true;
+    targets_[numbers_[physical >> 2]] = dispatcher_.miss;
+}
+
+bool GekkoJit::prepare(std::chrono::steady_clock::time_point until) {
+    if (!dispatcher_.enter || !linking_) return false;
+    const auto in_time = [&] { return std::chrono::steady_clock::now() < until; };
+    const auto limit = std::min(kFastRamSize, static_cast<std::uint32_t>(ram_.size()));
+    // Code is loaded over other code in many games: look at all of them again now and then.
+    if (rest_ > 0) {
+        --rest_;
+    } else {
+        while (next_known_ < known_.size() && cache_.code().used() < kKnownBudget) {
+            if (next_known_ % 64 == 0 && !in_time()) return true;
+            const auto b = known_[next_known_++];
+            if (b.physical + 4u * b.words > limit) continue;
+            if (const auto number = numbers_[b.physical >> 2]) {
+                const auto& t = linked_[number];
+                if (t.valid || t.cooling) continue;
+            }
+            if (code_hash(ram_.data() + b.physical, b.words) != b.hash) continue;
+            prepare_block(b.physical, b.split != 0);
+            pass_found_ = true;
+            if (!in_time()) return true;
+        }
+        next_known_ = 0;
+        if (!std::exchange(pass_found_, false)) rest_ = 30;
+    }
+    while (cache_.code().used() < kGuessedBudget && cache_.arena_bytes() < kArenaBudget / 2 && linked_.size() < kNumbers / 2) {
+        if (!in_time()) return true;
+        if (next_target_ >= linked_.size()) {
+            auto& more = returns_.empty() ? after_ : returns_;
+            if (more.empty()) return false;
+            auto at = more.back();
+            more.pop_back();
+            if (&more == &after_)  // functions may be aligned
+                for (int i = 0; i < 7 && at < limit && !(ram_[at] | ram_[at + 1] | ram_[at + 2] | ram_[at + 3]); ++i) at += 4;
+            if (at < limit) (void)number_of(at);
+            continue;
+        }
+        const auto& t = linked_[next_target_++];
+        if (t.words || t.physical >= limit) continue;
+        prepare_block(t.physical, false);
+    }
+    return false;
 }
 
 const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key, std::uint32_t number) {
@@ -1162,6 +1243,7 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
         drop_all();
         linked_key_ = full_ram;
     }
+    linking_ |= can_link;
     const auto limit = static_cast<std::uint32_t>(std::min<std::uint64_t>(cycle_limit, 1u << 30));
     std::uint32_t total = 0;
     while (limit - total >= min_words_) {
@@ -1188,16 +1270,28 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
         // Only cold transitions need the separate visit table.
         if (!trace && total && !known && !ready(start)) break;
         const bool current = known && (linked || same_code(*t));
-        if (!current) t = &translate(physical, t && t->split ? key | kSplit : key);
+        if (!current) {
+            t = &translate(physical, t && t->split ? key | kSplit : key);
+            if (linked) remember(*t);
+        } else if (linked && t->unused) {
+            t->unused = false;
+            if (!(t->requirements & kCacheLoop)) targets_[numbers_[physical >> 2]] = reinterpret_cast<std::uintptr_t>(t->fn);
+            ++prepared_used_;
+            remember(*t);
+        }
         // The OS switches the FPU off in the threads that have not used it. What comes before the
         // first floating-point instruction, which may not even run, does not have to wait for it.
-        if (t->fn && !t->split && (t->requirements & unavailable & ~kNeedsRam)) t = &translate(physical, key | kSplit);
+        if (t->fn && !t->split && (t->requirements & unavailable & ~kNeedsRam)) {
+            t = &translate(physical, key | kSplit);
+            if (linked) remember(*t);
+        }
         // Links must not come back here before the next cooldown ends.
         const auto cool_down = [&](std::uint32_t pc, Translation& failed) {
             if (trace) return;
             if (failed.fn) pause(pc);
             else cool(pc);
             failed.valid = false;
+            failed.cooling = true;
             if (linked) targets_[numbers_[failed.physical >> 2]] = dispatcher_.miss;
         };
         if (t->fn && t->words > limit - total) break;

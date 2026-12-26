@@ -71,6 +71,7 @@ struct TextureKey {
     unsigned levels = 1;
     bool operator==(const TextureKey&) const = default;
 };
+struct PackPicture;
 // A texture the backend created; id 0 is "no texture".
 struct TextureHandle {
     std::uint32_t id = 0;
@@ -272,6 +273,12 @@ public:
     // Each level is in row order with 0xAABBGGRR texels.
     virtual TextureHandle texture(const TextureKey& key, int w, int h, std::span<const std::uint32_t> rgba8) = 0;
     virtual void release_texture(TextureHandle) noexcept {}
+    // A picture of a texture pack on the GPU, or nothing if it cannot be. On any thread, at any time.
+    virtual std::shared_ptr<void> make_pack_texture(const PackPicture&) { return {}; }
+    // How many bytes of them it can hold and still have room for the game.
+    [[nodiscard]] virtual std::size_t pack_budget() const { return std::size_t{1} << 30; }
+    // That picture as a texture to draw with. It can be added more than once.
+    virtual TextureHandle add_pack_texture(const std::shared_ptr<void>&) { return {}; }
 
 protected:
     std::uint64_t post(Work work) {

@@ -4,7 +4,7 @@ Este archivo es la memoria compartida del proyecto entre PCs y cuentas de Claude
 **Claude: léelo al empezar cada sesión y actualízalo al terminar** (qué se hizo, qué quedó pendiente).
 Responder siempre en español; código, commits y PRs en inglés.
 
-_Última actualización: 2026-12-24_
+_Última actualización: 2026-12-26_
 
 > **Perfil actualizado y SHADE (2026-11-15): nuevo atajo descartado.**
 > Con rectángulos constantes ya activos: 8258 muestras, 0 errores de captura;
@@ -2207,7 +2207,7 @@ En la ventana, 100 % en la azotea con el disco sin leer.
 
 **Pendiente**
 - [ ] Que el usuario pruebe una pelea: no se reprodujo ninguna con el guion.
-- [ ] Al entrar por primera vez en una zona el JIT traduce hasta 550 bloques de golpe (24 ms).
+- [x] Al entrar por primera vez en una zona el JIT traduce hasta 550 bloques de golpe (24 ms) (hecho el 2026-12-26).
 - [ ] Ideas del usuario para más adelante: texturas en alta definición (edificios más realistas) y mods.
       Hoy no hay nada de eso; el sitio sería `TextureCache`, por hash de la textura.
 
@@ -2241,12 +2241,70 @@ frena; para comparar velocidades, sin él y alternando las versiones.
 
 **Pendiente**, por orden
 - [ ] Que el usuario juegue en Ciudad Delfino y una pelea de Spider-Man 2, en la ventana y con su mando.
-- [ ] Double Dash: una copa entera; el vídeo de entrada va al 95-98 %.
+- [ ] Double Dash: una copa entera (el vídeo de entrada, hecho el 2026-12-26: ver la sección siguiente).
 - [ ] Guardar en Metroid Fusion y Luigi's Mansion, tras una estrella en Mario 64 y al acabar una misión en
       GoldenEye.
-- [ ] Tirones de unos 20 ms al entrar por primera vez en una zona (el JIT traduce de golpe).
-- [ ] Texturas en alta definición (idea del usuario).
-- [ ] `mac/frontend`: un cambio sin unir. Preguntar si aún lo quiere.
+- [x] Tirones de unos 20 ms al entrar por primera vez en una zona (hecho el 2026-12-26).
+- [x] Texturas en alta definición (hecho el 2026-12-26).
+- `mac/frontend`: un cambio sin unir, en espera (el usuario dijo que por ahora no).
+
+### 2026-12-26 — Tirones, guardados, juegos justos y texturas HD (rama `perf/stutter-saves-textures`)
+
+El usuario pidió los cuatro puntos de una vez y dejó Wii para el día siguiente.
+
+**Dos fallos de Luigi's Mansion que ya estaban en `main`** (salieron al probar los guardados)
+- **No arrancaba 1 de cada 12 veces** (pantalla negra). Venía de «Mario Sunshine en Ciudad Delfino»: los avisos
+  del PE llegan cuando el hilo gráfico pasa por ellos. (a) Dos «dibujado» antes de contestar el primero se
+  juntaban en un aviso: ahora hay uno por cada uno. (b) El aviso podía llegar mucho más tarde que en la consola
+  (al compilar un shader) y pillar al juego a mitad de otra orden: ahora tiene un plazo en ciclos, 12 por byte
+  enviado (`GxFifo::owe`). 135 arranques en frío sin un fallo.
+- **Se congelaba al saltar la primera escena con A.** Los bordes sin proteger de una copia del EFB se escriben
+  unos campos después, salvo los bytes que el juego cambió; escribir el mismo valor parecía no haber escrito.
+  Ahora, si cambió uno, no se toca ninguno (`DeferredCopies::reused`).
+
+**Tirones al entrar en zonas nuevas**
+- `GekkoJit::prepare()` traduce código en el tiempo que sobra antes de cada campo: primero lo que se usó en otras
+  sesiones (`gc-code/<id>.bin` en la carpeta de ezyemu) y luego adonde lleva lo ya traducido.
+- Spider-Man 2, entrada a la ciudad, a velocidad de consola: el peor campo traducía 68 ms; ahora 4,7 la primera vez
+  y 0,7 la segunda. Campos con más de 16,7 ms de retraso en la ciudad: de 48 a 4 y a 1.
+- Para medirlo: `ezy_gc_runner --pace --field-log x.csv --code-cache f` (`--no-prepare` para comparar).
+
+**Juegos justos** (campos por segundo sin ventana; 60 = 100 %)
+| | Antes | Ahora |
+|---|---|---|
+| Melee, combate | 52-59 | 89-95 |
+| Double Dash, vídeo de entrada | 57-59 | 63-65 |
+| GoldenEye, con la imagen | 59 | 65 |
+
+- **Melee** espera el cuadro siguiente en un bucle que pasa por varias funciones. `GameCube::prove_idle()` ejecuta una
+  vuelta vigilada en el intérprete; si deja registros y memoria igual y no preguntó nada a un dispositivo ni al
+  reloj, se saltan las demás hasta el evento siguiente. Vale para cualquier juego; imágenes idénticas.
+- **Double Dash:** `psq_l`/`psq_st` de enteros por un camino corto y el DMA de la caché bloqueada de una vez.
+- **N64, todos:** el filtro del VI va en tres hilos (`RowPool`) y enseñar un cuadro ya no espera a que el RDP acabe el
+  siguiente. En la ventana, GoldenEye pasa del 93-96 % al 97-99 %.
+- `ezy_gc_runner --sample x.csv --sample-guest` da el tiempo por bloque del juego.
+
+**Texturas HD** en el formato de los paquetes de Dolphin (`gx/texture_pack.*`)
+- Carpeta: `textures/<código del juego>` (o sus tres primeras letras) en la carpeta de ezyemu. Ajustes > Imagen tiene el
+  interruptor y un botón que la abre; en los ajustes propios de un juego, abre la suya.
+- `.png` y `.dds` (BC1, BC2, BC3, BC7 o sin comprimir). Los leen dos hilos y mientras tanto se ve la textura del juego.
+  Ocupan como mucho la mitad de la memoria de la gráfica. Mejor `.dds`: cabe cuatro veces más.
+- Los nombres coinciden con los de dos paquetes públicos (Luigi's Mansion y Twilight Princess, solo comparando la lista
+  de archivos). No se ha descargado ningún paquete: se probó con uno hecho a partir de las propias texturas del juego.
+- `ezy_gc_runner --dump-textures <carpeta>` las escribe con su nombre; `--texture-pack <carpeta>` usa un paquete.
+
+**Guardados comprobados** (copias de los juegos, con el mando virtual)
+- Metroid Fusion: en la sala de guardado, cerrar, abrir y ver la partida.
+- GoldenEye: al terminar una misión (abortada) se escribe y sigue tras cerrar. Mario 64: lo que guarda su menú sigue
+  tras cerrar; es la misma memoria que usa una estrella, pero no se consiguió ninguna.
+- Luigi's Mansion: se jugó hasta la galería del profesor sin llegar a que ofreciera guardar.
+
+**Pendiente**
+- [ ] Que el usuario juegue Spider-Man 2 (una pelea), Ciudad Delfino y Luigi's Mansion con su mando.
+- [ ] Que baje un paquete de texturas real y lo pruebe (Spider-Man 2 es `GK2E52`).
+- [ ] Guardar en Luigi's Mansion; una estrella en Mario 64; una copa entera de Double Dash.
+- [ ] Texturas HD en N64: antes habría que dibujarlo en la gráfica.
+- `mac/frontend` queda en espera: el usuario dijo que por ahora no (2026-12-26).
 
 **Wii: sin empezar.** `E:\Rom nintendo\WII` está vacía: no hay con qué probar. Lo que se aprovecha es
 casi todo lo de GameCube (la CPU y la gráfica son las mismas, 1,5 veces más rápidas). Lo que falta:

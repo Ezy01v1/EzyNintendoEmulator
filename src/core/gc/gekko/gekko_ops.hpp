@@ -20,6 +20,7 @@
 #include <cstdint>
 
 #include "gc/gekko/gekko.hpp"
+#include "jit/context.hpp"
 
 namespace ezy::gc {
 
@@ -144,6 +145,10 @@ public:
     template <bool Store, bool One>
     static bool try_psq(Gekko& cpu, std::uint32_t word, std::uint32_t ea, std::span<std::uint8_t> ram,
                         std::uint32_t code_page, std::uint8_t* locked_cache) noexcept;
+    // The same for native code (a jit::Helper): 0 if it was done. `what` has the instruction in its
+    // low half and the size of `ram` in the high one, `page` the code page.
+    template <bool Store, bool One>
+    static std::uint64_t transfer_pair(jit::Context* ctx, std::uint64_t what, std::uint64_t page, std::uint64_t ea) noexcept;
     static std::uint8_t read8(Gekko& cpu, std::uint32_t ea) { return read<std::uint8_t, &Gekko::read8>(cpu, ea); }
     static std::uint16_t read16(Gekko& cpu, std::uint32_t ea) { return read<std::uint16_t, &Gekko::read16>(cpu, ea); }
     static std::uint32_t read32(Gekko& cpu, std::uint32_t ea) { return read<std::uint32_t, &Gekko::read32>(cpu, ea); }

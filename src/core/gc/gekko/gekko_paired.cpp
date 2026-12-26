@@ -339,10 +339,15 @@ void op_psq_stx(Gekko& cpu, u32 w) {
 #if defined(_M_X64) || defined(__SSE2__)
 // One or two values from or to host memory: the arithmetic of dequantize() and quantize(), with
 // the host rounding in FPSCR[RN]'s mode. `type` is an integer one, 4 to 7.
-__m128i swap_halves(__m128i v) { return _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8)); }
+#if defined(_MSC_VER) && !defined(__clang__)
+#define EZY_INLINE __forceinline
+#else
+#define EZY_INLINE inline __attribute__((always_inline))
+#endif
+EZY_INLINE __m128i swap_halves(__m128i v) { return _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8)); }
 
 template <bool One>
-void load_integers(PairedSingle& to, const std::uint8_t* from, u32 type, float factor) {
+EZY_INLINE void load_integers(PairedSingle& to, const std::uint8_t* from, u32 type, __m128 factor) {
     __m128i v;
     int raw = 0;
     if (type & 1) {
@@ -356,15 +361,15 @@ void load_integers(PairedSingle& to, const std::uint8_t* from, u32 type, float f
         v = _mm_unpacklo_epi16(v, v);
         v = type == kQuantU8 ? _mm_srli_epi32(v, 24) : _mm_srai_epi32(v, 24);
     }
-    auto d = _mm_cvtps_pd(_mm_mul_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(factor)));
+    auto d = _mm_cvtps_pd(_mm_mul_ps(_mm_cvtepi32_ps(v), factor));
     if constexpr (One) d = _mm_move_sd(_mm_set1_pd(1.0), d);
     _mm_storeu_pd(&to.ps0, d);
 }
 template <bool One>
-void store_integers(const PairedSingle& from, std::uint8_t* to, u32 type, float factor) {
+EZY_INLINE void store_integers(const PairedSingle& from, std::uint8_t* to, u32 type, __m128 factor) {
     static constexpr float kLow[]{0.0f, 0.0f, -128.0f, -32768.0f}, kHigh[]{255.0f, 65535.0f, 127.0f, 32767.0f};
-    auto v = _mm_mul_ps(_mm_cvtpd_ps(_mm_loadu_pd(&from.ps0)), _mm_set1_ps(factor));
-    const auto number = _mm_cmpord_ps(v, v);
+    auto v = _mm_mul_ps(_mm_cvtpd_ps(_mm_loadu_pd(&from.ps0)), factor);
+    const auto number = _mm_cmpord_ps(v, v);  // 0 for a NaN
     v = _mm_and_ps(_mm_min_ps(_mm_max_ps(v, _mm_set1_ps(kLow[type & 3])), _mm_set1_ps(kHigh[type & 3])), number);
     const auto lanes = static_cast<u64>(_mm_cvtsi128_si64(_mm_cvttps_epi32(v)));
     const auto first = static_cast<u32>(lanes), second = static_cast<u32>(lanes >> 32);
@@ -375,6 +380,12 @@ void store_integers(const PairedSingle& from, std::uint8_t* to, u32 type, float 
         const u32 both = (first & 0xFF) | (second & 0xFF) << 8;
         std::memcpy(to, &both, One ? 1 : 2);
     }
+}
+// scale_factor() of the field at bits 8 to 13 of a format, in every lane.
+template <bool Load>
+EZY_INLINE __m128 host_factor(u32 format) {
+    const auto scale = static_cast<int>(format << 18) >> 26;
+    return _mm_castsi128_ps(_mm_set1_epi32((127 + (Load ? -scale : scale)) << 23));
 }
 u32 host_word(const std::uint8_t* from) {
     return u32{from[0]} << 24 | u32{from[1]} << 16 | u32{from[2]} << 8 | from[3];
@@ -395,6 +406,8 @@ template <bool One>
 void load_integers(PairedSingle&, const std::uint8_t*, u32, float) {}
 template <bool One>
 void store_integers(const PairedSingle&, std::uint8_t*, u32, float) {}
+template <bool Load>
+float host_factor(u32) { return 1; }
 void load_floats(PairedSingle&, const std::uint8_t*, bool) {}
 void store_floats(const PairedSingle&, std::uint8_t*, bool) {}
 constexpr bool kHostTransfers = false;
@@ -426,7 +439,7 @@ bool GekkoOps::try_psq(Gekko& cpu, std::uint32_t word, std::uint32_t ea, std::sp
         return false;
     }
     if constexpr (kHostTransfers) {
-        const auto factor = scale_factor(format >> 8 & 63, !Store);
+        const auto factor = host_factor<!Store>(format);
         auto& reg = fpr(cpu, rd(word));
         if constexpr (Store) {
             const u32 bytes = (type == kQuantFloat ? 4u : type & 1 ? 2u : 1u) << (One ? 0 : 1);
@@ -442,6 +455,59 @@ bool GekkoOps::try_psq(Gekko& cpu, std::uint32_t word, std::uint32_t ea, std::sp
     else load_quantized(cpu, word, ea, One, index);
     return true;
 }
+
+template <bool Store, bool One>
+std::uint64_t GekkoOps::transfer_pair(jit::Context* ctx, std::uint64_t what, std::uint64_t page, std::uint64_t ea) noexcept {
+    auto& cpu = *static_cast<Gekko*>(ctx->user);
+    const auto word = static_cast<u32>(what);
+#if defined(_M_X64) || defined(__SSE2__)
+    // Integers in RAM or the locked cache, what video and packed models are made of.
+    const auto format = cpu.s_.gqr[(word >> 26) == 4 ? x_gqr(word) : d_gqr(word)] >> (Store ? 0 : 16);
+    const auto type = format & 7u;
+    if (type >= 4) {
+        const u32 reach = (type & 1 ? 2u : 1u) << (One ? 0 : 1);
+        const auto offset = static_cast<u32>(ea) - 0x80000000u, scratch = static_cast<u32>(ea) - Memory::kLockedCacheBase;
+        std::uint8_t* at = nullptr;
+        if (offset < static_cast<u32>(what >> 32) - 8) {
+            if constexpr (Store) {
+                // Within one page, not the block's own, and where no code was translated.
+                const auto& writes = cpu.bus_.mem1_writes();
+                const auto last = offset + reach - 1;
+                if (writes.code_lines && (offset & ~4095u) != static_cast<u32>(page) && offset >> 12 == last >> 12 &&
+                    !(writes.code_lines[offset >> Mem1Writes::line_shift] | writes.code_lines[last >> Mem1Writes::line_shift])) {
+                    ++writes.generations[offset >> 12];
+                    at = ctx->ram + offset;
+                }
+            } else {
+                at = ctx->ram + offset;
+            }
+        } else if (ctx->scratchpad && scratch <= Memory::kLockedCacheSize - 8) {
+            at = ctx->scratchpad + scratch;
+        }
+        if (at) {
+            auto& reg = cpu.s_.fpr[rd(word)];
+            const auto factor = host_factor<!Store>(format);
+            const auto run = [&]<u32 Type>() {
+                if constexpr (Store) store_integers<One>(reg, at, Type, factor);
+                else load_integers<One>(reg, at, Type, factor);
+            };
+            switch (type) {
+            case kQuantU8: run.template operator()<kQuantU8>(); break;
+            case kQuantU16: run.template operator()<kQuantU16>(); break;
+            case kQuantS8: run.template operator()<kQuantS8>(); break;
+            default: run.template operator()<kQuantS16>(); break;
+            }
+            return 0;
+        }
+    }
+#endif
+    return !try_psq<Store, One>(cpu, word, static_cast<u32>(ea), {ctx->ram, static_cast<std::size_t>(what >> 32)},
+                                static_cast<u32>(page), ctx->scratchpad);
+}
+template std::uint64_t GekkoOps::transfer_pair<false, false>(jit::Context*, std::uint64_t, std::uint64_t, std::uint64_t) noexcept;
+template std::uint64_t GekkoOps::transfer_pair<false, true>(jit::Context*, std::uint64_t, std::uint64_t, std::uint64_t) noexcept;
+template std::uint64_t GekkoOps::transfer_pair<true, false>(jit::Context*, std::uint64_t, std::uint64_t, std::uint64_t) noexcept;
+template std::uint64_t GekkoOps::transfer_pair<true, true>(jit::Context*, std::uint64_t, std::uint64_t, std::uint64_t) noexcept;
 template bool GekkoOps::try_psq<false, false>(Gekko&, std::uint32_t, std::uint32_t, std::span<std::uint8_t>, std::uint32_t, std::uint8_t*) noexcept;
 template bool GekkoOps::try_psq<false, true>(Gekko&, std::uint32_t, std::uint32_t, std::span<std::uint8_t>, std::uint32_t, std::uint8_t*) noexcept;
 template bool GekkoOps::try_psq<true, false>(Gekko&, std::uint32_t, std::uint32_t, std::span<std::uint8_t>, std::uint32_t, std::uint8_t*) noexcept;

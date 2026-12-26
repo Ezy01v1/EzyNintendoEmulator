@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -12,6 +13,7 @@
 #include "gc/dsp.hpp"
 #include "gc/exi.hpp"
 #include "gc/gekko/gekko.hpp"
+#include "gc/gekko/known_code.hpp"
 #include "gc/gx/backend.hpp"
 #include "gc/gx/texture_cache.hpp"
 #include "gc/gx_fifo.hpp"
@@ -88,9 +90,20 @@ public:
     bool set_deferred_copies(bool enabled);
     [[nodiscard]] const gx::DeferredCopies* deferred_copies() const { return deferred_.get(); }
     [[nodiscard]] const GekkoJit* cpu_jit() const { return cpu_jit_.get(); }
+    // For the time left before the next field is due (see GekkoJit::prepare). False if there is
+    // nothing to do.
+    bool prepare_code(std::chrono::steady_clock::time_point until);
+    void set_known_code(std::vector<KnownBlock> blocks);
     [[nodiscard]] std::uint64_t jit_instructions() const { return jit_instructions_; }
     void set_idle_skip(bool enabled) { idle_skip_ = enabled; }
     [[nodiscard]] std::uint64_t idle_instructions() const { return idle_instructions_; }
+
+    // Draws with the pictures of a texture pack: the folder of this game's (TexturePack::open). An
+    // empty path: none. False if there are none there. Before the game runs.
+    bool set_texture_pack(const std::filesystem::path& folder, gx::TexturePack::ReadPng read_png);
+    [[nodiscard]] const gx::TexturePack* texture_pack() const { return texture_pack_.get(); }
+    [[nodiscard]] const gx::TextureCache& textures() const { return texture_cache_; }
+    void set_texture_seen(gx::TextureCache::Seen seen) { texture_cache_.set_seen(std::move(seen)); }
 
     // The picture the VI is showing: ARGB, the XFB's width (640 or less) and the frame's height
     // (see Vi::xfb_image).
@@ -149,6 +162,9 @@ private:
     [[nodiscard]] bool worth_native(std::uint32_t pc, std::uint32_t before);
     std::uint32_t run_jit_block(std::uint32_t& last);
     void skip_idle_loop();
+    // Longer loops that wait, through any number of functions: see prove_idle().
+    void skip_waiting();
+    [[nodiscard]] bool prove_idle(std::int64_t& looks);
     [[nodiscard]] gx::DrawState prepare_draw();
     void draw_now(std::span<const gx::PrimitiveRange> ranges, std::vector<gx::LoadedVertex>& vertices, gx::CullMode cull);
     void queue_batch(const gx::RawBatch& batch, bool in_mem1);
@@ -156,6 +172,7 @@ private:
 
     std::unique_ptr<Omissions> omissions_;  // before all that points at it
     std::unique_ptr<gx::Backend> backend_;  // before gx_, which points at it
+    std::unique_ptr<gx::TexturePack> texture_pack_;  // it uses the backend, and the cache uses it
     gx::TextureCache texture_cache_;
     std::unique_ptr<Disc> disc_;
     Memory memory_;
@@ -174,6 +191,15 @@ private:
     std::uint64_t jit_instructions_ = 0;
     bool idle_skip_ = false;
     std::uint64_t idle_instructions_ = 0;
+    // How many cycles one trip takes of the loop the Gekko is in, which changes nothing at all; 0: none
+    // is known, or something has happened since that can end it.
+    std::uint32_t waiting_trip_ = 0;
+    bool event_passed_ = false;            // since the last look for such a loop
+    // Instructions that looking for them may still take in the interpreter: at a place not known to
+    // be in one, each field gives a few; at the others, what was skipped pays for it.
+    std::int64_t looks_left_ = 0, looks_earned_ = 0;
+    std::vector<std::uint8_t> waits_;      // by code address / 64: how much a loop there deserves a look
+    MemoryWatch watch_;
     GxFifo gx_;
     // The draw state of the last batch, and what it was made from.
     std::shared_ptr<const gx::DrawState> last_draw_;

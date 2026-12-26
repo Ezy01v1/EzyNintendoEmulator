@@ -1,6 +1,7 @@
 #include "game_session.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 #include <fstream>
 #include <iostream>
@@ -35,7 +36,7 @@ std::unique_ptr<System> create_system(const Game& game, const ImageSettings& ima
         raise_process_priority();
         return GameCubeSystem::create(game.path, true, true, true, image.gc_anisotropic, true,
                                       folder.empty() ? std::filesystem::path{} : folder / "gc-shaders.bin", image.gc_scale,
-                                      gc::CardFile::beside(game.path));
+                                      gc::CardFile::beside(game.path), image.gc_textures);
     }
     std::ifstream file(game.path, std::ios::binary);
     if (!file) return nullptr;
@@ -94,6 +95,14 @@ GameSession::~GameSession() {
 
 double GameSession::wait_seconds() const {
     return std::max(0.0, system_->frame_seconds() - accumulator_ - seconds_since(previous_));
+}
+
+void GameSession::wait() {
+    constexpr double kMargin = 0.0005;  // what the console does may end a little late
+    if (const double spare = wait_seconds() - kMargin; spare > 0 && !paused_)
+        system_->use_spare_time(std::chrono::steady_clock::now() +
+                                std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(spare)));
+    SDL_DelayPrecise(static_cast<std::uint64_t>(wait_seconds() * 1e9));
 }
 
 bool GameSession::run() {

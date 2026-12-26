@@ -120,7 +120,7 @@ void Sampler::stop() {
     if (std::exchange(impl_->timer_period, false)) timeEndPeriod(1);
 }
 
-bool Sampler::write(const std::string& path, const std::string& native) {
+bool Sampler::write(const std::string& path, const std::function<std::string(std::uintptr_t)>& native) {
     stop();
     const auto process = GetCurrentProcess();
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS);
@@ -133,7 +133,7 @@ bool Sampler::write(const std::string& path, const std::string& native) {
         std::uint64_t total = 0;
         for (const auto& [location, count] : impl_->threads[index].samples) {
             const auto [address, outside] = location;
-            std::string name = outside ? native : "unresolved", file;
+            std::string name = outside ? native(address) : "unresolved", file;
             alignas(SYMBOL_INFO) std::byte storage[sizeof(SYMBOL_INFO) + MAX_SYM_NAME]{};
             auto* symbol = reinterpret_cast<SYMBOL_INFO*>(storage);
             symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
@@ -170,7 +170,7 @@ Sampler::Sampler() = default;
 Sampler::~Sampler() = default;
 bool Sampler::start(bool) { return false; }
 void Sampler::stop() {}
-bool Sampler::write(const std::string&, const std::string&) { return false; }
+bool Sampler::write(const std::string&, const std::function<std::string(std::uintptr_t)>&) { return false; }
 
 #endif
 

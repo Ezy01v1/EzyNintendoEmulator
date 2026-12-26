@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <functional>
 #include <utility>
 
+#include "n64/row_pool.hpp"
 #include "n64/vi_filter.hpp"
 
 #if defined(_M_X64) || defined(__SSE2__)
@@ -449,16 +451,9 @@ using EmitRow = void (*)(std::uint32_t*, const vi::Color*, const std::uint32_t*,
 
 }  // namespace
 
-void Vi::output(std::span<const std::uint8_t> rdram, const RdpHiddenBits* hidden, Image& img) const {
+Vi::Window Vi::window() const {
     const bool pal = region_ == Region::Pal;
-    img.width = kScreenWidth;
-    img.height = pal ? 576 : 480;
-    const std::size_t size = static_cast<std::size_t>(img.width) * static_cast<std::size_t>(img.height);
-    const int field_lines = img.height / 2;
-
-    const std::uint32_t ctrl = regs_[kCtrl];
-    const std::uint32_t type = ctrl & 3;
-    const bool interlaced = (ctrl & (1U << 6)) != 0;
+    const int field_lines = pal ? 288 : 240;
     const int h_start = static_cast<int>((regs_[kHVideo] >> 16) & 0x3FF), h_end = static_cast<int>(regs_[kHVideo] & 0x3FF);
     const int v_start = static_cast<int>((regs_[kVVideo] >> 16) & 0x3FF), v_end = static_cast<int>(regs_[kVVideo] & 0x3FF);
     int hres = h_end - h_start;
@@ -479,8 +474,33 @@ void Vi::output(std::span<const std::uint8_t> rdram, const RdpHiddenBits* hidden
     }
     hres = std::min(hres, kScreenWidth - column);
     vres = std::min(vres, field_lines - line);
+    return {hres, vres, column, line, x_start, y_start, x_add, y_add, (regs_[kCtrl] & 3) >= 2 && hres > 0 && vres > 0};
+}
 
-    if (type < 2 || hres <= 0 || vres <= 0) {
+std::pair<std::uint32_t, std::uint32_t> Vi::output_range() const {
+    const auto w = window();
+    if (!w.visible) return {0, 0};
+    // Every row it shows and the ones the filters look at, with the columns beyond the edges.
+    const auto width = static_cast<std::int64_t>(regs_[kWidth] & 0xFFF), pixel = std::int64_t{(regs_[kCtrl] & 3) == 3 ? 4 : 2};
+    const auto last_column = static_cast<std::int64_t>((w.x_start + static_cast<std::uint32_t>(w.hres) * w.x_add) >> 10) + 8;
+    const auto first = static_cast<std::int64_t>(w.y_start >> 10) - 1;
+    const auto last = static_cast<std::int64_t>((w.y_start + static_cast<std::uint32_t>(w.vres) * w.y_add) >> 10) + 3;
+    const auto origin = static_cast<std::int64_t>(regs_[kOrigin] & 0xFFFFFF);
+    return {static_cast<std::uint32_t>(std::max<std::int64_t>(0, origin + (first * width - 8) * pixel)),
+            static_cast<std::uint32_t>(origin + (last * width + last_column) * pixel)};
+}
+
+void Vi::output(std::span<const std::uint8_t> rdram, const RdpHiddenBits* hidden, Image& img) const {
+    img.width = kScreenWidth;
+    img.height = region_ == Region::Pal ? 576 : 480;
+    const std::size_t size = static_cast<std::size_t>(img.width) * static_cast<std::size_t>(img.height);
+    const int field_lines = img.height / 2;
+
+    const std::uint32_t ctrl = regs_[kCtrl];
+    const std::uint32_t type = ctrl & 3;
+    const bool interlaced = (ctrl & (1U << 6)) != 0;
+    const auto [hres, vres, column, line, x_start, y_start, x_add, y_add, visible] = window();
+    if (!visible) {
         weave_.clear();
         weave_key_ = 0;
         img.argb.assign(size, kBlack);
@@ -514,8 +534,15 @@ void Vi::output(std::span<const std::uint8_t> rdram, const RdpHiddenBits* hidden
     // Columns read: from x_start's to the last pixel's, plus the one it interpolates with.
     const auto first_col = static_cast<int>(x_start >> 10);
     const auto last_col = static_cast<int>((x_start + static_cast<std::uint32_t>(hres - 1) * x_add) >> 10) + 1;
-    RowCache rows(fb, first_col, last_col - first_col + 1, (ctrl & (1U << 16)) != 0, (ctrl & (1U << 4)) != 0);
-    std::uint32_t noise = kNoiseSeed;
+    if ((gamma || gamma_dither) && (noise_width_ != hres || noise_.size() < static_cast<std::size_t>(vres))) {
+        noise_width_ = hres;
+        noise_.clear();
+        std::uint32_t noise = kNoiseSeed;
+        for (int y = 0; y < field_lines; ++y) {
+            noise_.push_back(noise);
+            for (int x = 0; x < hres; ++x) (void)next_noise(noise);
+        }
+    }
     // Per screen column: the row buffer index (<< 5) and the horizontal fraction.
     std::vector<std::uint32_t> columns(static_cast<std::size_t>(hres));
     for (int x = 0; x < hres; ++x) {
@@ -523,25 +550,36 @@ void Vi::output(std::span<const std::uint8_t> rdram, const RdpHiddenBits* hidden
         columns[static_cast<std::size_t>(x)] =
             (static_cast<std::uint32_t>(static_cast<int>(xoffs >> 10) - first_col) << 5) | (resample ? (xoffs >> 5) & 31 : 0);
     }
-    std::vector<vi::Color> blended(static_cast<std::size_t>(last_col - first_col + 1));
     const EmitRow emit = gamma ? (gamma_dither ? &emit_row<true, true> : &emit_row<true, false>)
                                : (gamma_dither ? &emit_row<false, true> : &emit_row<false, false>);
 
-    for (int y = 0; y < vres; ++y) {
-        const std::uint32_t curry = y_start + static_cast<std::uint32_t>(y) * y_add;
-        const auto fb_row = static_cast<int>(curry >> 10);
-        const unsigned yfrac = (curry >> 5) & 31;
-        const vi::Color* top = rows.get(fb_row, fb_row + 1);
-        const vi::Color* source = top;
-        if (resample && yfrac != 0) {  // interpolate the two rows once per column, not per screen pixel
-            const vi::Color* bottom = rows.get(fb_row + 1, fb_row);
-            for (std::size_t i = 0; i < blended.size(); ++i) blended[i] = vi::lerp(top[i], bottom[i], yfrac);
-            source = blended.data();
+    // Lines [from, to) of the picture, which depend on nothing but the framebuffer.
+    const auto draw = [&, y0 = y_start, dy = y_add, width = hres, at_line = line, at_column = column](int from, int to) {
+        RowCache rows(fb, first_col, last_col - first_col + 1, (ctrl & (1U << 16)) != 0, (ctrl & (1U << 4)) != 0);
+        std::vector<vi::Color> blended(static_cast<std::size_t>(last_col - first_col + 1));
+        for (int y = from; y < to; ++y) {
+            const std::uint32_t curry = y0 + static_cast<std::uint32_t>(y) * dy;
+            const auto fb_row = static_cast<int>(curry >> 10);
+            const unsigned yfrac = (curry >> 5) & 31;
+            const vi::Color* top = rows.get(fb_row, fb_row + 1);
+            const vi::Color* source = top;
+            if (resample && yfrac != 0) {  // interpolate the two rows once per column, not per screen pixel
+                const vi::Color* bottom = rows.get(fb_row + 1, fb_row);
+                for (std::size_t i = 0; i < blended.size(); ++i) blended[i] = vi::lerp(top[i], bottom[i], yfrac);
+                source = blended.data();
+            }
+            const int screen_line = at_line + y;
+            auto* out = img.argb.data() + static_cast<std::size_t>(2 * screen_line + (interlaced ? field : 0)) * kScreenWidth + at_column;
+            std::uint32_t noise = noise_.empty() ? 0 : noise_[static_cast<std::size_t>(y)];
+            emit(out, source, columns.data(), width, noise);
+            if (!interlaced) std::copy(out, out + width, out + kScreenWidth);
         }
-        const int screen_line = line + y;
-        auto* out = img.argb.data() + static_cast<std::size_t>(2 * screen_line + (interlaced ? field : 0)) * kScreenWidth + column;
-        emit(out, source, columns.data(), hres, noise);
-        if (!interlaced) std::copy(out, out + hres, out + kScreenWidth);
+    };
+    if (pool_ != nullptr) {
+        const int parts = static_cast<int>(pool_->parts()), lines = vres;
+        pool_->run([&](unsigned part) { draw(lines * static_cast<int>(part) / parts, lines * (static_cast<int>(part) + 1) / parts); });
+    } else {
+        draw(0, vres);
     }
 
     if (interlaced) {

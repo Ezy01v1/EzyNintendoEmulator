@@ -167,6 +167,7 @@ std::unique_ptr<N64System> N64System::create(std::span<const std::uint8_t> rom, 
     if (!n64) return nullptr;
     std::unique_ptr<N64System> system(
         new N64System({rom.begin(), rom.end()}, std::move(n64), std::move(rom_path), gfx_hle, cpu_jit, vi_raw, rumble));
+    system->n64_->bus().set_output_pool(&system->output_pool_);
     system->load_saves();
     return system;
 }
@@ -254,6 +255,7 @@ void N64System::reset() {
     frame_ready_ = false;
     flush_saves();
     n64_ = create_n64(rom_, gfx_hle_, cpu_jit_);
+    if (n64_) n64_->bus().set_output_pool(&output_pool_);
     load_saves();
     resample_phase_ = 0;
     update_controller();

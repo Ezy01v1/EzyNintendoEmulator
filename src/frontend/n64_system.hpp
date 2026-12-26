@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "n64/n64.hpp"
+#include "n64/row_pool.hpp"
 #include "system.hpp"
 
 namespace ezy::frontend {
@@ -72,6 +73,7 @@ private:
     void flush_saves();  // writes the files of the save memories the game wrote since the last time
 
     std::vector<std::uint8_t> rom_;
+    n64::RowPool output_pool_{2};  // before the machine, which uses it to filter the picture
     std::unique_ptr<n64::N64> n64_;
     std::filesystem::path rom_path_;
     bool gfx_hle_ = false;  // kept across resets
