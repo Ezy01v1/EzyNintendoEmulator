@@ -26,6 +26,7 @@
 #include "gc/gx/efb_encode.hpp"
 #include "gc/gx_d3d11/hlsl_gen.hpp"
 #include "gc/gx_d3d11/shader_cache.hpp"
+#include "gc/gx_d3d11/shader_compiler.hpp"
 
 namespace ezy::gc::gx {
 
@@ -344,7 +345,7 @@ D3D11_LOGIC_OP logic_op(std::uint8_t mode) {
 
 class D3d11Backend final : public Backend {
 public:
-    D3d11Backend(bool warp, bool anisotropic, const std::filesystem::path& shader_cache, int scale);
+    D3d11Backend(bool warp, bool anisotropic, const std::filesystem::path& shader_cache, int scale, PixelShaders shaders);
 
     void draw(const DrawState& state, std::span<const ClipVertex> triangles) override;
     void draw_indexed(const DrawState& state, std::span<const ClipVertex> vertices,
@@ -384,7 +385,12 @@ private:
     ID3D11DepthStencilState* depth_state(bool enable, D3D11_COMPARISON_FUNC func, bool write);
     ID3D11BlendState* write_mask_state(bool color, bool alpha);
     ID3D11BlendState* blend_state(const BlendState& blend);
-    ID3D11PixelShader* pixel_shader(const PixelShaderKey& key);
+    ID3D11PixelShader* pixel_shader(const PixelShaderKey& key, const PixelConstants& constants);
+    // A shader by its HLSL: from an earlier run, or null.
+    ID3D11PixelShader* cached_shader(const d3d11::ShaderCache::Key& id) const;
+    ComPtr<ID3D11PixelShader> compile_now(const std::string& hlsl, const d3d11::ShaderCache::Key& id);
+    ID3D11PixelShader* general_shader(const PixelShaderKey& key, const PixelConstants& constants);
+    void prepare_general_shaders();
     ID3D11SamplerState* sampler_state(const TextureSampler& sampler);
     void set_scissor(Rect rect);
     // Reads the rectangle's 32-bit texels through the corresponding staging texture.
@@ -575,17 +581,29 @@ private:
     std::map<std::tuple<bool, int, bool>, ComPtr<ID3D11DepthStencilState>> depth_states_;
     std::map<int, ComPtr<ID3D11BlendState>> blend_states_;
     std::map<std::uint32_t, ComPtr<ID3D11BlendState>> gx_blend_states_;
-    std::unordered_map<PixelShaderKey, ComPtr<ID3D11PixelShader>> pixel_shaders_;
+    struct KeyShader {
+        ComPtr<ID3D11PixelShader> shader;
+        std::shared_ptr<const d3d11::ShaderCompiler::Job> job;  // compiling it, while there is no shader
+        d3d11::ShaderCache::Key id{};
+    };
+    // Whether the slot has its shader, taking it from a job that is done. Throws what the compiler did.
+    bool take(KeyShader& slot);
+    const PixelShaders shaders_;
+    std::unordered_map<PixelShaderKey, KeyShader> pixel_shaders_;
+    std::array<KeyShader, 4> general_shaders_;  // by GeneralVariant: logic_op + 2 * early_z
+    ComPtr<ID3D11Buffer> general_constants_;
     std::optional<d3d11::ShaderCache> shader_cache_;
     std::map<d3d11::ShaderCache::Key, ComPtr<ID3D11PixelShader>> cached_shaders_;  // from earlier runs
     std::vector<ComPtr<ID3D11ShaderResourceView>> textures_;
     std::vector<bool> texture_used_;  // the producer's
     const bool anisotropic_;
     std::map<TextureSampler, ComPtr<ID3D11SamplerState>> samplers_;
+    std::optional<d3d11::ShaderCompiler> compiler_;  // the last: its threads use the device
 };
 
-D3d11Backend::D3d11Backend(bool warp, bool anisotropic, const std::filesystem::path& shader_cache, int scale)
-    : scale_(std::clamp(scale, 1, 4)), anisotropic_(anisotropic) {
+D3d11Backend::D3d11Backend(bool warp, bool anisotropic, const std::filesystem::path& shader_cache, int scale,
+                           PixelShaders shaders)
+    : scale_(std::clamp(scale, 1, 4)), shaders_(shaders), anisotropic_(anisotropic) {
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
     check(D3D11CreateDevice(nullptr, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
                             D3D11_SDK_VERSION, &device_, nullptr, &context_),
@@ -744,6 +762,8 @@ D3d11Backend::D3d11Backend(bool warp, bool anisotropic, const std::filesystem::p
     check(device_->CreateBuffer(&cb, nullptr, &decode_params_), "CreateBuffer (copy decode params)");
     cb.ByteWidth = sizeof(PixelConstants);
     check(device_->CreateBuffer(&cb, nullptr, &pixel_constants_), "CreateBuffer (pixel constants)");
+    cb.ByteWidth = sizeof(d3d11::GeneralConstants);
+    check(device_->CreateBuffer(&cb, nullptr, &general_constants_), "CreateBuffer (general shader)");
 
     D3D11_RASTERIZER_DESC raster{};
     raster.FillMode = D3D11_FILL_SOLID;
@@ -764,6 +784,47 @@ D3d11Backend::D3d11Backend(bool warp, bool anisotropic, const std::filesystem::p
                 cached_shaders_.emplace(id, std::move(shader));
         }
     }
+    if (shaders_ == PixelShaders::Background) {
+        compiler_.emplace(device_, 2);
+        prepare_general_shaders();
+    }
+}
+
+// Logic ops are rare, and only their own shaders draw them.
+void D3d11Backend::prepare_general_shaders() {
+    for (const bool early_z : {false, true}) {
+        auto& slot = general_shaders_[early_z ? 2 : 0];
+        auto hlsl = d3d11::generate_general_shader({false, early_z});
+        slot.id = d3d11::ShaderCache::key_of(hlsl);
+        slot.shader = cached_shader(slot.id);
+        if (!slot.shader) slot.job = compiler_->compile(std::move(hlsl));
+    }
+    // The first run ever waits for them here, before the game starts. The driver translates a
+    // shader when it is first drawn with, some 200 ms for these: that is done here too, with a
+    // triangle that covers nothing.
+    const D3D11_VIEWPORT vp{0, 0, 1, 1, 0, 1};
+    context_->RSSetViewports(1, &vp);
+    set_scissor({0, 0, 0, 0});
+    context_->OMSetDepthStencilState(depth_state(false, D3D11_COMPARISON_ALWAYS, false), 0);
+    context_->OMSetBlendState(write_mask_state(false, false), nullptr, 0xFFFFFFFF);
+    context_->PSSetConstantBuffers(0, 1, pixel_constants_.GetAddressOf());
+    context_->PSSetConstantBuffers(1, 1, general_constants_.GetAddressOf());
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(vs_clear_.Get(), nullptr, 0);
+    context_->VSSetConstantBuffers(0, 1, clear_constants_.GetAddressOf());
+    for (const std::size_t v : {0, 2}) {
+        auto& slot = general_shaders_[v];
+        if (slot.job) slot.job->done.wait(false, std::memory_order_acquire);
+        try {
+            take(slot);
+        } catch (const BackendError&) {
+            continue;  // without it, a draw with a new key waits for its own
+        }
+        context_->PSSetShader(slot.shader.Get(), nullptr, 0);
+        context_->Draw(3, 0);
+    }
+    context_->Flush();
 }
 
 ID3D11DepthStencilState* D3d11Backend::depth_state(bool enable, D3D11_COMPARISON_FUNC func, bool write) {
@@ -838,30 +899,71 @@ ID3D11BlendState* D3d11Backend::blend_state(const BlendState& b) {
     return slot.Get();
 }
 
-ID3D11PixelShader* D3d11Backend::pixel_shader(const PixelShaderKey& key) {
-    auto& slot = pixel_shaders_[key];
-    if (!slot) {
-        ScopedTimer timer(profile, &Profile::shader);
-        try {
-            const auto hlsl = d3d11::generate_pixel_shader(key);
-            d3d11::ShaderCache::Key id{};
-            if (shader_cache_) {
-                id = d3d11::ShaderCache::key_of(hlsl);
-                if (const auto it = cached_shaders_.find(id); it != cached_shaders_.end()) {
-                    slot = it->second;
-                    return slot.Get();
-                }
-            }
-            ScopedTimer compiling(profile, &Profile::shader_compile);
-            const auto code = d3d11::compile_pixel_shader(hlsl);
-            check(device_->CreatePixelShader(code.data(), code.size(), nullptr, &slot), "CreatePixelShader (GX TEV)");
-            if (shader_cache_) shader_cache_->add(id, code);
-        } catch (...) {
-            pixel_shaders_.erase(key);
-            throw;
-        }
+ID3D11PixelShader* D3d11Backend::cached_shader(const d3d11::ShaderCache::Key& id) const {
+    const auto it = cached_shaders_.find(id);
+    return it == cached_shaders_.end() ? nullptr : it->second.Get();
+}
+
+ComPtr<ID3D11PixelShader> D3d11Backend::compile_now(const std::string& hlsl, const d3d11::ShaderCache::Key& id) {
+    ScopedTimer compiling(profile, &Profile::shader_compile);
+    const auto code = d3d11::compile_pixel_shader(hlsl);
+    ComPtr<ID3D11PixelShader> shader;
+    check(device_->CreatePixelShader(code.data(), code.size(), nullptr, &shader), "CreatePixelShader (GX TEV)");
+    if (shader_cache_) shader_cache_->add(id, code);
+    return shader;
+}
+
+bool D3d11Backend::take(KeyShader& slot) {
+    if (slot.shader) return true;
+    if (!slot.job || !slot.job->done.load(std::memory_order_acquire)) return false;
+    const auto job = std::exchange(slot.job, nullptr);
+    if (job->failure) std::rethrow_exception(job->failure);
+    slot.shader = job->shader;
+    if (shader_cache_) shader_cache_->add(slot.id, job->code);
+    return true;
+}
+
+// The shader that draws any key, with its description of this one, or null if it was not prepared.
+ID3D11PixelShader* D3d11Backend::general_shader(const PixelShaderKey& key, const PixelConstants& values) {
+    const auto variant = d3d11::general_variant(key);
+    auto& slot = general_shaders_[(variant.logic_op ? 1u : 0u) + (variant.early_z ? 2u : 0u)];
+    if (!take(slot)) {
+        if (shaders_ != PixelShaders::General) return nullptr;
+        const auto hlsl = d3d11::generate_general_shader(variant);
+        slot.shader = compile_now(hlsl, d3d11::ShaderCache::key_of(hlsl));
     }
-    return slot.Get();
+    const auto constants = d3d11::general_constants(key, values);
+    context_->UpdateSubresource(general_constants_.Get(), 0, nullptr, &constants, 0, 0);
+    context_->PSSetConstantBuffers(1, 1, general_constants_.GetAddressOf());
+    return slot.shader.Get();
+}
+
+ID3D11PixelShader* D3d11Backend::pixel_shader(const PixelShaderKey& key, const PixelConstants& constants) {
+    if (shaders_ == PixelShaders::General) return general_shader(key, constants);
+    auto& slot = pixel_shaders_[key];
+    if (slot.shader) return slot.shader.Get();
+    try {
+        if (slot.job) {
+            if (take(slot)) return slot.shader.Get();
+            return general_shader(key, constants);
+        }
+        ScopedTimer timer(profile, &Profile::shader);
+        auto hlsl = d3d11::generate_pixel_shader(key);
+        slot.id = d3d11::ShaderCache::key_of(hlsl);
+        slot.shader = cached_shader(slot.id);
+        if (slot.shader) return slot.shader.Get();
+        if (shaders_ == PixelShaders::Background) {
+            if (auto* const general = general_shader(key, constants)) {
+                slot.job = compiler_->compile(std::move(hlsl));
+                return general;
+            }
+        }
+        slot.shader = compile_now(hlsl, slot.id);
+    } catch (...) {
+        pixel_shaders_.erase(key);
+        throw;
+    }
+    return slot.shader.Get();
 }
 
 void D3d11Backend::set_scissor(Rect rect) {
@@ -999,7 +1101,7 @@ void D3d11Backend::draw_vertices(const DrawState& state, std::size_t bytes, std:
     for (unsigned i = 0; i < state.pixel.ind_stages && i < state.pixel.indirect.size(); ++i) {
         if (state.pixel.indirect[i].used) bind(state.pixel.indirect[i].texmap, "indirect stage ", i);
     }
-    ID3D11PixelShader* const ps = pixel_shader(state.pixel);
+    ID3D11PixelShader* const ps = pixel_shader(state.pixel, state.constants);
     ID3D11BlendState* const blend = blend_state(state.blend);
 
     if (!constants_uploaded_ || std::memcmp(&last_constants_, &state.constants, sizeof(PixelConstants)) != 0) {
@@ -1763,8 +1865,9 @@ void D3d11Backend::release_texture(TextureHandle handle) noexcept {
 
 }  // namespace
 
-std::unique_ptr<Backend> make_d3d11_backend(bool warp, bool anisotropic, const std::filesystem::path& shader_cache, int scale) {
-    return std::make_unique<D3d11Backend>(warp, anisotropic, shader_cache, scale);
+std::unique_ptr<Backend> make_d3d11_backend(bool warp, bool anisotropic, const std::filesystem::path& shader_cache, int scale,
+                                            PixelShaders shaders) {
+    return std::make_unique<D3d11Backend>(warp, anisotropic, shader_cache, scale, shaders);
 }
 
 }  // namespace ezy::gc::gx
