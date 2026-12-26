@@ -41,7 +41,7 @@ std::uint32_t Pi::read32(std::uint32_t offset) {
         case 0x04: return mask_;
         case 0x0C: return fifo_base_;
         case 0x10: return fifo_end_;
-        case 0x14: return fifo_wptr_ | (fifo_wrapped_ ? 1u << 26 : 0u);
+        case 0x14: return fifo_wptr_ | (fifo_wrapped_ ? wrap_bit_ : 0u);
         case 0x18: return 0;  // the FIFO reset register reads 0
         case 0x24: return reset_code_;
         case 0x2C: return kRevision;

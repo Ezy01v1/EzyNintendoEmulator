@@ -98,6 +98,7 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
         hollywood_ = std::make_unique<wii::Hollywood>(pi_);
         ios_ = std::make_unique<wii::Ios>(scheduler_, *hollywood_, memory_.mem1(), *disc_);
         memory_.map_mmio(MmioBlock::Ipc, hollywood_.get());
+        pi_.set_wii();
         wii::wii_boot(cpu_, memory_, *disc_);
     } else {
         hle_boot(cpu_, memory_, *disc_);
@@ -529,8 +530,8 @@ void GameCube::skip_idle_loop() {
     if (!code || (*code & 3u) != 0 || (*code & 0xFFFu) > 0xFF4u ||
         !is_ram(*code, 12, ram_size)) return;
     const auto load = memory_.read32(*code);
-    if ((load & 0xFFE00000u) != 0x80000000u || memory_.read32(*code + 4u) != 0x28000000u ||
-        memory_.read32(*code + 8u) != 0x4182FFF8u) return;  // lwz r0,d(rA); cmplwi r0,0; beq -8
+    if ((load & 0xFFE00000u) != 0x80000000u || (memory_.read32(*code + 4u) & ~0x04000000u) != 0x28000000u ||
+        memory_.read32(*code + 8u) != 0x4182FFF8u) return;  // lwz r0,d(rA); cmplwi (cmpwi) r0,0; beq -8
     const auto poll = cpu_.translate(ea_d(cpu_, load), false, false);
     if (!poll || (*poll & 3u) != 0 || !is_ram(*poll, 4, ram_size) ||
         memory_.read32(*poll) != 0) return;

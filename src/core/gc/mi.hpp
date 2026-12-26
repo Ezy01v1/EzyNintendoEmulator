@@ -19,7 +19,8 @@ namespace ezy::gc {
 //   0x20       unknown (the SDK's MEMInit clears it): accepted, no effect
 //   0x22, 0x24 PROT_ADDR_LO / PROT_ADDR_HI (Dolphin's names; the address of the last
 //              violation, which never happens here): both writable, stored
-// The profiling counters from 0x32, 0x5A and the rest (0x26 included) throw BusError.
+//   0x32-0x5A  the profiling counters: read as 0
+// The rest (0x26 included) throws BusError.
 // Dolphin has no logic for the mask/cause pair (plain stored halfwords); the write-1-clears
 // cause here is this emulator's model and is never raised by the guest-visible machine.
 // MI interrupt -> PI cause 7 (Pi::kMi) when (cause & mask) != 0; the irq sink is that hook.

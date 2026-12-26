@@ -72,6 +72,8 @@ public:
         fifo_wptr_ = fifo_base_;
         fifo_wrapped_ = true;
     }
+    // There that is bit 29: its addresses are longer.
+    void set_wii() { wrap_bit_ = 1u << 29; }
     [[nodiscard]] std::uint32_t reset_code() const { return reset_code_; }
 
     std::uint16_t read16(std::uint32_t offset) override;
@@ -86,6 +88,7 @@ private:
     std::uint32_t mask_ = 0;
     std::uint32_t fifo_base_ = 0, fifo_end_ = 0, fifo_wptr_ = 0;
     bool fifo_wrapped_ = false;
+    std::uint32_t wrap_bit_ = 1u << 26;
     std::uint32_t reset_code_ = 0;
     bool line_ = false;
     std::array<std::uint64_t, kCauseCount> counts_{};
