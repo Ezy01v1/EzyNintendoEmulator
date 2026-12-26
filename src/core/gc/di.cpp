@@ -93,13 +93,14 @@ void Di::start_command(std::uint32_t dicr) {
                 command_error("unmodeled Read subcommand", cmd0);
             }
             start_dma(dicr, bytes);
-            if (!disc_.read(offset, pending_)) {
+            if (!disc_.begin_read(offset, pending_)) {
                 char at[24];
                 std::snprintf(at, sizeof at, "0x%llX", static_cast<unsigned long long>(offset));
                 command_error("reads " + hex32(bytes) + " bytes at disc offset " + at +
-                                  ", past the end of the disc or unreadable",
+                                  ", past the end of the disc",
                               cmd0);
             }
+            reading_ = true;
             ++reads_;
             break;
         }
@@ -121,7 +122,15 @@ void Di::start_command(std::uint32_t dicr) {
     sched_.schedule_in(EventType::DiTransfer, read_cycles(static_cast<std::uint32_t>(pending_.size())));
 }
 
+Di::~Di() {
+    if (reading_) (void)disc_.end_read();  // it writes to pending_
+}
+
 void Di::on_event() {
+    if (reading_) {
+        reading_ = false;
+        if (!disc_.end_read()) command_error("the disc image could not be read", cmd_[0]);
+    }
     if (!pending_.empty()) {  // a DMA command: its data lands now
         writes_.note(dma_address_, pending_.size());
         std::copy(pending_.begin(), pending_.end(), mem1_.begin() + dma_address_);
