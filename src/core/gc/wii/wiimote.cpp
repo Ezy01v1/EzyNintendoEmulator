@@ -74,7 +74,8 @@ void Wiimote::put_infrared(std::vector<std::uint8_t>& out, unsigned bytes) const
     };
     std::array<Dot, 2> dots{{{1023, 1023}, {1023, 1023}}};
     if (infrared_ && state_.pointing) {
-        const float x = kWidth / 2.0F + (0.5F - state_.point_x) * 420, y = kHeight / 2.0F + (state_.point_y - 0.5F) * 340 + 60;
+        // So that Super Mario Galaxy's pointer is there, with the bar above the screen.
+        const float x = kWidth / 2.0F + (0.5F - state_.point_x) * 455 + 38, y = kHeight / 2.0F + (state_.point_y - 0.5F) * 457 + 91;
         for (int i = 0; i < 2; ++i) {
             const Dot dot{static_cast<int>(x) + (i ? kApart : -kApart), static_cast<int>(y)};
             if (dot.x >= 0 && dot.x < kWidth && dot.y >= 0 && dot.y < kHeight) dots[static_cast<std::size_t>(i)] = dot;
@@ -184,7 +185,7 @@ void Wiimote::receive(std::span<const std::uint8_t> report) {
     rumble_ = (data[0] & 1) != 0;  // in all of them
     const auto number = report[0];
     switch (number) {
-        case 0x10: break;
+        case 0x10: case 0x19: break;  // to rumble; the speaker's silence
         case 0x11: leds_ = data[0] >> 4; break;
         case 0x12:
             continuous_ = (data[0] & 4) != 0;
