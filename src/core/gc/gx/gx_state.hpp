@@ -108,6 +108,12 @@ public:
     // Guest memory for indexed XF loads and texture reads.
     explicit State(std::span<const std::uint8_t> mem1 = {});
     [[nodiscard]] std::span<const std::uint8_t> mem1() const { return mem1_; }
+    // The bits of an address that reach the memory: 26 on the GameCube, 29 on the Wii.
+    [[nodiscard]] static constexpr std::uint32_t address_mask(std::size_t memory) {
+        return memory > 0x04000000 ? 0x1FFFFFFF : 0x03FFFFFF;
+    }
+    // Of the address of a texture or of a palette.
+    [[nodiscard]] std::uint32_t texture_mask() const { return address_mask(mem1_.size()) & (mem1_.size() > 0x04000000 ? ~0u : 0x01FFFFFF); }
     void set_mem1(std::span<const std::uint8_t> mem1) { mem1_ = mem1; }
     // What load_batch() and transform() need, for other threads. No TLUT or MEM1 span.
     void copy_vertex_state_from(const State& source) {

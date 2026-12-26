@@ -72,6 +72,8 @@ public:
     void on_card_dma_done();
 
     void set_rtc_source(RtcSource source) { rtc_source_ = std::move(source); }
+    // What a Wii game prints for its developers.
+    void set_console(std::function<void(char)> sink) { console_ = std::move(sink); }
     // The host's local time as seconds since 2000-01-01 00:00 (Dolphin's GetEmulatedTime:
     // local time since 1970 minus GC_EPOCH = 0x386D4380, so the console shows the host's
     // wall clock).
@@ -104,6 +106,7 @@ private:
     Mem1Writes writes_;
     std::array<Channel, 3> channels_{};
     RtcSource rtc_source_;
+    std::function<void(char)> console_;
     std::array<std::uint8_t, kSramSize> sram_{};
     // The IPL chip's command state.
     std::uint32_t ipl_command_ = 0;

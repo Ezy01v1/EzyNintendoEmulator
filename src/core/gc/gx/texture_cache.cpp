@@ -87,7 +87,7 @@ TextureCache::Found TextureCache::lookup(const State& state, unsigned unit, std:
     }
     const auto image = state.texture_register(0x88, unit);
     const auto format = static_cast<TextureFormat>(image >> 20);
-    const auto address = (state.texture_register(0x94, unit) << 5) & 0x01FFFFFF;
+    const auto address = (state.texture_register(0x94, unit) << 5) & state.texture_mask();
     const auto levels = mip_levels(state, unit, image);
     std::size_t size = 0;
     for (unsigned level = 0; level < levels; ++level) {

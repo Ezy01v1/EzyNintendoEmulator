@@ -155,6 +155,8 @@ private:
     std::vector<std::uint8_t> visits_ = std::vector<std::uint8_t>(256 * 1024);
 
     std::span<std::uint8_t> ram_;
+    // Up to where code is linked, and the memory of the blocks compiled for all of it.
+    std::uint32_t code_limit_, data_limit_;
     std::uint32_t min_words_;
     jit::BlockCache cache_;
     // One zeroed allocation: Chain, a write generation per page, a code mark per 32 bytes, a

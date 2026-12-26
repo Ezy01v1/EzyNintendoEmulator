@@ -21,7 +21,7 @@ constexpr std::uint32_t kBase = Memory::mmio_block_base(MmioBlock::Pi);
 }  // namespace
 
 void Pi::set_cause(unsigned bit, bool level) {
-    if (bit > kHsp) throw std::invalid_argument("PI cause bit out of range");
+    if (bit > kIpc) throw std::invalid_argument("PI cause bit out of range");
     const std::uint32_t m = 1u << bit;
     if (level && !(cause_ & m)) ++counts_[bit];
     cause_ = level ? (cause_ | m) : (cause_ & ~m);

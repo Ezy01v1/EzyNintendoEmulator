@@ -4,6 +4,7 @@
 #include <string>
 
 #include "gc/gekko/gekko.hpp"
+#include "gc/gekko/gekko_ops.hpp"
 
 namespace ezy::gc {
 
@@ -16,7 +17,7 @@ std::string hex32(std::uint32_t value) {
 }
 
 constexpr std::uint32_t kEfbBase = 0x08000000, kEfbSize = 0x04000000;
-constexpr const char* kBlockNames[kMmioBlockCount] = {"CP", "PE", "VI", "PI", "MI", "DSP", "DI", "SI", "EXI", "AI"};
+constexpr const char* kBlockNames[kMmioBlockCount] = {"CP", "PE", "VI", "PI", "MI", "DSP", "DI", "SI", "EXI", "AI", "Hollywood"};
 
 std::uint64_t load_be(const std::uint8_t* p, int bytes) {
     std::uint64_t value = 0;
@@ -33,10 +34,11 @@ void store_be(std::uint8_t* p, std::uint64_t value, int bytes) {
 
 }  // namespace
 
-Memory::Memory() : locked_cache_(kLockedCacheSize, 0) {}
+Memory::Memory(bool wii) : wii_(wii), mem1_(wii ? kWiiRamEnd : kMem1Size), locked_cache_(kLockedCacheSize, 0) {}
 
 std::uint8_t* Memory::ram(std::uint32_t paddr, std::uint32_t bytes) {
     if (paddr < kMem1Size && kMem1Size - paddr >= bytes) return mem1_.data() + paddr;
+    if (wii_ && paddr - kMem2Base < kMem2Size && kWiiRamEnd - paddr >= bytes) return mem1_.data() + paddr;
     if (locked_cache_enabled_ && paddr - kLockedCacheBase < kLockedCacheSize &&
         kLockedCacheBase + kLockedCacheSize - paddr >= bytes)
         return locked_cache_.data() + (paddr - kLockedCacheBase);
@@ -46,8 +48,13 @@ std::uint8_t* Memory::ram(std::uint32_t paddr, std::uint32_t bytes) {
 MmioHandler& Memory::mmio(std::uint32_t paddr, std::uint32_t& offset) {
     // 0x0C000000-0x0C005FFF: one 4 KiB page per block; 0x0C006000-0x0C006FFF: DI, SI, EXI, AI
     // in 1 KiB each.
-    const std::uint32_t rel = paddr - kMmioBase;
-    const std::size_t block = rel < 0x6000 ? rel >> 12 : 6 + ((rel >> 10) & 3);
+    std::uint32_t rel = paddr - kMmioBase;
+    std::size_t block = rel < 0x6000 ? rel >> 12 : 6 + ((rel >> 10) & 3);
+    if (rel >= 0x01000000) {  // Hollywood
+        rel &= 0x007FFFFF;
+        block = rel < 0x6000 ? static_cast<std::size_t>(MmioBlock::Ipc) : block;
+        paddr = (rel < 0x6000 ? 0x0D000000 : kMmioBase) + rel;
+    }
     offset = paddr - mmio_block_base(static_cast<MmioBlock>(block));
     MmioHandler* handler = mmio_[block];
     if (handler == nullptr)
@@ -74,7 +81,7 @@ void Memory::write_io(std::uint32_t paddr, std::uint64_t value, int bytes) {
 
 std::uint64_t Memory::read_device(std::uint32_t paddr, int bytes) {
     if (watch_) watch_->device();
-    if (paddr >= kMmioBase && paddr < kMmioEnd) {
+    if (is_register(paddr)) {
         if (bytes == 2 || bytes == 4) {
             std::uint32_t offset = 0;
             MmioHandler& handler = mmio(paddr, offset);
@@ -92,7 +99,7 @@ std::uint64_t Memory::read_device(std::uint32_t paddr, int bytes) {
 
 void Memory::write_device(std::uint32_t paddr, std::uint64_t value, int bytes) {
     if (watch_) watch_->device();
-    if (paddr >= kMmioBase && paddr < kMmioEnd) {
+    if (is_register(paddr)) {
         if (bytes == 2 || bytes == 4) {
             std::uint32_t offset = 0;
             MmioHandler& handler = mmio(paddr, offset);
@@ -134,7 +141,7 @@ std::uint64_t Memory::read64(std::uint32_t paddr) {
 }
 void Memory::write8(std::uint32_t paddr, std::uint8_t value) {
     if (std::uint8_t* p = ram(paddr, 1)) {
-        if (paddr < kMem1Size) mem1_writes().note(paddr, 1);
+        if (paddr < kLockedCacheBase) mem1_writes().note(paddr, 1);
         if (watch_) watch_->writing(p, 1, &value);
         *p = value;
     }
@@ -142,7 +149,7 @@ void Memory::write8(std::uint32_t paddr, std::uint8_t value) {
 }
 void Memory::write16(std::uint32_t paddr, std::uint16_t value) {
     if (std::uint8_t* p = ram(paddr, 2)) {
-        if (paddr < kMem1Size) mem1_writes().note(paddr, 2);
+        if (paddr < kLockedCacheBase) mem1_writes().note(paddr, 2);
         if (watch_) {
             std::uint8_t bytes[2];
             store_be(bytes, value, 2);
@@ -154,7 +161,7 @@ void Memory::write16(std::uint32_t paddr, std::uint16_t value) {
 }
 void Memory::write32(std::uint32_t paddr, std::uint32_t value) {
     if (std::uint8_t* p = ram(paddr, 4)) {
-        if (paddr < kMem1Size) mem1_writes().note(paddr, 4);
+        if (paddr < kLockedCacheBase) mem1_writes().note(paddr, 4);
         if (watch_) {
             std::uint8_t bytes[4];
             store_be(bytes, value, 4);
@@ -166,7 +173,7 @@ void Memory::write32(std::uint32_t paddr, std::uint32_t value) {
 }
 void Memory::write64(std::uint32_t paddr, std::uint64_t value) {
     if (std::uint8_t* p = ram(paddr, 8)) {
-        if (paddr < kMem1Size) mem1_writes().note(paddr, 8);
+        if (paddr < kLockedCacheBase) mem1_writes().note(paddr, 8);
         if (watch_) {
             std::uint8_t bytes[8];
             store_be(bytes, value, 8);

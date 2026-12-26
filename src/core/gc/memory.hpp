@@ -29,6 +29,14 @@ namespace ezy::gc {
 // every change through set_locked_cache_enabled(), and while LCE is clear the range is
 // unmapped like any other address. Its contents survive a disable. (Dolphin maps it always;
 // stopping on a disabled access says more.) MEM1 is not mirrored.
+//
+// On the Wii there is also:
+//   0x0D000000-0x0D0003FF  Hollywood's registers, and at 0x0D006000-0x0D006FFF the DI, SI, EXI and
+//                          AI again; all of it once more at 0x0D800000
+//   0x10000000-0x13FFFFFF  MEM2, 64 MiB
+// mem1() is then all of the memory from physical 0 to the end of MEM2, so that an address is an
+// index in it: between both there are bytes that no access of the CPU or of a device reaches
+// (gekko_ops.hpp, is_ram).
 class Memory final : public CpuBus {
 public:
     static constexpr std::uint32_t kMem1Size = 0x01800000;
@@ -39,7 +47,8 @@ public:
     static constexpr std::uint32_t kLockedCacheBase = 0xE0000000;
     static constexpr std::uint32_t kLockedCacheSize = 0x4000;
 
-    Memory();
+    explicit Memory(bool wii = false);
+    [[nodiscard]] bool wii() const { return wii_; }
 
     // Registers (or with nullptr, removes) the handler of a register block. Not owned.
     void map_mmio(MmioBlock block, MmioHandler* handler) { mmio_[static_cast<std::size_t>(block)] = handler; }
@@ -55,7 +64,7 @@ public:
     [[nodiscard]] static constexpr std::uint32_t mmio_block_base(MmioBlock block) {
         constexpr std::array<std::uint32_t, kMmioBlockCount> bases = {
             0x0C000000, 0x0C001000, 0x0C002000, 0x0C003000, 0x0C004000,
-            0x0C005000, 0x0C006000, 0x0C006400, 0x0C006800, 0x0C006C00};
+            0x0C005000, 0x0C006000, 0x0C006400, 0x0C006800, 0x0C006C00, 0x0D000000};
         return bases[static_cast<std::size_t>(block)];
     }
 
@@ -82,6 +91,9 @@ public:
 private:
     // The RAM a physical range of `bytes` falls in (MEM1 or the locked cache), or nullptr.
     std::uint8_t* ram(std::uint32_t paddr, std::uint32_t bytes);
+    [[nodiscard]] bool is_register(std::uint32_t paddr) const {
+        return (paddr >= kMmioBase && paddr < kMmioEnd) || (wii_ && ((paddr & ~0x00800000u) - 0x0D000000u) < 0x7000u);
+    }
     // The handler for an MMIO address, and the offset in its block. Throws BusError for an
     // address between blocks, or a block with no handler.
     MmioHandler& mmio(std::uint32_t paddr, std::uint32_t& offset);
@@ -91,7 +103,8 @@ private:
     std::uint64_t read_device(std::uint32_t paddr, int bytes);
     void write_device(std::uint32_t paddr, std::uint64_t value, int bytes);
 
-    GuestRam mem1_{kMem1Size};
+    bool wii_;
+    GuestRam mem1_;
     std::vector<std::uint8_t> locked_cache_;
     std::array<MmioHandler*, kMmioBlockCount> mmio_{};
     WriteGatherPipe* pipe_ = nullptr;

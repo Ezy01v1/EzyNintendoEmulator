@@ -6,8 +6,6 @@
 namespace ezy::gc::gx {
 
 namespace {
-// GetPhysicalAddressMask(false) (CommandProcessor.h): CP addresses on the GameCube.
-constexpr std::uint32_t kPhysicalMask = 0x03FFFFFF;
 constexpr std::uint8_t kBpMask = 0xFE;
 constexpr std::uint32_t kBpValueMask = 0xFFFFFF;
 
@@ -36,7 +34,7 @@ void State::load_cp(std::uint8_t reg, std::uint32_t value) {
         case 0x70: set(vertex_.vat_a[reg & 7u], value); return;
         case 0x80: set(vertex_.vat_b[reg & 7u], value); return;
         case 0x90: set(vertex_.vat_c[reg & 7u], value); return;
-        case 0xA0: set(array_base_[reg & 15u], value & kPhysicalMask); return;
+        case 0xA0: set(array_base_[reg & 15u], value & address_mask(mem1_.size())); return;
         case 0xB0: set(array_stride_[reg & 15u], value & 0xFF); return;
         default: throw GxError("LOAD_CP_REG of the unknown CP register " + hex(reg, 2), reg);
     }
@@ -189,7 +187,7 @@ void State::load_bp(std::uint32_t word) {
     const std::uint32_t stored = (bp_[reg] & ~mask) | (word & mask & kBpValueMask);
     if (reg == 0x65) {
         // BPStructs' LOADTLUT1 latches the palette now, including repeated writes.
-        const std::size_t address = (bp_[0x64] << 5) & 0x01FFFFFF;
+        const std::size_t address = (bp_[0x64] << 5) & texture_mask();
         const std::size_t offset = (stored & 0x3FF) * 256;
         const std::size_t count = (stored >> 10 & 0x7FF) * 16;
         if (count != 0) {

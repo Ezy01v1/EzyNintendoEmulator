@@ -1,4 +1,5 @@
 #include "gc/dsp_ax.hpp"
+#include "gc/dsp_ax_voice.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -11,6 +12,8 @@ namespace ezy::gc {
 
 namespace {
 
+using namespace ax;
+
 constexpr std::uint32_t kFirstVersion = 0x4E8A8B21;
 constexpr std::uint32_t kInit = 0xDCD10000, kResumed = 0xDCD10001, kYield = 0xDCD10002;
 constexpr std::uint32_t kListPrefix = 0xBABE0000;
@@ -18,10 +21,8 @@ constexpr std::uint32_t kBusBytes = AxMicrocode::kSamples * 4;
 
 // Word offsets in a voice's parameter block.
 constexpr std::size_t kNext = 0, kResampler = 4, kMixerControl = 6, kRunning = 7, kStream = 8, kMixer = 9,
-                      kUpdateCounts = 34, kUpdates = 39, kLastMixed = 41, kEnvelope = 50, kLooping = 55, kFormat = 56,
-                      kLoopAddress = 57, kEndAddress = 59, kAddress = 61, kCoefficients = 63, kGain = 79, kPredictor = 80,
-                      kHistory = 81, kRatio = 83, kFraction = 85, kLastSamples = 86, kLoopPredictor = 90,
-                      kLoopHistory = 91, kLowPass = 93, kLoopCounter = 97, kFirstLoopCounter = 93;
+                      kUpdateCounts = 34, kUpdates = 39, kLastMixed = 41, kEnvelope = 50, kSound = 55,
+                      kLowPass = 93, kLoopCounter = 97, kFirstLoopCounter = 93;
 
 // Where each bus (main, aux A, aux B; left, right, surround) has its volume and, below, the
 // last sample mixed into it, which the CPU fades out when it drops the voice.
@@ -30,111 +31,6 @@ constexpr std::array<std::size_t, 9> kVolume = {kMixer,     kMixer + 2,  kMixer 
 constexpr std::array<std::size_t, 9> kLast = {kLastMixed,     kLastMixed + 3, kLastMixed + 6, kLastMixed + 1, kLastMixed + 4,
                                               kLastMixed + 7, kLastMixed + 2, kLastMixed + 5, kLastMixed + 8};
 
-std::int16_t clamp16(std::int64_t value) { return static_cast<std::int16_t>(std::clamp<std::int64_t>(value, -32768, 32767)); }
-std::int16_t s16(std::uint16_t value) { return static_cast<std::int16_t>(value); }
-std::uint16_t u16(int value) { return static_cast<std::uint16_t>(value); }
-std::uint32_t pair(const std::uint16_t* words) { return std::uint32_t{words[0]} << 16 | words[1]; }
-
-// The DSP's accelerator: reads a voice's samples from ARAM and decodes them. Addresses count
-// samples: nibbles for ADPCM (whose frames are 16 nibbles, the first two a header), bytes or
-// 16-bit words for PCM.
-class SampleReader {
-public:
-    SampleReader(std::span<const std::uint8_t> aram, std::uint16_t* voice, std::size_t loop_counter)
-        : aram_(aram),
-          voice_(voice),
-          loop_counter_(loop_counter),
-          start_(pair(voice + kLoopAddress) & 0x3FFFFFFF),
-          end_(pair(voice + kEndAddress) & 0x3FFFFFFF),
-          at_(pair(voice + kAddress) & 0xBFFFFFFF),
-          predictor_(voice[kPredictor] & 0x7F),
-          y1_(s16(voice[kHistory])),
-          y2_(s16(voice[kHistory + 1])) {}
-
-    void save() {
-        voice_[kAddress] = static_cast<std::uint16_t>(at_ >> 16);
-        voice_[kAddress + 1] = static_cast<std::uint16_t>(at_);
-        voice_[kPredictor] = predictor_;
-        voice_[kHistory] = u16(y1_);
-        voice_[kHistory + 1] = u16(y2_);
-    }
-
-    std::int16_t next() {
-        if (stopped_) return 0;
-        const std::uint16_t format = voice_[kFormat];
-        const int c1 = s16(voice_[kCoefficients + (predictor_ >> 4) * 2]);
-        const int c2 = s16(voice_[kCoefficients + (predictor_ >> 4) * 2 + 1]);
-        std::int16_t value = 0;
-        std::uint32_t past_end = 1;
-        if ((format >> 2 & 3) == 0) {
-            const int nibble = (byte(at_ >> 1) >> ((at_ & 1) ? 0 : 4)) & 15;
-            const int delta = (nibble >= 8 ? nibble - 16 : nibble) * (1 << (predictor_ & 15));
-            value = clamp16(std::int64_t{delta} + ((0x400 + std::int64_t{c1} * y1_ + std::int64_t{c2} * y2_) >> 11));
-            ++at_;
-            // An end at the header of a frame: the hardware goes back without its exception.
-            if ((end_ & 15) == 0 && at_ == end_) at_ = start_ + 1;
-            else if ((end_ & 15) == 1 && at_ == end_ - 1) at_ = start_;
-            else if ((at_ & 15) == 0) {
-                predictor_ = byte(at_ >> 1) & 0x7F;
-                at_ += 2;
-                past_end = 3;
-            }
-        } else {
-            static constexpr std::array<int, 4> kShift = {11, 0, 16, 0};
-            const int shift = kShift[format >> 4 & 3];
-            const std::int64_t gain = s16(voice_[kGain]);
-            value = static_cast<std::int16_t>((gain * raw(format) >> shift) + (std::int64_t{c1} * y1_ >> shift) +
-                                              (std::int64_t{c2} * y2_ >> shift));
-            ++at_;
-        }
-        y2_ = y1_;
-        y1_ = value;
-        if (at_ == end_ + past_end) finish();
-        return value;
-    }
-
-private:
-    [[nodiscard]] int byte(std::uint32_t at) const { return at < aram_.size() ? aram_[at] : 0; }
-    [[nodiscard]] int raw(std::uint16_t format) const {
-        if ((format >> 2 & 3) != 2) return 0;  // samples the CPU would write by hand
-        switch (format & 3) {
-            case 0: return (byte(at_ >> 1) >> ((at_ & 1) ? 0 : 4)) & 15;
-            case 1: return byte(at_);
-            default: return s16(static_cast<std::uint16_t>(byte(at_ * 2) << 8 | byte(at_ * 2 + 1)));
-        }
-    }
-    void finish() {
-        at_ = start_;
-        if (!voice_[kLooping]) {
-            voice_[kRunning] = 0;
-            stopped_ = true;
-            return;
-        }
-        predictor_ = voice_[kLoopPredictor] & 0x7F;
-        if (voice_[kStream] == 1) {  // the CPU refills the buffer: the sound just goes on
-            ++voice_[loop_counter_];
-        } else {
-            y1_ = s16(voice_[kLoopHistory]);
-            y2_ = s16(voice_[kLoopHistory + 1]);
-        }
-    }
-
-    std::span<const std::uint8_t> aram_;
-    std::uint16_t* voice_;
-    std::size_t loop_counter_;
-    std::uint32_t start_, end_, at_;
-    std::uint16_t predictor_;
-    int y1_, y2_;
-    bool stopped_ = false;
-};
-
-// Between the second and third of four samples, `fraction` / 65536 of the way (Catmull-Rom).
-std::int16_t cubic(const std::array<std::int16_t, 4>& s, std::uint32_t fraction) {
-    const float t = static_cast<float>(fraction) / 65536.0f;
-    const float a = s[0], b = s[1], c = s[2], d = s[3];
-    const float value = b + 0.5f * t * (c - a + t * (2.0f * a - 5.0f * b + 4.0f * c - d + t * (3.0f * (b - c) + d - a)));
-    return clamp16(static_cast<std::int64_t>(value));
-}
 
 }  // namespace
 
@@ -393,26 +289,8 @@ void AxMicrocode::mix_voices(std::uint32_t address) {
 void AxMicrocode::mix_voice(Voice& voice, std::size_t first) {
     if (voice[kRunning] != 1) return;
     std::array<std::int16_t, kPerMs> samples;
-    SampleReader reader(aram_, voice.data(), first_version_ ? kFirstLoopCounter : kLoopCounter);
-    std::array<std::int16_t, 4> last;
-    if (voice[kResampler] >= 2) {  // at the voice's own rate
-        for (auto& sample : samples) sample = reader.next();
-        std::copy_n(samples.end() - 4, 4, last.begin());
-    } else {
-        for (std::size_t i = 0; i < 4; ++i) last[i] = s16(voice[kLastSamples + i]);
-        // More than 4 samples of input per output is out of the hardware's range.
-        const std::uint32_t ratio = std::min(pair(&voice[kRatio]), 0x40000u);
-        std::uint32_t position = voice[kFraction];
-        for (auto& sample : samples) {
-            for (position += ratio; position >= 0x10000; position -= 0x10000) last = {last[1], last[2], last[3], reader.next()};
-            sample = voice[kResampler] == 0
-                         ? cubic(last, position)
-                         : static_cast<std::int16_t>((last[0] * std::int64_t{0x10000 - position} + last[1] * std::int64_t{position}) >> 16);
-        }
-        voice[kFraction] = static_cast<std::uint16_t>(position);
-    }
-    for (std::size_t i = 0; i < 4; ++i) voice[kLastSamples + i] = u16(last[i]);
-    reader.save();
+    ax::play({aram_, &voice[kSound], voice[kRunning], voice[kStream], &voice[first_version_ ? kFirstLoopCounter : kLoopCounter]},
+             voice[kResampler], samples);
 
     for (auto& sample : samples) {
         sample = clamp16(std::int64_t{sample} * s16(voice[kEnvelope]) >> 15);

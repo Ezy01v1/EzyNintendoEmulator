@@ -18,7 +18,7 @@ namespace ezy::gc {
 //                bit; a live cause is set again by its peripheral's next Pi::set_cause(bit,
 //                true), so a peripheral whose condition still holds must call it again.
 //                Starts as RST_BUTTON (bit 16, reset switch released) | VI, as Dolphin's Init().
-//   0x04 INTMR   interrupt mask, bits 0-13 (deviation: Dolphin stores all bits; bit 16 is the
+//   0x04 INTMR   interrupt mask, bits 0-13, and 14 for the Wii's Hollywood (deviation: Dolphin stores all bits; bit 16 is the
 //                switch state, not an interrupt, so it is not maskable here).
 //   0x0C/10/14   the CP FIFO's base, end and write pointer (Task 6 uses them): masked with
 //                0x1FFFFFE0, physical and 32-byte aligned, as Dolphin does (its
@@ -36,9 +36,9 @@ class Pi final : public MmioHandler {
 public:
     // Cause bits (YAGCD / Dolphin's INT_CAUSE_*).
     static constexpr unsigned kGpuError = 0, kRsw = 1, kDi = 2, kSi = 3, kExi = 4, kAi = 5, kDsp = 6, kMi = 7,
-                              kVi = 8, kPeToken = 9, kPeFinish = 10, kCp = 11, kDebug = 12, kHsp = 13,
+                              kVi = 8, kPeToken = 9, kPeFinish = 10, kCp = 11, kDebug = 12, kHsp = 13, kIpc = 14,
                               kRswState = 16;
-    static constexpr std::uint32_t kMaskableBits = 0x3FFF;  // bits 0-13
+    static constexpr std::uint32_t kMaskableBits = 0x7FFF;  // bits 0-14
     static constexpr std::uint32_t kRevision = 0x246500B1;  // FLIPPER_REV_C
     static constexpr std::uint32_t kFifoMask = 0x1FFFFFE0;
     static constexpr std::size_t kCauseCount = 17;  // bit numbers 0..16, for the per-cause counters
@@ -51,7 +51,7 @@ public:
     // FIFO drops its gathered bytes (GxFifo::reset_pipe).
     void set_fifo_reset_sink(std::function<void()> sink) { fifo_reset_ = std::move(sink); }
 
-    // A peripheral raises (level true) or clears one cause (0-13; anything else throws
+    // A peripheral raises (level true) or clears one cause (0-14; anything else throws
     // std::invalid_argument). A rising edge is counted for Stats.
     void set_cause(unsigned bit, bool level);
 

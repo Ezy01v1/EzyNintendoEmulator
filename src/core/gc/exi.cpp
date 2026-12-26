@@ -29,6 +29,8 @@ constexpr std::uint32_t kTstart = 1u << 0, kDma = 1u << 1;
 
 // The IPL chip's address space (Dolphin's EXI_DeviceIPL.h): the RTC then the SRAM.
 constexpr std::uint32_t kRomEnd = 0x200000, kSramBase = 0x800000, kRtcSramSize = 0x44, kRtcSize = 4;
+// On the Wii: flags kept with the clock, and a serial port.
+constexpr std::uint32_t kWiiFlagsBase = 0x840000, kConsoleBase = 0xC00000;
 
 std::string hex32(std::uint32_t value) {
     char b[11];
@@ -162,6 +164,16 @@ void Exi::ipl_byte(std::uint8_t& byte, std::uint32_t channel) {
         byte = at < font.size() ? font[at] : std::uint8_t{0};
         return;
     }
+    if (address >= kConsoleBase && address < kConsoleBase + 0x20) {
+        // The Wii's serial port for development: its status reads as ready.
+        if (!write) byte = 0;
+        else if (console_ && byte) console_(static_cast<char>(byte));
+        return;
+    }
+    if (address >= kWiiFlagsBase && address < kWiiFlagsBase + 0x40) {
+        if (!write) byte = 0;
+        return;
+    }
     if (address < kRomEnd) {
         transfer_error(channel, "IPL ROM access (the BIOS and its Japanese font are not offered), command " + hex32(ipl_command_));
     }
@@ -271,7 +283,7 @@ void Exi::write32(std::uint32_t offset, std::uint32_t value) {
             update_irq();
             return;
         }
-        case 0x04: ch.mar = value; return;
+        case 0x04: ch.mar = mem1_.size() > Memory::kMem1Size ? value & 0x1FFFFFFF : value; return;
         case 0x08: ch.length = value; return;
         case 0x0C:
             ch.cr = value & 0x3F;
