@@ -270,6 +270,11 @@ public:
     explicit Network(Ios& ios) : ios_(ios) {}
     Result ioctl(const Request& r) override {
         if (r.out.size) ios_.guest().fill(r.out.at, r.out.size, 0);
+        if (r.number == 0x0F && r.out.size >= 0x10) {  // its number: it had one already
+            ios_.guest().write32(r.out.at, static_cast<std::uint32_t>(-35));
+            ios_.guest().write64(r.out.at + 4, 0x0000123456789ABC);
+            ios_.guest().write32(r.out.at + 0xC, 1);
+        }
         return kOk;
     }
 

@@ -5,6 +5,7 @@
 #include <iostream>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "gc/disc.hpp"
@@ -266,6 +267,59 @@ void put_file(const fs::path& path, std::span<const std::uint8_t> bytes) {
     if (!out) std::cerr << "Wii: could not write " << path.string() << '\n';
 }
 
+// The files of WiiConnect24 (Dolphin's IOS/Network/KD, read on 2026-12-26): the console's number, its friends,
+// what it downloads and its mail, all without anything. A game takes it for a broken memory if they are not there.
+class Wc24File {
+public:
+    Wc24File(std::size_t size, std::string_view magic, std::uint32_t version) : bytes_(size) {
+        std::ranges::copy(magic, bytes_.begin());
+        put(4, version);
+    }
+    Wc24File& put(std::size_t at, std::uint32_t value) {
+        for (std::size_t i = 0; i < 4; ++i) bytes_[at + i] = static_cast<std::uint8_t>(value >> (24 - 8 * i));
+        return *this;
+    }
+    Wc24File& text(std::size_t at, std::string_view value) {
+        std::ranges::copy(value, bytes_.begin() + static_cast<std::ptrdiff_t>(at));
+        return *this;
+    }
+    [[nodiscard]] std::uint32_t sum(std::size_t words) const {
+        std::uint32_t total = 0;
+        for (std::size_t i = 0; i < words * 4; ++i) total += std::uint32_t{bytes_[i]} << (24 - 8 * (i & 3));
+        return total;
+    }
+    [[nodiscard]] std::span<const std::uint8_t> bytes() const { return bytes_; }
+
+private:
+    std::vector<std::uint8_t> bytes_;
+};
+
+void put_wc24_files(const fs::path& folder) {
+    Wc24File settings(0x400, "WcCf", 8);
+    settings.put(0x08, 0x00001234).put(0x0C, 0x56789ABC).put(0x10, 1).put(0x14, 1).text(0x18, "@wii.com");
+    constexpr std::array<std::string_view, 5> kPages{"account", "check", "receive", "delete", "send"};
+    for (std::size_t i = 0; i < kPages.size(); ++i)
+        settings.text(0x9C + 0x80 * i, "http://127.0.0.1/cgi-bin/" + std::string(kPages[i]) + ".cgi");  // nobody's
+    settings.put(0x3FC, settings.sum(0xFF));
+    put_file(folder / "nwc24msg.cfg", settings.bytes());
+    put_file(folder / "nwc24msg.cbk", settings.bytes());
+    Wc24File friends(0x8060, "WcFl", 2);
+    friends.put(8, 100);
+    put_file(folder / "nwc24fl.bin", friends.bytes());
+    put_file(folder / "nwc24fls.bin", Wc24File(0x6560, "WcFs", 2).bytes());
+    Wc24File downloads(0xF800, "WcDl", 1);
+    downloads.put(0x10, 32u << 16 | 8).put(0x14, 120u << 16);
+    for (std::size_t i = 0; i < 120; ++i) downloads.put(0x800 + 0x200 * i, static_cast<std::uint32_t>(i) << 16 | 0xFF00);
+    put_file(folder / "nwc24dl.bin", downloads.bytes());
+    for (const auto& [name, size] : {std::pair{"wc24send.ctl", 0x4000u}, std::pair{"wc24recv.ctl", 0x8000u}}) {
+        Wc24File mail(size, "WcTf", 4);
+        mail.put(0x0C, size / 0x80 - 1).put(0x14, size).put(0x18, 1).put(0x1C, 0x80);
+        put_file(folder / "mbox" / name, mail.bytes());
+    }
+    // The mail itself is in file systems of their own. Games only look whether they are there.
+    for (const char* name : {"wc24send.mbx", "wc24recv.mbx"}) put_file(folder / "mbox" / name, std::array<std::uint8_t, 32>{'V', 'F', 'F', ' '});
+}
+
 }  // namespace
 
 std::array<std::uint8_t, 256> console_settings() {
@@ -291,6 +345,7 @@ Nand::Nand(Ios& ios, fs::path folder) : ios_(ios), folder_(std::move(folder)), c
     fs::create_directories(folder_ / title / "content", ec);
     put_file(folder_ / title / "content/title.tmd", ios.disc().tmd());
     put_file(folder_ / "shared2/sys/SYSCONF", system_settings());
+    put_wc24_files(folder_ / "shared2/wc24");
     put_file(folder_ / "title/00000001/00000002/data/setting.txt", console_settings());
 }
 
