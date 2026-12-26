@@ -1110,6 +1110,71 @@ TEST_CASE("the guest answers a token's interrupt while the CP reads on") {
     rig.gx.stop_thread();
 }
 
+// Mario Sunshine looks at the CP's pointers twice a frame and sends a token after each part of the
+// picture, and reads neither to wait for the vertices.
+TEST_CASE("the guest goes on after a token, and sees the CP's pointers before the vertices are loaded") {
+    GxRig rig;
+    std::atomic<bool> go_on{false};
+    std::atomic<int> loads{0};
+    const auto hold = [&] {
+        ++loads;
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!go_on && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
+    };
+    rig.gx.set_raw_sink({[](const gx::RawBatch&, bool) {}, hold});
+    rig.gx.start_thread(rig.ram);
+    rig.linked_fifo(0x60000, 0x67FE0);
+    const auto start = std::chrono::steady_clock::now();
+    const auto in_time = [&] { return std::chrono::steady_clock::now() - start < std::chrono::seconds(4); };
+
+    SUBCASE("the pointers") {
+        rig.send(Cmds{}.nop(0x400));
+        CHECK(rig.cp_read32(kCpRptr) == 0x60400);
+        CHECK(rig.cp_read32(kCpWptr) == 0x60400);
+        CHECK(rig.cp_read32(kCpDistance) == 0);
+        CHECK(loads == 0);
+        rig.send(Cmds{}.nop(0x20));
+        CHECK(rig.cp_read32(kCpRptr) == 0x60420);
+        CHECK(loads == 0);
+        // Again with nothing written in between: it waits for the GX to be done. So does the status.
+        go_on = true;
+        CHECK(rig.cp_read32(kCpRptr) == 0x60420);
+        CHECK(loads > 0);
+        const int before = loads;
+        CHECK((rig.status() & kReadIdle) != 0);
+        CHECK(loads > before);
+    }
+    SUBCASE("a token without an interrupt") {
+        rig.send(Cmds{}.bp(0x47, 0x1234).pad());
+        rig.send(Cmds{}.nop(0x100));
+        CHECK(in_time());
+        go_on = true;
+        CHECK(rig.gx.pe().read16(kPeToken) == 0x1234);  // this waits for what came before it
+        CHECK(loads > 0);
+    }
+    SUBCASE("an interrupt comes when the GX gets there, with nothing but the guest running") {
+        rig.pi.write32(kPiMask, 1u << Pi::kPeToken | 1u << Pi::kPeFinish);
+        rig.gx.pe().write16(kPeCtrl, kTokenEnable | kFinishEnable);
+        const auto cause = [&](unsigned bit) { return (rig.pi.cause() >> bit & 1) != 0; };
+        rig.send(Cmds{}.bp(0x48, 0x4321).bp(0x45, 2).pad());
+        rig.send(Cmds{}.nop(0x200));
+        for (int i = 0; i < 1000; ++i) rig.gx.poll();
+        CHECK_FALSE(cause(Pi::kPeToken));
+        CHECK(in_time());
+        go_on = true;
+        SUBCASE("while it computes") {
+            while (!cause(Pi::kPeFinish) && in_time()) rig.gx.poll();
+        }
+        SUBCASE("or at once, if that is all it waits for") { rig.gx.finish_reading(); }
+        CHECK(cause(Pi::kPeToken));
+        CHECK(cause(Pi::kPeFinish));
+        CHECK(rig.gx.pe().read16(kPeToken) == 0x4321);
+    }
+    CHECK(in_time());
+    go_on = true;
+    rig.gx.stop_thread();
+}
+
 TEST_CASE("the PI FIFO reset drops the gathered bytes and the CP's partial command") {
     GxRig rig;
     rig.pi.set_fifo_reset_sink([&] { rig.gx.reset_pipe(); });
@@ -1512,7 +1577,9 @@ TEST_CASE("a machine with graphics threads draws the same triangles and answers 
                 bus.write32(Memory::kPipeBase, std::uint32_t{commands.b[i]} << 24 | std::uint32_t{commands.b[i + 1]} << 16 |
                                                    std::uint32_t{commands.b[i + 2]} << 8 | commands.b[i + 3]);
             auto& s = seen[m == &threaded];
-            s = bus.read32(kPiCause) ^ std::uint32_t{bus.read16(kPe + kPeToken)} << 16;
+            // Asking the PE waits for the thread; the interrupts have come by then.
+            const auto token = std::uint32_t{bus.read16(kPe + kPeToken)} << 16;
+            s = bus.read32(kPiCause) ^ token;
             bus.write16(kPe + kPeCtrl, static_cast<std::uint16_t>(kTokenEnable | kFinishEnable | (round % 2 ? kTokenAck | kFinishAck : 0)));
         }
         REQUIRE(seen[0] == seen[1]);
@@ -1536,7 +1603,11 @@ TEST_CASE("a machine with graphics threads draws the same triangles and answers 
     // An index outside MEM1 stops the machine by the time the GX says it is done.
     threaded.gc->set_threaded_gx(true);
     const auto broken = Cmds{}.bp(0x00, 0).cp(0x50, 3u << 9).cp(0xA0, 0x017FFFF0).u8(0x90).u16(3).u16(0).u16(9).u16(9).bp(0x45, 2).pad();
-    CHECK_THROWS_AS(threaded.gc->gx().write(broken.b), gx::GxError);
+    const auto until_done = [&] {
+        threaded.gc->gx().write(broken.b);
+        (void)threaded.gc->memory().read16(0x0C001000 + kPeCtrl);
+    };
+    CHECK_THROWS_AS(until_done(), gx::GxError);
 }
 
 TEST_CASE("display lists batch adjacent primitives without joining strips or crossing state writes") {
