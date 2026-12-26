@@ -13,6 +13,7 @@
 #include "gc/gx/backend.hpp"
 #include "gc/gx_d3d11/d3d11_backend.hpp"
 #include "gc/pi.hpp"
+#include "gc/disc.hpp"
 #include "gc/gx/deferred_copies.hpp"
 #include "gc/gekko/gekko_jit.hpp"
 
@@ -86,10 +87,10 @@ std::uint8_t stick_byte(std::int16_t pad, bool keys_negative, bool keys_positive
 // throws gx::BackendError.
 std::unique_ptr<gc::gx::Backend> make_gx_backend(bool anisotropic, const std::filesystem::path& shader_cache, int scale) {
     try {
-        return gc::gx::make_d3d11_backend(false, anisotropic, shader_cache, scale);
+        return gc::gx::make_d3d11_backend(false, anisotropic, shader_cache, scale, gc::gx::PixelShaders::Background);
     } catch (const gc::gx::BackendError& e) {
         std::cerr << "Warning: " << e.what() << "; the GameCube GX falls back to WARP (software).\n";
-        return gc::gx::make_d3d11_backend(true, anisotropic, shader_cache, 1);
+        return gc::gx::make_d3d11_backend(true, anisotropic, shader_cache, 1, gc::gx::PixelShaders::Background);
     }
 }
 
@@ -125,6 +126,7 @@ std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::pa
     machine->set_idle_skip(idle_skip);
     machine->set_threaded_gx(threaded_gx);
     machine->set_deferred_copies(async_copies);
+    machine->disc().warm();
     return std::unique_ptr<GameCubeSystem>(new GameCubeSystem(disc, std::move(machine), cpu_jit, idle_skip, threaded_gx, anisotropic,
                                                                     async_copies, shader_cache, scale, card));
 }
@@ -184,6 +186,7 @@ void GameCubeSystem::reset() {
             machine->set_idle_skip(idle_skip_);
             machine->set_threaded_gx(threaded_gx_);
             machine->set_deferred_copies(async_copies_);
+            machine->disc().warm();
             gc_ = std::move(machine);
             if (card_) {
                 card_.emplace(card_->path());  // the new card counts its writes from 0
