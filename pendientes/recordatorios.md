@@ -2141,7 +2141,7 @@ GBA y GameCube (desde la pausa); Double Dash en Mushroom Bridge y Sherbet Land. 
 
 **Pendiente**
 - [x] Spider-Man 2 en la ciudad (hecho el 2026-12-25: ver la sección siguiente).
-- [ ] Sunshine en Ciudad Delfino: sin medir, hay que jugar el primer nivel para llegar.
+- [x] Sunshine en Ciudad Delfino (hecho el 2026-12-25: ver la sección «Mario Sunshine en Ciudad Delfino»).
 - [ ] Sin probar: sala de guardado de Metroid Fusion, guardar en Luigi's Mansion, una copa entera
       de Double Dash, guardar tras conseguir una estrella en Mario 64 o acabar misión en GoldenEye.
 - [ ] El vídeo de entrada de Double Dash va al 80-85 %.
@@ -2210,6 +2210,43 @@ En la ventana, 100 % en la azotea con el disco sin leer.
 - [ ] Al entrar por primera vez en una zona el JIT traduce hasta 550 bloques de golpe (24 ms).
 - [ ] Ideas del usuario para más adelante: texturas en alta definición (edificios más realistas) y mods.
       Hoy no hay nada de eso; el sitio sería `TextureCache`, por hash de la textura.
+
+### 2026-12-25 (noche) — Mario Sunshine en Ciudad Delfino (rama `perf/sunshine-delfino`)
+
+La partida del usuario ya empieza en la plaza: no hay que jugar el primer nivel. Los guiones están
+en `build/sms` (`run.sh`, `start.press`, `move.press`; no están en Git) y usan una copia de su tarjeta.
+
+| Campos por segundo a 3x, sin ventana (60 = 100 %) | Antes | Ahora |
+|---|---|---|
+| Sunshine, plaza, media | 68,6 | 74,3 |
+| Sunshine, plaza, el peor tramo | 62 | 72 |
+| Spider-Man 2, ciudad, media | 73,2 | 75,0 |
+
+**Qué lo frenaba:** la CPU esperaba a los hilos de gráficos un 21 % del tiempo. El juego manda casi
+todo el cuadro al final, y las esperas se mudaban de sitio al quitar solo una. Hicieron falta todas:
+- **Avisos del PE:** la interrupción de un token (0x48) o de «dibujado» (0x45) llega cuando el hilo pasa
+  por ella, como en la consola, y un token simple (0x47) no detiene a nadie. La CPU calcula ya el cuadro
+  siguiente. Una copia del EFB (0x52) sí se sigue esperando.
+- **Punteros del CP:** leerlos ya no espera a que se carguen los vértices, salvo que el juego repita la
+  pregunta sin haber escrito nada.
+- **Ayudar en vez de dormir:** quien espera en `DrawQueue::wait_loaded()` prepara lotes. Un tercer hilo de
+  vértices daba lo mismo en Sunshine, pero quitaba un 8 % a Spider-Man 2 (4 núcleos ya llenos).
+
+Los avisos llegan ahora en otro momento, así que Luigi's Mansion y Sunshine van unos cuadros desfasados
+respecto a antes en la misma prueba; las imágenes son correctas. El resto, iguales.
+
+Comprobado: Release 255/255, Debug 13/13; Melee, Double Dash, Luigi's Mansion, Twilight Princess, Dave
+Mirra y Spider-Man 2 sin perder velocidad. **Al medir:** `--field-log` espera a la gráfica en cada campo y
+frena; para comparar velocidades, sin él y alternando las versiones.
+
+**Pendiente**, por orden
+- [ ] Que el usuario juegue en Ciudad Delfino y una pelea de Spider-Man 2, en la ventana y con su mando.
+- [ ] Double Dash: una copa entera; el vídeo de entrada va al 95-98 %.
+- [ ] Guardar en Metroid Fusion y Luigi's Mansion, tras una estrella en Mario 64 y al acabar una misión en
+      GoldenEye.
+- [ ] Tirones de unos 20 ms al entrar por primera vez en una zona (el JIT traduce de golpe).
+- [ ] Texturas en alta definición (idea del usuario).
+- [ ] `mac/frontend`: un cambio sin unir. Preguntar si aún lo quiere.
 
 **Wii: sin empezar.** `E:\Rom nintendo\WII` está vacía: no hay con qué probar. Lo que se aprovecha es
 casi todo lo de GameCube (la CPU y la gráfica son las mismas, 1,5 veces más rápidas). Lo que falta:
