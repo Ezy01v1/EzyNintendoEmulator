@@ -31,8 +31,9 @@ namespace ezy::gc::gx {
 // - If that happens again and again on a page where the guest has not once touched the copied bytes
 //   themselves, such copies on it are "loose" from then on: not protected, as if they were all
 //   edge. (Only with an alias.) The GPU's image serves the draws, and the bytes are written when
-//   they have come, or as the edges are. Where the guest does touch them it takes longer to give up:
-//   it then may see those of the copy before for a moment, in exchange for thousands of faults.
+//   they have come, or as the edges are. Where the guest does touch them they stay protected, unless
+//   allow_late(): then it takes longer to give up, and the guest may see the bytes of the copy before
+//   for a moment, in exchange for thousands of faults.
 // - With `alias`, a second view of MEM1 without the protection, two threads can use this: the
 //   Gekko, whose accesses fault, and the CP, which reads the alias and calls prepare_access()
 //   for what a copy may have written. Copies are only made while the Gekko waits. Without it
@@ -68,6 +69,8 @@ public:
     DeferredCopies& operator=(const DeferredCopies&) = delete;
 
     [[nodiscard]] static bool available();
+
+    void allow_late(bool on) { late_ = on; }
 
     // Call as an EFB copy starts: frees the copies that draws up to here could still sample.
     void begin_copy();
@@ -221,6 +224,7 @@ private:
         std::uint32_t field = 0;
     };
     std::vector<Busy> page_busy_;
+    bool late_ = false;
     std::uint32_t field_ = 0;
     std::vector<std::size_t> open_pages_;   // during a step
     std::vector<Pending> pending_;

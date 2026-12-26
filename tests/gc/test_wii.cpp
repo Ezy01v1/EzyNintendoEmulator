@@ -232,12 +232,16 @@ TEST_CASE("An encrypted disc in a WBFS file needs the user's key") {
     Folder folder("ezy_wii_wbfs");
     const auto path = folder.path / "game.wbfs";
     std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
-    CHECK_FALSE(Disc::open(path));
+    auto lock = Disc::Lock::None;
+    CHECK_FALSE(Disc::open(path, &lock));
+    CHECK(lock == Disc::Lock::NoKey);
     std::ofstream(folder.path / "common-key.bin", std::ios::binary) << "00000000000000000000000000000000";
-    CHECK_FALSE(Disc::open(path));
+    CHECK_FALSE(Disc::open(path, &lock));
+    CHECK(lock == Disc::Lock::WrongKey);
     std::ofstream(folder.path / "common-key.bin", std::ios::binary) << "0908070605040302 01000B0C0D0E0F10\r\n";
-    const auto disc = Disc::open(path);
+    const auto disc = Disc::open(path, &lock);
     REQUIRE(disc);
+    CHECK(lock == Disc::Lock::None);
     CHECK(disc->size() >= plain.size());
     Bytes read(plain.size() - 0x7B00);
     REQUIRE(disc->read(0x7B00, read));  // across clusters

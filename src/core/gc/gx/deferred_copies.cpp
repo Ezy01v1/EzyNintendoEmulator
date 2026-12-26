@@ -188,7 +188,7 @@ bool DeferredCopies::on_busy_page(const Pending& p) {
         auto& b = page_busy_[page];
         if (field_ - b.field > kBusyFields) b = {};
         b.field = field_;
-        if (b.touched && b.times < kBusyTouched) return false;
+        if (b.touched && (!late_ || b.times < kBusyTouched)) return false;
         busy = busy || b.times >= kBusyPage;
     }
     return busy;
@@ -197,7 +197,7 @@ bool DeferredCopies::on_busy_page(const Pending& p) {
 void DeferredCopies::note_busy(std::size_t page) {
     auto& b = page_busy_[page];
     if (b.times < kBusyTouched) ++b.times;
-    if (b.times >= (b.touched ? kBusyTouched : kBusyPage)) loosen(page);
+    if (b.touched ? late_ && b.times == kBusyTouched : b.times >= kBusyPage) loosen(page);
 }
 
 void DeferredCopies::loosen(std::size_t page) {
@@ -606,7 +606,7 @@ TextureHandle DeferredCopies::compose(std::uint32_t address, TextureFormat forma
 bool DeferredCopies::can_overlay(std::uint32_t address, TextureFormat format, int width, int height) {
     std::lock_guard lock(mutex_);
     Gathered g;
-    return !pending_.empty() && gather(address, format, width, height, 1, false, g);
+    return aliased_ && !pending_.empty() && gather(address, format, width, height, 1, false, g);
 }
 
 TextureHandle DeferredCopies::overlay(std::uint32_t address, TextureFormat format, int width, int height, TextureHandle base,
@@ -781,8 +781,7 @@ DeferredCopies::Fault DeferredCopies::on_fault(std::uintptr_t address, std::size
     try {
         // Nothing else of the access can be on a protected page.
         if (beside && page_steps_[page] == kManySteps) {
-            ++page_steps_[page];  // once for each copy
-            note_busy(page);
+            note_busy(page);  // once for each copy
             if (!page_refs_[page]) return Fault::Retry;
         }
         if (beside && by_hand && aliased_ && page_steps_[page] < kMaxSteps && address / kPage == (address + bytes - 1) / kPage) {

@@ -235,6 +235,7 @@ bool GameCube::set_deferred_copies(bool enabled) {
     if (enabled && !gx::DeferredCopies::available()) return false;
     if (enabled && !deferred_) {
         deferred_ = std::make_unique<gx::DeferredCopies>(*backend_, memory_.mem1(), memory_.mem1_alias());
+        deferred_->allow_late(wii());  // many of its games keep small copies among busy data
         gx_.set_deferred_copies(deferred_.get());
         texture_cache_.set_resident([this](std::uint32_t address, gx::TextureFormat format, int width, int height,
                                            unsigned levels) {
