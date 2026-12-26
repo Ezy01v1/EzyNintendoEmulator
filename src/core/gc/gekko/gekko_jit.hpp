@@ -1,13 +1,16 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <memory>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+#include "gc/gekko/known_code.hpp"
 #include "gc/mem1_writes.hpp"
 #include "jit/block_cache.hpp"
 
@@ -46,6 +49,25 @@ public:
     // Translations made and their time.
     [[nodiscard]] std::uint64_t compiled() const { return compiled_; }
     [[nodiscard]] std::uint64_t compile_ns() const { return compile_ns_; }
+
+    // Translating a block takes tens of microseconds, and a game that enters a new place needs
+    // hundreds at once. prepare() does it in time nobody misses, between fields: first the blocks
+    // earlier sessions ran, as soon as their code is in RAM; then those the code already
+    // translated leads to. False if there is nothing left to do for now.
+    bool prepare(std::chrono::steady_clock::time_point until);
+    void set_known_code(std::vector<KnownBlock> blocks);
+    // What earlier sessions ran, then what this one has added, in the order of its first use.
+    [[nodiscard]] const std::vector<KnownBlock>& known_code() const { return known_; }
+    // How many translations prepare() has made, and how many of them have been run.
+    [[nodiscard]] std::uint64_t prepared() const { return prepared_; }
+    [[nodiscard]] std::uint64_t prepared_used() const { return prepared_used_; }
+    // Whether native code for `pc` waits to be run.
+    [[nodiscard]] bool translated(std::uint32_t pc) const {
+        const auto physical = pc - 0x80000000u;
+        if (physical >= ram_.size() || (physical & 3u)) return false;
+        const auto number = numbers_[physical >> 2];
+        return number && linked_[number].valid && linked_[number].fn;
+    }
 
     // The last run ended at a store that completes a burst of the write-gather pipe and only the
     // interpreter can run.
@@ -88,6 +110,8 @@ private:
         std::uint32_t physical = 0;
         bool valid = false;
         bool split = false;  // it ends before the first instruction that needs a unit
+        bool unused = false;   // prepare() made it, and no block jumps to it before run_chain() has
+        bool cooling = false;  // it failed: only run_chain() brings it back
     };
     // The start of the arena, which generated code addresses from the context register.
     struct Chain {
@@ -115,6 +139,8 @@ private:
     [[nodiscard]] bool same_code(const Translation& t) const;
     std::uint32_t number_of(std::uint32_t physical);
     Translation& translate(std::uint32_t physical, std::uint32_t key);
+    void remember(const Translation& t);
+    void prepare_block(std::uint32_t physical, bool split);
     void drop(std::uint32_t number);
     void drop_all();
     void code_written(std::size_t at, std::size_t bytes) noexcept;
@@ -148,6 +174,17 @@ private:
     std::uint32_t linked_key_ = 0;
     // The others: compiled for any address and compared with RAM at each entry.
     std::unordered_map<std::uint64_t, Translation> unlinked_;
+
+    // prepare()'s: the known blocks with their (address, hash) and where it goes on in each list.
+    std::vector<KnownBlock> known_;
+    std::unordered_set<std::uint64_t> known_keys_;
+    std::size_t next_known_ = 0;
+    std::uint32_t next_target_ = 1;   // into linked_
+    std::vector<std::uint32_t> returns_, after_;  // what follows the calls and the other ends of blocks
+    int rest_ = 0;                    // calls without looking at the known blocks again
+    bool pass_found_ = false;
+    bool linking_ = false;            // linked_key_ is the game's
+    std::uint64_t prepared_ = 0, prepared_used_ = 0;
 
     std::uint64_t compiled_ = 0, compile_ns_ = 0;
     std::uint64_t entries_ = 0, linked_blocks_ = 0;

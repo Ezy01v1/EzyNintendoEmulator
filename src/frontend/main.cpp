@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -363,7 +364,13 @@ int main(int argc, char* argv[]) {
             if (run.paused) {
                 SDL_DelayPrecise(static_cast<std::uint64_t>(frame_seconds * 1e9));  // keep the UI at ~60 Hz
             } else if (accumulator + waited < frame_seconds) {
-                SDL_DelayPrecise(static_cast<std::uint64_t>((frame_seconds - accumulator - waited) * 1e9));
+                const auto spare = [&] {
+                    const double since = static_cast<double>(SDL_GetPerformanceCounter() - previous) / counter_freq;
+                    return std::max(0.0, frame_seconds - accumulator - since);
+                };
+                system->use_spare_time(std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                                                              std::chrono::duration<double>(spare() - 0.0005)));
+                SDL_DelayPrecise(static_cast<std::uint64_t>(spare() * 1e9));
             }
             const std::uint64_t now = SDL_GetPerformanceCounter();
             accumulator += static_cast<double>(now - previous) / counter_freq;

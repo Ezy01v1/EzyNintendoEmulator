@@ -2,6 +2,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <span>
@@ -26,6 +27,9 @@ public:
     [[nodiscard]] virtual std::string_view stop_reason() const { return {}; }
 
     virtual void run_frame() = 0;
+    // The time until `until` is left over before the next frame: for work that would make a later
+    // one late.
+    virtual void use_spare_time(std::chrono::steady_clock::time_point /*until*/) {}
     virtual void step_instruction() = 0;
     virtual void reset() = 0;
 

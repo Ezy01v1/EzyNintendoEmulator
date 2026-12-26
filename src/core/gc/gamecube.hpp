@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -12,6 +13,7 @@
 #include "gc/dsp.hpp"
 #include "gc/exi.hpp"
 #include "gc/gekko/gekko.hpp"
+#include "gc/gekko/known_code.hpp"
 #include "gc/gx/backend.hpp"
 #include "gc/gx/texture_cache.hpp"
 #include "gc/gx_fifo.hpp"
@@ -88,6 +90,10 @@ public:
     bool set_deferred_copies(bool enabled);
     [[nodiscard]] const gx::DeferredCopies* deferred_copies() const { return deferred_.get(); }
     [[nodiscard]] const GekkoJit* cpu_jit() const { return cpu_jit_.get(); }
+    // For the time left before the next field is due (see GekkoJit::prepare). False if there is
+    // nothing to do.
+    bool prepare_code(std::chrono::steady_clock::time_point until);
+    void set_known_code(std::vector<KnownBlock> blocks);
     [[nodiscard]] std::uint64_t jit_instructions() const { return jit_instructions_; }
     void set_idle_skip(bool enabled) { idle_skip_ = enabled; }
     [[nodiscard]] std::uint64_t idle_instructions() const { return idle_instructions_; }

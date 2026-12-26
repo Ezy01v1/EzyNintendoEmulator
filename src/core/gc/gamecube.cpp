@@ -322,6 +322,12 @@ bool GameCube::set_cpu_jit(bool enabled) {
     return true;
 }
 
+bool GameCube::prepare_code(std::chrono::steady_clock::time_point until) { return cpu_jit_ && cpu_jit_->prepare(until); }
+
+void GameCube::set_known_code(std::vector<KnownBlock> blocks) {
+    if (cpu_jit_) cpu_jit_->set_known_code(std::move(blocks));
+}
+
 std::uint64_t GameCube::cycles_until_interrupt() const {
     const auto event = scheduler_.cycles_until_event();
     const auto& state = cpu_.state();
@@ -338,7 +344,8 @@ std::uint64_t GameCube::cycles_until_interrupt() const {
 bool GameCube::worth_native(std::uint32_t pc, std::uint32_t before) {
     constexpr std::uint64_t kLongestBlock = 64;
     const bool inside = pc == before + 4 && !cpu_jit_->interpreted(before);
-    return inside || cycles_until_interrupt() < kLongestBlock ? cpu_jit_->hot(pc) : cpu_jit_->ready(pc);
+    if (cpu_jit_->hot(pc) || cpu_jit_->translated(pc)) return true;
+    return !inside && cycles_until_interrupt() >= kLongestBlock && cpu_jit_->ready(pc);
 }
 
 std::uint32_t GameCube::run_jit_block(std::uint32_t& last) {

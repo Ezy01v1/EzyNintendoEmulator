@@ -210,7 +210,7 @@ void App::run() {
         if (top() == View::Loading && ++loading_frames_ > (settings_.animations ? 18 : 2)) open_session();
 
         if (playing() && go) {
-            SDL_DelayPrecise(static_cast<std::uint64_t>(session_->wait_seconds() * 1e9));
+            session_->wait();
             session_->run();
             update_rumble();
             if (const std::string reason = session_->stop_reason(); !reason.empty()) {

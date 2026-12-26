@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <vector>
 
@@ -1840,9 +1842,121 @@ TEST_CASE("Gekko JIT guards floating memory operations and paired quantization")
 // Random blocks over three pages that jump to each other every way a link can: straight on,
 // both sides of a condition, counted loops, calls, returns and computed jumps, with stores into
 // data, into each other's code, and into a page that holds both.
+TEST_CASE("the Gekko JIT translates the code of earlier sessions before it runs") {
+    if (!GekkoJit::available()) return;
+    using Clock = std::chrono::steady_clock;
+    const auto soon = [] { return Clock::now() + std::chrono::seconds(10); };
+    Memory ram;
+    // 0x3000 calls 0x3100, whose return is to 0x3008; nothing leads to 0x3200.
+    const auto write_code = [&](int value) {
+        ram.write32(0x3000, addi(3, 3, 1));
+        ram.write32(0x3004, bl(0xFC));
+        ram.write32(0x3008, addi(4, 4, 1));
+        ram.write32(0x300C, b(-0xC));
+        ram.write32(0x3100, addi(5, 5, value));
+        ram.write32(0x3104, bclr(20, 0, false));
+        ram.write32(0x3200, addi(6, 6, 1));
+        ram.write32(0x3204, b(-0x204));
+    };
+    write_code(1);
+    std::vector<KnownBlock> known;
+    {
+        GekkoJit jit(ram.mem1(), 1, true);
+        ram.set_mem1_writes(jit.writes());
+        Gekko cpu(ram);
+        map_link_ram(cpu);
+        CHECK_FALSE(jit.prepare(soon()));  // the game has not set its memory up
+        cpu.set_pc(0x80003200u);
+        std::uint32_t last = 0;
+        for (const auto pc : {0x80003000u, 0x80003008u, 0x80003100u, 0x80003200u}) while (!jit.ready(pc)) {}
+        REQUIRE(jit.run_chain(cpu, 8, last) == 8);
+        known = jit.known_code();
+        CHECK(known.size() == 4);
+        CHECK(known.front().physical == 0x3200);
+        CHECK(jit.prepared() == 0);
+    }
+    GekkoJit jit(ram.mem1(), 1, true);
+    ram.set_mem1_writes(jit.writes());
+    Gekko cpu(ram);
+    map_link_ram(cpu);
+    const auto enter = [&](std::uint32_t pc, std::uint64_t cycles) {
+        std::uint32_t last = 0;
+        cpu.set_pc(pc);
+        for (int i = 3; i < 7; ++i) cpu.set_gpr(i, 0);
+        while (!jit.ready(pc)) {}
+        return jit.run_chain(cpu, cycles, last);
+    };
+    ram.write32(0x5000, b(0));
+    REQUIRE(enter(0x80005000u, 1) == 1);
+    const auto made = jit.compiled();
+
+    SUBCASE("what it knows and finds unchanged") {
+        jit.set_known_code(known);
+        jit.prepare(soon());
+        const auto after = jit.compiled();
+        CHECK(after >= made + 4);
+        REQUIRE(enter(0x80003200u, 8) == 8);
+        CHECK(jit.compiled() == after);  // nothing was left to translate
+        CHECK(jit.prepared_used() == 4);
+        CHECK(cpu.gpr(5) == 1);
+        CHECK(jit.known_code() == known);
+    }
+    SUBCASE("not code that has changed, until it is back") {
+        write_code(2);
+        jit.set_known_code(known);
+        jit.prepare(soon());
+        REQUIRE(enter(0x80003200u, 8) == 8);
+        CHECK(cpu.gpr(5) == 2);
+        write_code(1);
+        for (int i = 0; i < 100; ++i) jit.prepare(soon());
+        const auto after = jit.compiled();
+        REQUIRE(enter(0x80003200u, 8) == 8);
+        CHECK(jit.compiled() == after);
+        CHECK(cpu.gpr(5) == 1);
+    }
+    SUBCASE("without knowing it, where the code that runs leads") {
+        REQUIRE(enter(0x80003000u, 2) == 2);
+        jit.prepare(soon());
+        const auto after = jit.compiled();
+        REQUIRE(enter(0x80003000u, 6) == 6);
+        CHECK(jit.compiled() == after);
+        CHECK(cpu.gpr(4) == 1);
+        CHECK(cpu.gpr(5) == 1);
+    }
+    SUBCASE("only while there is time") {
+        jit.set_known_code(known);
+        CHECK(jit.prepare(Clock::now()));
+        CHECK(jit.compiled() <= made + 1);
+    }
+    SUBCASE("code written after it was translated") {
+        jit.set_known_code(known);
+        jit.prepare(soon());
+        write_code(7);
+        for (const auto pc : {0x80003000u, 0x80003008u, 0x80003100u}) while (!jit.ready(pc)) {}
+        REQUIRE(enter(0x80003200u, 8) == 8);
+        CHECK(cpu.gpr(5) == 7);
+    }
+}
+
+TEST_CASE("the known code goes to its file and back, and a damaged file is ignored") {
+    const auto path = std::filesystem::temp_directory_path() / "ezy_known_code_test" / "a.bin";
+    const std::vector<KnownBlock> blocks{{0x3000, 7, 0, 0x123456789ABCDEFull}, {0x17FFFFC, 1, 1, 5}};
+    REQUIRE(save_known_code(path, blocks));
+    CHECK(load_known_code(path) == blocks);
+    REQUIRE(save_known_code(path, {}));
+    CHECK(load_known_code(path).empty());
+    REQUIRE(save_known_code(path, {{0x17FFFFC, 2, 0, 5}}));  // it leaves MEM1
+    CHECK(load_known_code(path).empty());
+    REQUIRE(save_known_code(path, blocks));
+    std::filesystem::resize_file(path, std::filesystem::file_size(path) - 1);
+    CHECK(load_known_code(path).empty());
+    std::filesystem::remove_all(path.parent_path());
+    CHECK(load_known_code(path).empty());
+}
+
 TEST_CASE("chains of linked blocks match the interpreter") {
     if (!GekkoJit::available()) return;
-    std::uint64_t entries = 0, retired = 0;
+    std::uint64_t entries = 0, retired = 0, prepared = 0;
     for (unsigned seed = 1; seed <= 200; ++seed) {
         CAPTURE(seed);
         std::mt19937 rng(seed);
@@ -1913,6 +2027,8 @@ TEST_CASE("chains of linked blocks match the interpreter") {
         for (int slice = 0; slice < 400; ++slice) {
             if (cpu.pc() - 0x80003000u >= kBlocks * kStep) break;  // nothing there: a real program would crash
             std::uint32_t last = 0, before = ref.pc();
+            // As between fields, in every other program.
+            if (seed % 2 && slice % 16 == 1) jit.prepare(std::chrono::steady_clock::now() + std::chrono::seconds(10));
             while (!jit.ready(cpu.pc())) {}
             const auto limit = static_cast<std::uint32_t>(1 + pick(pick(4) ? 40 : 3000));
             auto count = jit.run_chain(cpu, limit, last);
@@ -1934,7 +2050,9 @@ TEST_CASE("chains of linked blocks match the interpreter") {
         }
         CHECK(std::equal(ram.mem1().begin() + 0x3000, ram.mem1().begin() + 0x9000, ref_ram.mem1().begin() + 0x3000));
         entries += jit.entries();
+        prepared += jit.prepared_used();
     }
+    CHECK(prepared > 100);
     CHECK(retired > 100'000);
     MESSAGE("instructions " << retired << ", entries " << entries);
 }

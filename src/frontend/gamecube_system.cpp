@@ -148,7 +148,33 @@ void GameCubeSystem::run_frame() {
     collect_audio();
 }
 
+std::filesystem::path GameCubeSystem::code_path() const {
+    if (shader_cache_.empty() || !gc_->cpu_jit()) return {};
+    std::string id = gc_->disc().game_id();
+    for (char& c : id)
+        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z'))) c = '_';
+    return shader_cache_.parent_path() / "gc-code" / (id + ".bin");
+}
+
+void GameCubeSystem::load_code() {
+    const auto path = code_path();
+    if (path.empty()) return;
+    auto blocks = gc::load_known_code(path);
+    code_blocks_ = blocks.size();
+    gc_->set_known_code(std::move(blocks));
+}
+
+void GameCubeSystem::save_code() {
+    const auto path = code_path();
+    if (path.empty()) return;
+    const auto& blocks = gc_->cpu_jit()->known_code();
+    if (blocks.size() == code_blocks_) return;
+    if (gc::save_known_code(path, blocks)) code_blocks_ = blocks.size();
+    else std::cerr << "Could not write " << path.string() << '\n';
+}
+
 GameCubeSystem::~GameCubeSystem() {
+    save_code();
     if (card_ && gc_->exi().card()) card_->update(*gc_->exi().card(), true);
 }
 
@@ -178,6 +204,7 @@ void GameCubeSystem::step_instruction() {
 }
 
 void GameCubeSystem::reset() {
+    save_code();
     if (card_ && gc_->exi().card()) card_->update(*gc_->exi().card(), true);
     try {
         if (auto machine = gc::GameCube::create(disc_, make_gx_backend(anisotropic_, shader_cache_, scale_))) {
@@ -192,6 +219,7 @@ void GameCubeSystem::reset() {
                 card_.emplace(card_->path());  // the new card counts its writes from 0
                 insert_card();
             }
+            load_code();
             gc_->dsp().collect_samples(true);
             stop_reason_.clear();
         }

@@ -43,6 +43,7 @@ public:
     // command), the reason goes to stderr and the debugger window, and the machine stays
     // stopped until a reset.
     void run_frame() override;
+    void use_spare_time(std::chrono::steady_clock::time_point until) override { gc_->prepare_code(until); }
     [[nodiscard]] std::string_view stop_reason() const override { return stop_reason_; }
     void step_instruction() override;
     void reset() override;
@@ -70,6 +71,7 @@ private:
         gc_->dsp().collect_samples(true);
         if (!card.empty()) card_.emplace(card);
         insert_card();
+        load_code();
     }
 
     // Runs `body`, catching the machine's errors into stop_reason_.
@@ -78,6 +80,10 @@ private:
     void update_pad();
     // Puts the card in its file into the machine, before it runs.
     void insert_card();
+    // The code the game ran in other sessions, kept in a file of its own beside the shaders.
+    [[nodiscard]] std::filesystem::path code_path() const;
+    void load_code();
+    void save_code();
     // Moves the samples played to audio_, resampled from the AI's rate to kAudioRate.
     void collect_audio();
 
@@ -91,6 +97,7 @@ private:
     std::filesystem::path shader_cache_;  // empty: none
     int scale_ = 1;
     std::optional<gc::CardFile> card_;  // of slot A
+    std::size_t code_blocks_ = 0;  // in the file
     std::string stop_reason_;  // empty while running
     std::vector<float> audio_;
     double audio_phase_ = 0;              // between last_sample_ and the next one

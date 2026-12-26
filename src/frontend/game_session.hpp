@@ -41,6 +41,8 @@ public:
     bool run();
     // How long until the next frame is due, in seconds.
     [[nodiscard]] double wait_seconds() const;
+    // Waits until then, letting the console prepare what it can meanwhile.
+    void wait();
     // Pausing lets go of every button and silences the game.
     void set_paused(bool paused);
     [[nodiscard]] bool paused() const { return paused_; }

@@ -22,6 +22,9 @@
 //   --field-log out.csv: the milliseconds each field took and what was made for the first time in it
 //       (shaders, translated blocks, textures), and the waits for the disc, to find short pauses that an average hides.
 //   --background-shaders: as ezyemu, draw with the general pixel shader while a new one is compiled.
+//   --code-cache file: translate beforehand the code earlier runs needed, and add this one's (as ezyemu).
+//   --pace: run at the console's speed, as ezyemu does, using the waits to translate code, and print how
+//       late the fields were. --no-prepare: only wait.
 //   --general-shaders: always draw with it.
 //   --show: have each picture made for a window, as ezyemu does, without one.
 //   --cpu-jit: run supported blocks through the experimental Gekko JIT.
@@ -41,6 +44,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -212,7 +216,7 @@ int usage() {
               << "       [--screenshot out.bmp [--screenshot-every N [--screenshot-from N]]]\n"
               << "       [--profile out.csv [--profile-from N]] [--gx-profile-from N]\n"
               << "       [--sample out.csv [--sample-from N]] [--speed-every N] [--shader-cache file] [--show] [--field-log out.csv]\n"
-              << "       [--background-shaders | --general-shaders]\n"
+              << "       [--background-shaders | --general-shaders] [--code-cache file] [--pace [--no-prepare]]\n"
               << "       [--trace N] [--dump-end] [--gx-warp] [--cpu-jit] [--gc-idle-skip] [--gc-dual-core] [--gc-async-copies] [--gc-anisotropic] [--gc-scale 1-4]\n"
               << "       [--wav out.wav] [--card card.raw] [--tolerant] [--press field:button[+button...][:fields]]...\n"
               << "       buttons: a b x y z l r start up down left right, su sd sl sr (the stick), cu cd cl cr\n";
@@ -225,9 +229,9 @@ int main(int argc, char* argv[]) {
     if (argc < 2) return usage();
     int fields = 600, trace = 64, stats_every = 60, screenshot_every = 0, screenshot_from = 0;
     int profile_from = 0, gx_profile_from = 0, sample_from = 1, speed_every = 0;
-    std::string screenshot, profile_path, sample_path, shader_cache, wav, card, field_log_path;
+    std::string screenshot, profile_path, sample_path, shader_cache, wav, card, field_log_path, code_cache;
     std::vector<Press> presses;
-    bool tolerant = false, show = false;
+    bool tolerant = false, show = false, pace = false, prepare = true;
     int scale = 1;
     auto shaders = ezy::gc::gx::PixelShaders::Own;
     bool dump_end = false, gx_warp = false, cpu_jit = false, idle_skip = false, threaded_gx = false, anisotropic = false;
@@ -278,6 +282,12 @@ int main(int argc, char* argv[]) {
             field_log_path = argv[++i];
         } else if (arg == "--background-shaders") {
             shaders = ezy::gc::gx::PixelShaders::Background;
+        } else if (arg == "--code-cache" && i + 1 < argc) {
+            code_cache = argv[++i];
+        } else if (arg == "--pace") {
+            pace = true;
+        } else if (arg == "--no-prepare") {
+            prepare = false;
         } else if (arg == "--general-shaders") {
             shaders = ezy::gc::gx::PixelShaders::General;
         } else if (arg == "--show") {
@@ -323,6 +333,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "The experimental GameCube CPU JIT is unavailable in this build.\n";
         return 2;
     }
+    if (!code_cache.empty()) gc->set_known_code(ezy::gc::load_known_code(code_cache));
     gc->set_tolerant(tolerant);
     gc->set_idle_skip(idle_skip);
     gc->set_threaded_gx(threaded_gx);
@@ -376,21 +387,26 @@ int main(int argc, char* argv[]) {
     auto field_since = speed_since;
     if (!field_log_path.empty()) {
         field_log.open(field_log_path);
-        field_log << "field,ms,shaders,shader_ms,compiled,compile_ms,blocks,jit_ms,textures,texture_ms,disc_reads,disc_wait_ms,drain_ms,copy_ms\n";
+        field_log << "field,late_ms,ms,shaders,shader_ms,compiled,compile_ms,blocks,jit_ms,textures,texture_ms,disc_reads,disc_wait_ms,drain_ms,copy_ms\n";
         if (!field_log) {
             std::cerr << "Could not write " << field_log_path << '\n';
             return 1;
         }
     }
-    if (screenshot_every > 0 || gx_profile_from > 1 || !presses.empty() || !sample_path.empty() || speed_every > 0 || show ||
+    // --pace: when the next field is due, as GameSession::run() counts it.
+    constexpr auto kField = std::chrono::nanoseconds(16'683'350);
+    auto due = std::chrono::steady_clock::now() + kField;
+    std::vector<double> late;
+    if (screenshot_every > 0 || pace || gx_profile_from > 1 || !presses.empty() || !sample_path.empty() || speed_every > 0 || show ||
         field_log.is_open()) {
         on_field = [&](int field) {
             if (!sample_path.empty() && field == sample_from) sampler_failed = !sampler.start(true);
             if (show) (void)gc->coming_xfb();
+            if (pace) late.push_back(std::max(0.0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - due).count()));
             if (field_log.is_open()) {
                 const auto now = std::chrono::steady_clock::now();
                 const auto totals = field_totals();
-                field_log << field << ',' << std::chrono::duration<double, std::milli>(now - field_since).count();
+                field_log << field << ',' << (pace ? late.back() : 0.0) << ',' << std::chrono::duration<double, std::milli>(now - field_since).count();
                 for (std::size_t i = 0; i < 10; i += 2)
                     field_log << ',' << totals[i] - field_before[i] << ',' << static_cast<double>(totals[i + 1] - field_before[i + 1]) / 1e6;
                 for (std::size_t i = 10; i < totals.size(); ++i)
@@ -404,6 +420,15 @@ int main(int argc, char* argv[]) {
                 std::cout << "Speed to field " << field << ": "
                           << speed_every / std::chrono::duration<double>(now - speed_since).count() << " fields/s" << std::endl;
                 speed_since = now;
+            }
+            if (pace) {
+                if (prepare) gc->prepare_code(due);
+                while (std::chrono::steady_clock::now() < due) std::this_thread::yield();  // a sleep may last too long
+                due = std::max(due, std::chrono::steady_clock::now() - 4 * kField) + kField;
+                if (field_log.is_open()) {
+                    field_before = field_totals();
+                    field_since = std::chrono::steady_clock::now();
+                }
             }
             for (const auto& press : presses) {
                 if (field == press.from) gc->set_pad(press.pad);
@@ -428,6 +453,19 @@ int main(int argc, char* argv[]) {
     if (!sample_path.empty() && (sampler_failed || !sampler.write(sample_path, "Gekko native code"))) {
         std::cerr << "Could not sample the threads\n";
         return 1;
+    }
+    if (pace) {
+        const auto over = [&](double ms) { return std::ranges::count_if(late, [&](double l) { return l > ms; }); };
+        std::cout << "Fields late: " << over(1) << " by 1 ms, " << over(8) << " by 8 ms, " << over(16.7) << " by 16.7 ms, worst "
+                  << (late.empty() ? 0.0 : *std::ranges::max_element(late)) << " ms\n";
+    }
+    if (const auto* jit = gc->cpu_jit()) {
+        std::cout << "Translated beforehand " << jit->prepared() << " blocks, used " << jit->prepared_used() << ", known "
+                  << jit->known_code().size() << ", code bytes " << jit->code_bytes() << ", flushes " << jit->flushes() << '\n';
+        if (!code_cache.empty() && !ezy::gc::save_known_code(code_cache, jit->known_code())) {
+            std::cerr << "Could not write " << code_cache << '\n';
+            return 1;
+        }
     }
     if (gx_profile_from) {
         // run_fields can also return after a CPU exception with outstanding draws.
