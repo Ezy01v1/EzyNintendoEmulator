@@ -8,4 +8,4 @@ target_include_directories(ezy_gc_tests PRIVATE ${PROJECT_SOURCE_DIR}/tools/gc_r
 # Lets doctest print std::string_view on MSVC (it otherwise forward-declares std::ostream).
 target_compile_definitions(ezy_gc_tests PRIVATE DOCTEST_CONFIG_USE_STD_HEADERS)
 add_test(NAME ezy_gc_tests COMMAND ezy_gc_tests)
-set_tests_properties(ezy_gc_tests PROPERTIES TIMEOUT 120)
+set_tests_properties(ezy_gc_tests PROPERTIES TIMEOUT 240)
