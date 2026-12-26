@@ -398,7 +398,7 @@ Diseño: `docs/superpowers/specs/2026-11-21-gamecube-base-design.md`. Subproyect
 
 ## Roadmap
 
-GBA (terminar pendientes) → **N64** → Nintendo DS → GameCube → Wii.
+GBA (terminar pendientes) → **N64** → Nintendo DS → GameCube → Wii (empezada: tres juegos en marcha).
 Wii U / Switch solo después, si vale la pena. **No** NES ni SNES.
 
 ## Cómo trabajar
@@ -2306,13 +2306,48 @@ El usuario pidió los cuatro puntos de una vez y dejó Wii para el día siguient
 - [ ] Texturas HD en N64: antes habría que dibujarlo en la gráfica.
 - `mac/frontend` queda en espera: el usuario dijo que por ahora no (2026-12-26).
 
-**Wii: sin empezar.** `E:\Rom nintendo\WII` está vacía: no hay con qué probar. Lo que se aprovecha es
-casi todo lo de GameCube (la CPU y la gráfica son las mismas, 1,5 veces más rápidas). Lo que falta:
-1. **Leer el disco:** particiones cifradas con AES. La clave común es de Nintendo y no va en el
-   repositorio: la tiene que poner el usuario, sacada de su consola. Formatos WBFS y RVZ, además de ISO.
-2. **Memoria:** 64 MB más (MEM2, en 0x10000000) y los registros que se mudan a 0x0D000000.
-3. **IOS:** el sistema que corre en el otro procesador (ARM). Hacerlo en C++ (IPC): disco, archivos de
-   la NAND, ajustes (SYSCONF) y tiempo. Es la parte más larga.
-4. **Mando de Wii** por Bluetooth (también dentro de IOS) y cómo apuntar con un mando de Xbox.
-5. **Sonido:** el microcódigo AX de Wii, distinto del de GameCube.
-Orden sugerido: 1 y 2, luego lo justo de 3 para que un juego llegue a su primera imagen.
+### 2026-12-26 (tarde) — Wii: tres juegos en marcha (rama `wii/base`)
+
+El usuario bajó cuatro juegos de Wii y pidió probarlos, con el 80 % de velocidad como mínimo y 60 cuadros si se puede.
+
+**Resultado** (en la ventana, a 3x y en pantalla ancha, con el mando virtual; el sonido se midió, no se escuchó)
+| Juego | Hasta dónde | Velocidad |
+|---|---|---|
+| New Super Mario Bros. Wii | mapa y nivel 1-1; la partida sigue tras cerrar | 100 % |
+| Mario Kart Wii | licencia nueva y carrera en el Circuito Luigi, 12 corredores | 95-101 %, media 99 % |
+| Super Mario Galaxy | Festival de las Estrellas: andar, saltar, girar, apuntar; la partida sigue tras cerrar | 99-100 % |
+| Kirby's Return to Dream Land | **no abre:** es un `.wbfs` cifrado y falta la clave del usuario | — |
+
+Los tres primeros son imágenes NKit, que traen los datos ya descifrados: no necesitan clave.
+
+**Cómo está hecho** (`src/core/gc/wii`; la máquina es la misma `GameCube`, que mira si el disco es de Wii)
+- **Memoria:** un solo bloque en direcciones físicas, de 0 al final de MEM2 (0x14000000), con un hueco que nadie alcanza
+  (`is_ram()` en `gekko_ops.hpp`). Así la gráfica, el sonido y el JIT sirven igual. La CPU va a 729 MHz: el planificador
+  sigue contando a 486 y `GameCube::retire()` convierte. BAT 4-7: `GekkoState::code_ram`/`data_ram`.
+- **Arranque** (`wii_boot`): corre el apploader del disco en la CPU emulada.
+- **Hollywood e IOS** (`hollywood`, `ios`, `nand`): disco, títulos, archivos en una carpeta (`%APPDATA%/ezyemu/wii`, la
+  misma para todos los juegos), SYSCONF, setting.txt y los archivos de WiiConnect24, vacíos: Mario Kart Wii dice que la
+  memoria está dañada si faltan.
+- **Mando** (`bluetooth`, `wiimote`): el protocolo entero hasta el mando, con Nunchuk y su cifrado.
+- **Sonido:** AX de Wii (`dsp_ax_wii`) y las versiones de Wii de JAudio (`dsp_zelda`).
+- **Disco:** ISO, WBFS y cifrado AES. La clave común **no está en el repositorio ni debe estarlo**: el programa lee
+  `common-key.bin` (16 bytes o 32 dígitos hexadecimales) de la carpeta del juego o de la de encima. Probado solo con
+  discos sintéticos.
+- **Velocidad:** el bucle de espera del sistema de Wii usa `cmpwi` y no se saltaba (de 50 a 1000 campos/s en los menús);
+  de dos copias en una dirección se usa la nueva; las copias a un trozo de una textura se dibujan encima en la gráfica
+  (`DeferredCopies::overlay`); y las páginas muy usadas dejan de protegerse (`allow_late`, solo en Wii). El nivel 1-1
+  pasó de 37 a 105 campos/s en el runner.
+- **Interfaz:** Ajustes > Imagen > «Mando de Wii» (automático, de lado, con Nunchuk, de GameCube) y «Pantalla ancha de
+  Wii». Con Nunchuk, el stick derecho o el ratón mueven el puntero; X o RB agitan; LT es Z y LB es C.
+- `ezy_gc_runner`: `--remote`, `--nunchuk`, `--nand` y `--console` (lo que el juego escribe para sus programadores).
+
+**GameCube no cambia:** siete juegos comparados con la versión anterior, imágenes idénticas y la misma velocidad.
+
+**Pendiente**
+- [ ] Que el usuario ponga su `common-key.bin` en `E:\Rom nintendo\WII` (o una copia NKit) para probar Kirby.
+- [ ] Que juegue los tres con su mando de Xbox: solo se han visto los primeros minutos de cada uno.
+- [ ] Lo que falta del mando: inclinarlo (volante, plataformas de Mario) está sin comprobar; no hay Motion Plus, mando
+      clásico, segundo jugador, botón HOME ni altavoz.
+- [ ] Discos europeos (PAL), juegos en línea y los que cambian de microcódigo del DSP a mitad.
+- [ ] En Wii no hay huecos de guardado, como en GameCube: se guarda dentro del juego.
+- Se borraron 19 comprimidos de juegos ya probados (4,4 GB), a petición del usuario, tras comprobar el CRC de cada uno.
