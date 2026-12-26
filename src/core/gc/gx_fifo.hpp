@@ -161,11 +161,14 @@ public:
     ~GxFifo() override;
 
     // Has a thread of its own run the commands, reading `mem1`, a view of MEM1 it can use while
-    // the Gekko runs. The Gekko waits for it where it could tell the difference from running
-    // them at once, as without the thread: a draw done, a token or an EFB copy in the FIFO, any
-    // access to the CP's or PE's registers, and sync(). Sinks and the backend are then called
-    // on that thread. (What the guest changes in MEM1 before one of those points can reach
-    // earlier commands, as on the console.)
+    // the Gekko runs. The Gekko waits for it at an EFB copy in the FIFO, any access to the CP's or
+    // PE's registers, and sync(). Sinks and the backend are then called on that thread. (What the
+    // guest changes in MEM1 before one of those points can reach earlier commands, as on the
+    // console.) The interrupt of a token or a draw done comes when the thread gets there, as on
+    // the console too: poll() lets it stop the Gekko for that moment. A game that sends a whole
+    // frame at once computes the next one meanwhile. Reading the CP's pointers does not wait for
+    // the vertices to be loaded, only for the commands, unless the guest asks again with
+    // nothing written since.
     // A game can also let a whole frame pile up behind a breakpoint and then set the CP reading.
     // The Gekko goes on meanwhile: poll() lets the thread have it still for a copy or a token, and
     // brings the interrupt at the end. The CP's read pointer and distance then tell how far the
@@ -180,9 +183,9 @@ public:
     void poll() {
         if (worker_ && (worker_->reading || worker_->gate.load(std::memory_order_relaxed) == Worker::kWanted)) attend();
     }
-    // The Gekko only waits for an interrupt: until the CP has read what it is reading, if it is.
+    // The Gekko only waits for an interrupt: until the CP has read all it can.
     void finish_reading() {
-        if (worker_ && worker_->reading) sync();
+        if (worker_ && (worker_->reading || worker_->written != worker_->done.load(std::memory_order_acquire))) sync();
     }
 
     jit::GatherBuffer* buffer() noexcept override { return &gather_; }
@@ -310,6 +313,8 @@ private:
     void start_reading();  // the thread reads the FIFO up to the breakpoint while the Gekko goes on
     void attend();
     void grant();
+    void catch_up(std::uint64_t most);
+    [[nodiscard]] bool asks_for_idle(std::uint32_t offset);
     // Runs the complete commands at the start of `data`. `pos` ends as the bytes they took (a
     // command cut short by the end of `data` is left); it moves past each command as it
     // completes, so after a throw it is the offending command's offset.
@@ -385,6 +390,8 @@ private:
             unsigned times = 0;  // it has asked in that burst
         };
         std::array<Seen, 2> seen;
+        // By FIFO register half: `written` + 1 when the guest last read it.
+        std::array<std::uint64_t, 16> asked{};
         bool reading = false;                      // set going by start_reading(); its end is still to be seen
         bool holding = false;                      // the thread's: it has the gate
         std::uint64_t given = 0;                   // the Gekko's copy of `submitted`
@@ -415,7 +422,7 @@ private:
     // PE
     std::uint16_t pe_ctrl_ = 0;  // the two enables
     std::array<std::uint16_t, 5> pe_config_{};
-    std::uint16_t pe_token_ = 0;
+    std::atomic<std::uint16_t> pe_token_{0};  // one without an interrupt changes it at any time
     bool token_signal_ = false, finish_signal_ = false;
 
     GxCounters counters_, last_field_;

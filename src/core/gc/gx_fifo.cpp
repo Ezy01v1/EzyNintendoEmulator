@@ -255,7 +255,12 @@ constexpr std::uint64_t kStop = ~std::uint64_t{0};
 constexpr unsigned kPolls = 64;
 constexpr std::uint64_t kSubmitBursts = 16, kMaxBehind = 1024;
 
-bool needs_sync(std::uint8_t reg) { return reg == kBpDrawDone || reg == kBpToken || reg == kBpTokenInt || reg == kBpCopy; }
+// What the Gekko can notice without asking the PE: the thread has it still meanwhile. A token
+// without an interrupt only shows in the token register, and pe_read16() waits for the thread.
+bool stops_gekko(std::uint8_t reg) { return reg == kBpDrawDone || reg == kBpTokenInt || reg == kBpCopy; }
+// Of those, a copy changes MEM1, and the Gekko waits for it at once. An interrupt comes when it
+// comes, as on the console: the game computes its next frame while the GX finishes this one.
+bool needs_sync(std::uint8_t reg) { return reg == kBpCopy; }
 
 // Whether LOAD_BP_REG of one of those registers can start in these bytes, the first being the
 // one before `block`. (Any two such bytes count, also inside other data.)
@@ -268,8 +273,7 @@ bool may_need_sync(std::uint8_t before, const std::uint8_t* block) {
         const auto op = _mm_or_si128(_mm_slli_si128(reg, 1), carry);  // the byte before each
         carry = _mm_srli_si128(reg, 15);
         const auto is = [&](std::uint8_t r) { return _mm_cmpeq_epi8(reg, _mm_set1_epi8(static_cast<char>(r))); };
-        const auto any = _mm_or_si128(_mm_or_si128(is(kBpDrawDone), is(kBpToken)), _mm_or_si128(is(kBpTokenInt), is(kBpCopy)));
-        found = _mm_or_si128(found, _mm_and_si128(any, _mm_cmpeq_epi8(op, _mm_set1_epi8(0x61))));
+        found = _mm_or_si128(found, _mm_and_si128(is(kBpCopy), _mm_cmpeq_epi8(op, _mm_set1_epi8(0x61))));
     }
     return _mm_movemask_epi8(found) != 0;
 #else
@@ -332,7 +336,18 @@ void GxFifo::notice_burst() {
     if (w.written - w.given >= kSubmitBursts) submit();
     // The FIFO is a ring in MEM1: do not let the guest come round over what is not read yet.
     const std::uint64_t most = std::min<std::uint64_t>(kMaxBehind, (end_ - base_) / kBurst / 2);
-    if (w.written - w.done.load(std::memory_order_relaxed) > most) sync();
+    if (w.written - w.done.load(std::memory_order_relaxed) > most) catch_up(most);
+}
+
+// Lets the thread come within `most` of the Gekko, which stays at its service.
+void GxFifo::catch_up(std::uint64_t most) {
+    auto& w = *worker_;
+    submit();
+    const auto caught_up = [&] {
+        attend();
+        return w.written - w.done.load(std::memory_order_acquire) <= most;
+    };
+    while (!spin(caught_up)) std::this_thread::yield();
 }
 
 void GxFifo::sync() {
@@ -647,7 +662,12 @@ void GxFifo::run_bp_effect(std::uint8_t reg, std::uint32_t stored, std::uint32_t
         GxFifo& fifo;
         ~Stopped() { fifo.release_gekko(); }
     } stopped{*this};
-    if (needs_sync(reg)) await_gekko();
+    if (reg == kBpDrawDone || reg == kBpToken || reg == kBpTokenInt) {
+        // The guest may then reuse what was drawn. The Gekko does not have to be still for this.
+        if (fence_) fence_();
+        wait_loaded();
+    }
+    if (stops_gekko(reg)) await_gekko();
     switch (reg) {
         case kBpDrawDone:
             if ((stored & 0xFF) != 0x02) {
@@ -656,16 +676,12 @@ void GxFifo::run_bp_effect(std::uint8_t reg, std::uint32_t stored, std::uint32_t
                                    " is not modeled",
                                at);
             }
-            if (fence_) fence_();
-            wait_loaded();
             finish_signal_ = true;
             update_pe_irq();
             return;
         case kBpToken:
         case kBpTokenInt:
-            if (fence_) fence_();
-            wait_loaded();
-            pe_token_ = static_cast<std::uint16_t>(stored);
+            pe_token_.store(static_cast<std::uint16_t>(stored), std::memory_order_release);
             if (reg == kBpTokenInt) {
                 token_signal_ = true;
                 update_pe_irq();
@@ -725,10 +741,18 @@ std::optional<std::uint16_t> GxFifo::read_meanwhile(std::uint32_t offset) {
     return answer();
 }
 
+// Whether a read of the CP can be the guest waiting for the GX to be done with its vertices, and
+// not only looking at the FIFO: the status, or any other one again with nothing written since.
+bool GxFifo::asks_for_idle(std::uint32_t offset) {
+    if (!worker_ || offset < kCpFifoFirst || offset > kCpFifoLast) return true;
+    auto& before = worker_->asked[(offset - kCpFifoFirst) / 2];
+    return std::exchange(before, worker_->written + 1) == worker_->written + 1;
+}
+
 std::uint16_t GxFifo::cp_read16(std::uint32_t offset) {
     if (const auto early = read_meanwhile(offset)) return *early;
     sync();
-    wait_loaded();  // these registers also tell how far the GX is
+    if (asks_for_idle(offset)) wait_loaded();
     if (offset == kCpStatus) return cp_status();
     if (offset == kCpCtrl) return cp_ctrl_;
     if (offset == kCpClear) return 0;  // Dolphin: MMIO::Constant<u16>(0)
@@ -787,7 +811,7 @@ std::uint16_t GxFifo::pe_read16(std::uint32_t offset) {
     if (!answering_pe()) sync();
     if (offset <= kPeConfigLast && !(offset & 1)) return pe_config_[offset / 2];
     if (offset == kPeCtrl) return pe_ctrl_;
-    if (offset == kPeToken) return pe_token_;
+    if (offset == kPeToken) return pe_token_.load(std::memory_order_acquire);
     unmodeled("pixel engine", kPeBlock, "read", offset);  // bounding box, performance counters
 }
 
