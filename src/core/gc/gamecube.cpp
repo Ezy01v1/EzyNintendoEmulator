@@ -240,11 +240,19 @@ bool GameCube::set_deferred_copies(bool enabled) {
                                            unsigned levels) {
             return deferred_->texture(address, format, width, height, levels);
         });
+        texture_cache_.set_overlay({[this](std::uint32_t address, gx::TextureFormat format, int width, int height) {
+                                        return deferred_->can_overlay(address, format, width, height);
+                                    },
+                                    [this](std::uint32_t address, gx::TextureFormat format, int width, int height,
+                                           gx::TextureHandle base, std::uint64_t version) {
+                                        return deferred_->overlay(address, format, width, height, base, version);
+                                    }});
         texture_cache_.set_before_read([this](std::uint32_t at, std::size_t bytes) { deferred_->prepare_access(at, bytes); });
     } else if (!enabled && deferred_) {
         deferred_->resolve_all();
         gx_.set_deferred_copies(nullptr);
         texture_cache_.set_resident({});
+        texture_cache_.set_overlay({});
         texture_cache_.set_before_read({});
         deferred_.reset();
     }

@@ -253,14 +253,15 @@ public:
         return {};
     }
     // The same for a texture made of several copies of one format, each a rectangle of one level.
-    // Not theirs: pass it to release_texture. Id 0 if that is not supported.
+    // Not theirs: pass it to release_texture. Id 0 if that is not supported. `base`: a texture() of
+    // the same size and levels that has what no copy covers, of the console's size then.
     struct CopyPart {
         std::uint32_t ticket = 0;
         unsigned level = 0;
         int x = 0, y = 0;  // of the level's texels
     };
     virtual TextureHandle compose_texture(std::span<const CopyPart>, EfbCopyFormat, TextureFormat /*format*/, int /*w*/,
-                                          int /*h*/, unsigned /*levels*/) {
+                                          int /*h*/, unsigned /*levels*/, TextureHandle /*base*/ = {}) {
         return {};
     }
     // Decodes the first `height` rows of an XFB copy to RGB, as Vi::xfb_image does, in a texture

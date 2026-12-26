@@ -35,9 +35,9 @@ bool fits(std::uint64_t offset, std::uint64_t length, std::uint64_t size) {
 
 }  // namespace
 
-std::unique_ptr<Disc> Disc::open(const std::filesystem::path& path) {
+std::unique_ptr<Disc> Disc::open(const std::filesystem::path& path, Lock* lock) {
     const auto reject = [&path](const std::string& why) {
-        std::cerr << "GameCube disc " << path.string() << ": " << why << "\n";
+        std::cerr << "Disc " << path.string() << ": " << why << "\n";
         return std::unique_ptr<Disc>{};
     };
     std::error_code ec;
@@ -55,7 +55,9 @@ std::unique_ptr<Disc> Disc::open(const std::filesystem::path& path) {
 
     const std::span<const std::uint8_t> h = disc->header_;
     if (be32(h, 0x18) == kWiiMagic) {
-        if (const auto wrong = disc->open_partition(); !wrong.empty()) return reject(wrong);
+        const auto wrong = disc->open_partition();
+        if (lock) *lock = disc->lock_;
+        if (!wrong.empty()) return reject(wrong);
     } else if (be32(h, 0x1C) != kMagic) {
         return reject("no GameCube magic 0xC2339F3D at 0x1C (not a GCM image)");
     }
@@ -104,12 +106,17 @@ std::string Disc::open_partition() {
     }
     data_ = data;
     wii_ = true;
-    if (!read(0, header_) || be32(header_, 0x18) != kWiiMagic)
-        return encrypted ? "the common key is not the right one" : "the game partition has no disc header";
+    if (!read(0, header_) || be32(header_, 0x18) != kWiiMagic) {
+        if (!encrypted) return "the game partition has no disc header";
+        lock_ = Lock::WrongKey;
+        return "the common key is not the right one";
+    }
+    lock_ = Lock::None;
     return {};
 }
 
 std::string Disc::unlock() {
+    lock_ = Lock::NoKey;
     std::string text;
     std::error_code ec;
     for (const auto& folder : {path_.parent_path(), path_.parent_path().parent_path()}) {

@@ -44,8 +44,9 @@ public:
     // nullptr (with the reason on stderr) when the file cannot be read, is too short for the
     // header, lacks the magic, or has a DOL header or FST that falls outside the file. The
     // full-size check of a retail image (1,459,978,240 bytes) is deliberately not made, so
-    // NKit images open.
-    static std::unique_ptr<Disc> open(const std::filesystem::path& path);
+    // NKit images open. `lock`, if given, tells whether that is because the image is encrypted.
+    enum class Lock : std::uint8_t { None, NoKey, WrongKey };
+    static std::unique_ptr<Disc> open(const std::filesystem::path& path, Lock* lock = nullptr);
 
     // Reads out.size() bytes at `offset`. False (out unspecified) when the range does not fit
     // in the file or the read fails; the reader stays usable.
@@ -114,6 +115,7 @@ private:
     bool wii_ = false;
     std::uint64_t partition_ = 0, data_ = 0;  // data_: where offset 0 is in the file
     std::vector<std::uint8_t> ticket_, tmd_;
+    Lock lock_ = Lock::None;
     std::optional<wii::Aes> key_;               // for encrypted data
     std::vector<std::uint8_t> cluster_;         // the last one read, in the clear
     std::uint64_t cluster_number_ = ~0ull;

@@ -35,7 +35,9 @@ constexpr std::size_t kMaxAccess = 32;
 // can take milliseconds.
 constexpr std::uint8_t kMaxSteps = 250;
 // A page is busy after having been resolved so often because of what is beside its copies.
-constexpr std::uint8_t kBusyPage = 4, kTouched = 255;
+constexpr std::uint8_t kBusyPage = 4, kBusyTouched = 12;
+// Or so often had this many accesses beside one.
+constexpr std::uint8_t kManySteps = 16;
 constexpr std::uint32_t kBusyFields = 120;
 
 #ifdef _WIN32
@@ -184,12 +186,18 @@ bool DeferredCopies::on_busy_page(const Pending& p) {
     const auto pages = pages_of(p.dest, p.bytes());
     for (auto page = pages.first; page <= pages.last; ++page) {
         auto& b = page_busy_[page];
-        if (field_ - b.field > kBusyFields) b.times = 0;
+        if (field_ - b.field > kBusyFields) b = {};
         b.field = field_;
-        if (b.times == kTouched) return false;
+        if (b.touched && b.times < kBusyTouched) return false;
         busy = busy || b.times >= kBusyPage;
     }
     return busy;
+}
+
+void DeferredCopies::note_busy(std::size_t page) {
+    auto& b = page_busy_[page];
+    if (b.times < kBusyTouched) ++b.times;
+    if (b.times >= (b.touched ? kBusyTouched : kBusyPage)) loosen(page);
 }
 
 void DeferredCopies::loosen(std::size_t page) {
@@ -532,29 +540,26 @@ TextureHandle DeferredCopies::texture(std::uint32_t address, TextureFormat forma
     return p.texture;
 }
 
-TextureHandle DeferredCopies::compose(std::uint32_t address, TextureFormat format, int width, int height, unsigned levels) {
+bool DeferredCopies::gather(std::uint32_t address, TextureFormat format, int width, int height, unsigned levels, bool with_kept,
+                            Gathered& out) const {
     const auto bits = texel_bits(format);
-    if (!bits) return {};
-    std::size_t size = 0;
+    if (!bits) return false;
     for (unsigned level = 0; level < levels; ++level)
-        size += texture_size(format, std::max(1, width >> level), std::max(1, height >> level));
+        out.size += texture_size(format, std::max(1, width >> level), std::max(1, height >> level));
     std::vector<const Pending*> copies;
-    const auto inside = [&](const Pending& p) { return address < p.end() && p.dest < address + size; };
+    const auto inside = [&](const Pending& p) { return address < p.end() && p.dest < address + out.size; };
     for (const auto& p : pending_)
         if (inside(p)) copies.push_back(&p);
-    for (const auto& k : kept_)
-        if (inside(k.copy) && still_there(k)) copies.push_back(&k.copy);
+    if (with_kept)
+        for (const auto& k : kept_)
+            if (inside(k.copy) && still_there(k)) copies.push_back(&k.copy);
     std::ranges::sort(copies, {}, &Pending::serial);
-    std::vector<Backend::CopyPart> parts;
-    std::vector<std::uint64_t> serials;
-    EfbCopyFormat copied{};
-    std::size_t covered = 0;
     const auto tile = block_width(format), tile_height = block_height(format);
     const std::uint32_t tile_bytes = bits == 32 ? 64 : 32;
     for (const auto* copy : copies) {
         const auto& p = *copy;
         if (p.xfb || p.dest < address || !untouched(p) || bits != texel_bits(efb_copy_texture_format(p.format)) ||
-            (!parts.empty() && p.format != copied)) return {};
+            (!out.parts.empty() && p.format != out.copied)) return false;
         // Its level, and the place in it.
         std::size_t at = p.dest - address, bytes = 0;
         unsigned level = 0;
@@ -562,30 +567,54 @@ TextureHandle DeferredCopies::compose(std::uint32_t address, TextureFormat forma
             bytes = texture_size(format, std::max(1, width >> level), std::max(1, height >> level));
             if (at < bytes) break;
         }
-        const int w = (std::max(1, width >> level) + tile - 1) / tile * tile, 
+        const int w = (std::max(1, width >> level) + tile - 1) / tile * tile,
                   h = (std::max(1, height >> level) + tile_height - 1) / tile_height * tile_height;
         const auto stride = static_cast<std::uint32_t>(w / tile) * tile_bytes;
-        if ((p.stride != stride && p.rows != 1) || at % tile_bytes) return {};
+        if ((p.stride != stride && p.rows != 1) || at % tile_bytes) return false;
         const int x = static_cast<int>(at % stride / tile_bytes) * tile, y = static_cast<int>(at / stride) * tile_height;
-        if (x + p.width > w || y + p.height > h) return {};
-        copied = p.format;
-        covered += std::size_t{p.row_bytes} * p.rows;
-        parts.push_back({p.ticket, level, x, y});
-        serials.push_back(p.serial);
+        if (x + p.width > w || y + p.height > h) return false;
+        out.copied = p.format;
+        out.covered += std::size_t{p.row_bytes} * p.rows;
+        out.parts.push_back({p.ticket, level, x, y});
+        out.serials.push_back(p.serial);
     }
-    if (parts.empty() || covered != size) return {};
+    return !out.parts.empty();
+}
+
+TextureHandle DeferredCopies::composed(const Gathered& g, std::uint32_t address, TextureFormat format, int width, int height,
+                                       unsigned levels, TextureHandle base, std::uint64_t version) {
     for (const auto& c : composed_) {
         if (c.address == address && c.format == format && c.width == width && c.height == height && c.levels == levels &&
-            c.serials == serials) {
+            c.base == version && c.serials == g.serials) {
             ++counters_.gpu_textures;
             return c.texture;
         }
     }
-    const auto texture = backend_.compose_texture(parts, copied, format, width, height, levels);
+    const auto texture = backend_.compose_texture(g.parts, g.copied, format, width, height, levels, base);
     if (!texture.id) return {};
-    composed_.push_back({address, format, width, height, levels, std::move(serials), texture});
+    composed_.push_back({address, format, width, height, levels, g.serials, texture, version});
     ++counters_.gpu_textures;
     return texture;
+}
+
+TextureHandle DeferredCopies::compose(std::uint32_t address, TextureFormat format, int width, int height, unsigned levels) {
+    Gathered g;
+    if (!gather(address, format, width, height, levels, true, g) || g.covered != g.size) return {};
+    return composed(g, address, format, width, height, levels, {}, 0);
+}
+
+bool DeferredCopies::can_overlay(std::uint32_t address, TextureFormat format, int width, int height) {
+    std::lock_guard lock(mutex_);
+    Gathered g;
+    return !pending_.empty() && gather(address, format, width, height, 1, false, g);
+}
+
+TextureHandle DeferredCopies::overlay(std::uint32_t address, TextureFormat format, int width, int height, TextureHandle base,
+                                      std::uint64_t version) {
+    std::lock_guard lock(mutex_);
+    Gathered g;
+    if (!gather(address, format, width, height, 1, false, g)) return {};
+    return composed(g, address, format, width, height, 1, base, version);
 }
 
 SharedPicture DeferredCopies::show(std::uint32_t address, std::uint32_t stride, int width, int height) {
@@ -739,7 +768,7 @@ DeferredCopies::Fault DeferredCopies::on_fault(std::uintptr_t address, std::size
     ++counters_.faults;
     const auto at = address - reinterpret_cast<std::uintptr_t>(mem1_.data());
     if (std::ranges::any_of(pending_, [&](const Pending& p) { return at < p.end() && p.dest < at + std::max<std::size_t>(bytes, 1); }))
-        page_busy_[page].times = kTouched;
+        page_busy_[page].touched = true;
     // An access that comes from the page before faults at the first byte of this one.
     if (!bytes || address % kPage == 0) bytes = kMaxAccess, by_hand = false;
     // Beside the copies, unless they can be written without waiting.
@@ -751,6 +780,11 @@ DeferredCopies::Fault DeferredCopies::on_fault(std::uintptr_t address, std::size
     });
     try {
         // Nothing else of the access can be on a protected page.
+        if (beside && page_steps_[page] == kManySteps) {
+            ++page_steps_[page];  // once for each copy
+            note_busy(page);
+            if (!page_refs_[page]) return Fault::Retry;
+        }
         if (beside && by_hand && aliased_ && page_steps_[page] < kMaxSteps && address / kPage == (address + bytes - 1) / kPage) {
             ++page_steps_[page];
             ++counters_.stepped;
@@ -764,9 +798,8 @@ DeferredCopies::Fault DeferredCopies::on_fault(std::uintptr_t address, std::size
             ++counters_.stepped;
             return Fault::Step;
         }
-        if (auto& busy = page_busy_[page].times; beside && busy < kTouched) {
-            if (busy < kBusyPage) ++busy;
-            if (busy == kBusyPage) loosen(page);
+        if (beside && !page_busy_[page].touched) {
+            note_busy(page);
             if (!page_refs_[page]) return Fault::Retry;
         }
         resolve([&](const Pending& p) {

@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "app_state.hpp"
+#include "gc/disc.hpp"
 
 namespace ezy::frontend {
 
@@ -900,7 +901,7 @@ void App::draw_no_games() {
     where += settings_.folders.size() == 1 ? settings_.folders.front() : std::to_string(settings_.folders.size()) + " carpetas";
     ui_.paragraph(cx - 700, 330, 1400, where + " y sus subcarpetas. Estos son los archivos que reconozco:", Type::Strong, colors::kDim, 2, Align::Center);
     constexpr std::array<std::pair<Console, std::string_view>, 4> kFormats = {
-        {{Console::GameBoy, ".gb  .gbc"}, {Console::Gba, ".gba"}, {Console::N64, ".z64  .v64  .n64"}, {Console::GameCube, ".iso  .gcm"}}};
+        {{Console::GameBoy, ".gb  .gbc"}, {Console::Gba, ".gba"}, {Console::N64, ".z64  .v64  .n64"}, {Console::GameCube, ".iso  .gcm  .wbfs"}}};
     for (std::size_t i = 0; i < kFormats.size(); ++i) {
         const Box box{cx - 440 + static_cast<float>(i % 2) * 450, 470 + static_cast<float>(i / 2) * 104, 430, 88};
         ui_.fill(box, colors::kPanel, 10);
@@ -1114,6 +1115,14 @@ void App::open_session() {
     session_ = GameSession::open(game, entry.image.value_or(settings_.image), renderer_, folder_, settings_.rumble);
     if (!session_) {
         pop();
+        auto lock = gc::Disc::Lock::None;
+        if (game.console == Console::Wii) (void)gc::Disc::open(game.path, &lock);
+        if (lock != gc::Disc::Lock::None) {
+            ask({lock == gc::Disc::Lock::NoKey ? "Falta la clave de la Wii" : "La clave de la Wii no es correcta",
+                 game.title + " est\xC3\xA1 cifrado, como en el disco. Pon la clave com\xC3\xBAn de tu consola en un archivo common-key.bin, en la misma "
+                              "carpeta del juego. Las copias en formato NKit no la necesitan.", {{"Entendido", {}}}});
+            return;
+        }
         ask({"No se pudo abrir el juego", game.title + " est\xC3\xA1 da\xC3\xB1" "ado, incompleto o ya no est\xC3\xA1 en su carpeta.", {{"Entendido", {}}}});
         return;
     }
