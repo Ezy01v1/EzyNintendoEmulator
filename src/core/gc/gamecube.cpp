@@ -209,6 +209,16 @@ void GameCube::set_threaded_gx(bool enabled) {
     }
 }
 
+bool GameCube::set_texture_pack(const std::filesystem::path& folder, gx::TexturePack::ReadPng read_png) {
+    texture_cache_.set_pack(nullptr);
+    texture_pack_.reset();
+    if (folder.empty()) return false;
+    texture_pack_ = gx::TexturePack::open(folder, [this](const gx::PackPicture& picture) { return backend_->make_pack_texture(picture); },
+                                          std::move(read_png), backend_->pack_budget());
+    texture_cache_.set_pack(texture_pack_.get());
+    return texture_pack_ != nullptr;
+}
+
 bool GameCube::set_deferred_copies(bool enabled) {
     last_draw_.reset();
     if (enabled && !gx::DeferredCopies::available()) return false;

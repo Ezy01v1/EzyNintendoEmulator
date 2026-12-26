@@ -30,6 +30,7 @@ void read_bool(std::string_view text, bool& value) {
 bool read_image(std::string_view key, std::string_view value, ImageSettings& image) {
     if (key == "gc_scale") read_number(value, image.gc_scale, 1, 4);
     else if (key == "gc_anisotropic") read_bool(value, image.gc_anisotropic);
+    else if (key == "gc_textures") read_bool(value, image.gc_textures);
     else if (key == "n64_filter") read_bool(value, image.n64_filter);
     else if (key == "gb_colors") read_bool(value, image.gb_colors);
     else if (key == "n64_fast") read_bool(value, image.n64_fast);
@@ -40,6 +41,7 @@ bool read_image(std::string_view key, std::string_view value, ImageSettings& ima
 void write_image(std::string& out, const ImageSettings& image) {
     out += "gc_scale=" + std::to_string(image.gc_scale) + '\n';
     out += "gc_anisotropic=" + std::to_string(image.gc_anisotropic) + '\n';
+    out += "gc_textures=" + std::to_string(image.gc_textures) + '\n';
     out += "n64_filter=" + std::to_string(image.n64_filter) + '\n';
     out += "gb_colors=" + std::to_string(image.gb_colors) + '\n';
     out += "n64_fast=" + std::to_string(image.n64_fast) + '\n';

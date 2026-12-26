@@ -1,5 +1,7 @@
 #include "gc/gx_d3d11/d3d11_backend.hpp"
 
+#include "gc/gx/texture_pack.hpp"
+
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -378,6 +380,9 @@ public:
     void release_copy(std::uint32_t ticket) noexcept override;
     TextureHandle texture(const TextureKey& key, int w, int h, std::span<const std::uint32_t> rgba8) override;
     void release_texture(TextureHandle handle) noexcept override;
+    std::shared_ptr<void> make_pack_texture(const PackPicture& picture) override;
+    [[nodiscard]] std::size_t pack_budget() const override;
+    TextureHandle add_pack_texture(const std::shared_ptr<void>& made) override;
 
 private:
     // With a drawing thread, it owns the context and everything not said to be the producer's.
@@ -1845,6 +1850,52 @@ TextureHandle D3d11Backend::add_view(ComPtr<ID3D11ShaderResourceView> view) {
         textures_[index] = view;
     });
     return TextureHandle{static_cast<std::uint32_t>(index + 1)};
+}
+
+// The device can create resources on any thread.
+std::shared_ptr<void> D3d11Backend::make_pack_texture(const PackPicture& picture) {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(picture.width);
+    desc.Height = static_cast<UINT>(picture.height);
+    desc.MipLevels = picture.levels;
+    desc.ArraySize = 1;
+    switch (picture.format) {
+    case PackPicture::Format::Rgba8: desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; break;
+    case PackPicture::Format::Bc1: desc.Format = DXGI_FORMAT_BC1_UNORM; break;
+    case PackPicture::Format::Bc2: desc.Format = DXGI_FORMAT_BC2_UNORM; break;
+    case PackPicture::Format::Bc3: desc.Format = DXGI_FORMAT_BC3_UNORM; break;
+    case PackPicture::Format::Bc7: desc.Format = DXGI_FORMAT_BC7_UNORM; break;
+    }
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    std::array<D3D11_SUBRESOURCE_DATA, D3D11_REQ_MIP_LEVELS> data{};
+    if (picture.levels == 0 || picture.levels > data.size()) return {};
+    std::size_t offset = 0;
+    for (unsigned level = 0; level < picture.levels; ++level) {
+        const auto layout = picture.layout(level);
+        if (offset + layout.size() > picture.bytes.size()) return {};
+        data[level] = {picture.bytes.data() + offset, static_cast<UINT>(layout.pitch), 0};
+        offset += layout.size();
+    }
+    ComPtr<ID3D11Texture2D> texture;
+    auto view = std::make_shared<ComPtr<ID3D11ShaderResourceView>>();
+    if (FAILED(device_->CreateTexture2D(&desc, data.data(), &texture)) ||
+        FAILED(device_->CreateShaderResourceView(texture.Get(), nullptr, view->GetAddressOf()))) return {};
+    return view;
+}
+
+std::size_t D3d11Backend::pack_budget() const {
+    constexpr std::size_t kLeast = 256u << 20, kMost = std::size_t{4} << 30;
+    ComPtr<IDXGIDevice> device;
+    ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC desc{};
+    if (FAILED(device_.As(&device)) || FAILED(device->GetAdapter(&adapter)) || FAILED(adapter->GetDesc(&desc))) return kLeast;
+    return std::clamp(static_cast<std::size_t>(desc.DedicatedVideoMemory) / 2, kLeast, kMost);
+}
+
+TextureHandle D3d11Backend::add_pack_texture(const std::shared_ptr<void>& made) {
+    return add_view(*std::static_pointer_cast<ComPtr<ID3D11ShaderResourceView>>(made));
 }
 
 void D3d11Backend::release_texture(TextureHandle handle) noexcept {

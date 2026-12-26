@@ -60,10 +60,27 @@ TextureCache::~TextureCache() {
 }
 
 TextureHandle TextureCache::get(const State& state, unsigned unit) {
-    return lookup(state, unit, 0);
+    return lookup(state, unit, 0).handle;
 }
 
-TextureHandle TextureCache::lookup(const State& state, unsigned unit, std::uint64_t epoch) {
+void TextureCache::take_picture(Entry& entry) {
+    const auto changes = pack_->changes();
+    if (entry.changes == changes) return;
+    entry.changes = changes;
+    TexturePack::Made made;
+    const auto state = pack_->get(entry.picture, made);
+    entry.waiting = state == TexturePack::State::Waiting;
+    if (state != TexturePack::State::Ready) return;
+    const auto handle = backend_.add_pack_texture(made);
+    if (!handle.id) return;
+    if (entry.handle.id) backend_.release_texture(entry.handle);
+    entry.handle = handle;
+    entry.pack = true;
+    entry.made = std::move(made);
+    ++pack_textures_;
+}
+
+TextureCache::Found TextureCache::lookup(const State& state, unsigned unit, std::uint64_t epoch) {
     if (unit >= 8) throw GxError("GX texture unit is outside 0..7", 0x88);
     if ((state.texture_register(0x8C, unit) & (1u << 21)) != 0) {
         throw GxError("manually cached GX textures are not implemented", 0x8C);
@@ -79,7 +96,7 @@ TextureHandle TextureCache::lookup(const State& state, unsigned unit, std::uint6
     const auto mem1 = state.mem1();
     if (address + size > mem1.size()) throw GxError("GX texture is outside MEM1", 0x94);
     if (resident_ && palette_size(format) == 0) {
-        if (const auto handle = resident_(address, format, width(image), height(image), levels); handle.id) return handle;
+        if (const auto handle = resident_(address, format, width(image), height(image), levels); handle.id) return {handle};
     }
     if (before_read_) before_read_(address, size);
     const auto bytes = mem1.subspan(address, size);
@@ -110,7 +127,11 @@ TextureHandle TextureCache::lookup(const State& state, unsigned unit, std::uint6
             entry->verified_epoch = epoch;
             entry->written = written;
             entries_.splice(entries_.begin(), entries_, entry);
-            return entry->handle;
+            if (entry->waiting && pack_) {
+                if (fence_ && entry->changes != pack_->changes()) fence_();
+                take_picture(*entry);
+            }
+            return {entry->handle, entry->pack};
         }
         if (!content) content = content_hash(bytes, palette);
     }
@@ -118,7 +139,15 @@ TextureHandle TextureCache::lookup(const State& state, unsigned unit, std::uint6
 
     ScopedTimer timer(backend_.profile, &Profile::new_texture);
     const TextureKey key{address, image, palette_reg, *content, levels};
+    auto picture = TexturePack::kNone;
+    std::optional<TextureName> name;
+    if (pack_ || seen_) {
+        name = texture_name(format, width(image), height(image), (state.texture_register(0x80, unit) & 0x60) != 0,
+                            bytes.first(texture_size(format, width(image), height(image))), palette);
+        if (pack_) picture = pack_->find(*name);
+    }
     auto decoded = decode_texture(format, width(image), height(image), bytes, palette, tlut);
+    if (seen_) seen_(*name, width(image), height(image), decoded);
     auto offset = texture_size(format, width(image), height(image));
     for (unsigned level = 1; level < levels; ++level) {
         const int w = mip_dimension(width(image), level), h = mip_dimension(height(image), level);
@@ -133,6 +162,12 @@ TextureHandle TextureCache::lookup(const State& state, unsigned unit, std::uint6
     try {
         entries_.front().handle = backend_.texture(key, width(image), height(image), decoded);
         by_address_.emplace(address, entries_.begin());
+        if (auto& entry = entries_.front(); picture != TexturePack::kNone) {
+            entry.picture = picture;
+            entry.waiting = true;
+            entry.changes = pack_->changes() - 1;
+            take_picture(entry);
+        }
     } catch (...) {
         if (entries_.front().handle.id) backend_.release_texture(entries_.front().handle);
         entries_.pop_front();
@@ -155,7 +190,7 @@ TextureHandle TextureCache::lookup(const State& state, unsigned unit, std::uint6
         backend_.release_texture(victim->handle);
         entries_.pop_back();
     }
-    return entries_.front().handle;
+    return {entries_.front().handle, entries_.front().pack};
 }
 
 void TextureCache::bind_draw_textures(const State& state, DrawState& draw, std::uint64_t epoch) {
@@ -163,7 +198,14 @@ void TextureCache::bind_draw_textures(const State& state, DrawState& draw, std::
         unit &= 7;
         if (draw.textures[unit].id == 0) {
             draw.samplers[unit] = sampler(state, unit);
-            draw.textures[unit] = lookup(state, unit, epoch);
+            const auto found = lookup(state, unit, epoch);
+            draw.textures[unit] = found.handle;
+            // A picture of a pack has more texels than the console's texture, and levels for when
+            // they do not all fit on the screen, also where the console's needed none.
+            if (auto& s = draw.samplers[unit]; found.pack && s.min_linear) {
+                s.mip_linear = true;
+                s.max_lod = 255;
+            }
         }
     };
     const PixelShaderKey& key = draw.pixel;

@@ -98,6 +98,13 @@ public:
     void set_idle_skip(bool enabled) { idle_skip_ = enabled; }
     [[nodiscard]] std::uint64_t idle_instructions() const { return idle_instructions_; }
 
+    // Draws with the pictures of a texture pack: the folder of this game's (TexturePack::open). An
+    // empty path: none. False if there are none there. Before the game runs.
+    bool set_texture_pack(const std::filesystem::path& folder, gx::TexturePack::ReadPng read_png);
+    [[nodiscard]] const gx::TexturePack* texture_pack() const { return texture_pack_.get(); }
+    [[nodiscard]] const gx::TextureCache& textures() const { return texture_cache_; }
+    void set_texture_seen(gx::TextureCache::Seen seen) { texture_cache_.set_seen(std::move(seen)); }
+
     // The picture the VI is showing: ARGB, the XFB's width (640 or less) and the frame's height
     // (see Vi::xfb_image).
     [[nodiscard]] Image xfb() const;
@@ -165,6 +172,7 @@ private:
 
     std::unique_ptr<Omissions> omissions_;  // before all that points at it
     std::unique_ptr<gx::Backend> backend_;  // before gx_, which points at it
+    std::unique_ptr<gx::TexturePack> texture_pack_;  // it uses the backend, and the cache uses it
     gx::TextureCache texture_cache_;
     std::unique_ptr<Disc> disc_;
     Memory memory_;

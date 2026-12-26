@@ -12,6 +12,7 @@ TEST_CASE("settings survive being written and read") {
     Settings s;
     s.folders = {"E:/Juegos \xC3\xB1", "D:/a=b"};
     s.image.gc_scale = 2;
+    s.image.gc_textures = false;
     s.game_volume = 35;
     s.mute = true;
     s.animations = false;

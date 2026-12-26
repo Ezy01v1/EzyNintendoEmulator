@@ -31,7 +31,8 @@ public:
                                                                bool async_copies = false,
                                                                const std::filesystem::path& shader_cache = {},
                                                                int scale = 1,
-                                                               const std::filesystem::path& card = {});
+                                                               const std::filesystem::path& card = {},
+                                                               bool textures = true);
     ~GameCubeSystem() override;
 
     [[nodiscard]] std::string_view name() const override { return "GameCube"; }
@@ -80,6 +81,8 @@ private:
     void update_pad();
     // Puts the card in its file into the machine, before it runs.
     void insert_card();
+    // Draws with the game's texture pack, if the user has one in the "textures" folder there.
+    void load_textures();
     // The code the game ran in other sessions, kept in a file of its own beside the shaders.
     [[nodiscard]] std::filesystem::path code_path() const;
     void load_code();
@@ -98,6 +101,7 @@ private:
     int scale_ = 1;
     std::optional<gc::CardFile> card_;  // of slot A
     std::size_t code_blocks_ = 0;  // in the file
+    bool textures_ = true;
     std::string stop_reason_;  // empty while running
     std::vector<float> audio_;
     double audio_phase_ = 0;              // between last_sample_ and the next one

@@ -18,6 +18,7 @@ namespace ezy::frontend {
 struct ImageSettings {
     int gc_scale = 3;            // 1 to 4 times the GameCube's resolution
     bool gc_anisotropic = true;  // sharper textures
+    bool gc_textures = true;     // the texture packs in the user's folder, if there is one for the game
     bool n64_filter = true;      // the VI's filtered output
     bool gb_colors = true;       // Game Boy Color's own colours
     bool n64_fast = false;       // Mario Kart 64's graphics in C++, still experimental (--gfx-hle)

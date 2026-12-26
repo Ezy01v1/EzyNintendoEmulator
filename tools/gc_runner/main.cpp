@@ -22,6 +22,8 @@
 //   --field-log out.csv: the milliseconds each field took and what was made for the first time in it
 //       (shaders, translated blocks, textures), and the waits for the disc, to find short pauses that an average hides.
 //   --background-shaders: as ezyemu, draw with the general pixel shader while a new one is compiled.
+//   --texture-pack folder: draw with the pictures of a texture pack in Dolphin's format.
+//   --dump-textures folder: write there every texture the game draws with, under its name in such a pack.
 //   --code-cache file: translate beforehand the code earlier runs needed, and add this one's (as ezyemu).
 //   --pace: run at the console's speed, as ezyemu does, using the waits to translate code, and print how
 //       late the fields were. --no-prepare: only wait.
@@ -37,6 +39,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -56,6 +59,7 @@
 #include "gc/gekko/gekko_jit.hpp"
 #include "gc/gx/deferred_copies.hpp"
 #include "gc/gx_d3d11/d3d11_backend.hpp"
+#include "gc/gx_d3d11/png_file.hpp"
 #include "gc_run.hpp"
 
 namespace {
@@ -216,7 +220,7 @@ int usage() {
               << "       [--screenshot out.bmp [--screenshot-every N [--screenshot-from N]]]\n"
               << "       [--profile out.csv [--profile-from N]] [--gx-profile-from N]\n"
               << "       [--sample out.csv [--sample-from N] [--sample-guest]] [--speed-every N] [--shader-cache file] [--show] [--field-log out.csv]\n"
-              << "       [--background-shaders | --general-shaders] [--code-cache file] [--pace [--no-prepare]]\n"
+              << "       [--background-shaders | --general-shaders] [--code-cache file] [--texture-pack folder] [--dump-textures folder] [--pace [--no-prepare]]\n"
               << "       [--trace N] [--dump-end] [--gx-warp] [--cpu-jit] [--gc-idle-skip] [--gc-dual-core] [--gc-async-copies] [--gc-anisotropic] [--gc-scale 1-4]\n"
               << "       [--wav out.wav] [--card card.raw] [--tolerant] [--press field:button[+button...][:fields]]...\n"
               << "       buttons: a b x y z l r start up down left right, su sd sl sr (the stick), cu cd cl cr\n";
@@ -229,7 +233,7 @@ int main(int argc, char* argv[]) {
     if (argc < 2) return usage();
     int fields = 600, trace = 64, stats_every = 60, screenshot_every = 0, screenshot_from = 0;
     int profile_from = 0, gx_profile_from = 0, sample_from = 1, speed_every = 0;
-    std::string screenshot, profile_path, sample_path, shader_cache, wav, card, field_log_path, code_cache;
+    std::string screenshot, profile_path, sample_path, shader_cache, wav, card, field_log_path, code_cache, texture_pack, texture_dump;
     std::vector<Press> presses;
     bool tolerant = false, show = false, pace = false, prepare = true, sample_guest = false;
     int scale = 1;
@@ -284,6 +288,10 @@ int main(int argc, char* argv[]) {
             field_log_path = argv[++i];
         } else if (arg == "--background-shaders") {
             shaders = ezy::gc::gx::PixelShaders::Background;
+        } else if (arg == "--texture-pack" && i + 1 < argc) {
+            texture_pack = argv[++i];
+        } else if (arg == "--dump-textures" && i + 1 < argc) {
+            texture_dump = argv[++i];
         } else if (arg == "--code-cache" && i + 1 < argc) {
             code_cache = argv[++i];
         } else if (arg == "--pace") {
@@ -336,6 +344,22 @@ int main(int argc, char* argv[]) {
         return 2;
     }
     if (!code_cache.empty()) gc->set_known_code(ezy::gc::load_known_code(code_cache));
+    if (!texture_pack.empty()) {
+        if (!gc->set_texture_pack(texture_pack, ezy::gc::gx::read_png)) {
+            std::cerr << "There are no textures of a pack in " << texture_pack << '\n';
+            return 1;
+        }
+        std::cout << "Texture pack: " << gc->texture_pack()->size() << " pictures\n";
+    }
+    if (!texture_dump.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(texture_dump, ec);
+        gc->set_texture_seen([&](const ezy::gc::gx::TextureName& name, int w, int h, std::span<const std::uint32_t> rgba) {
+            const auto path = std::filesystem::path(texture_dump) / (name.full() + ".png");
+            std::error_code ignored;
+            if (!std::filesystem::exists(path, ignored)) (void)ezy::gc::gx::write_png(path, w, h, rgba);
+        });
+    }
     gc->set_tolerant(tolerant);
     gc->set_idle_skip(idle_skip);
     gc->set_threaded_gx(threaded_gx);
@@ -470,6 +494,11 @@ int main(int argc, char* argv[]) {
         const auto over = [&](double ms) { return std::ranges::count_if(late, [&](double l) { return l > ms; }); };
         std::cout << "Fields late: " << over(1) << " by 1 ms, " << over(8) << " by 8 ms, " << over(16.7) << " by 16.7 ms, worst "
                   << (late.empty() ? 0.0 : *std::ranges::max_element(late)) << " ms\n";
+    }
+    if (const auto* pack = gc->texture_pack()) {
+        const auto counters = pack->counters();
+        std::cout << "Texture pack: " << counters.loaded << " pictures read, " << counters.failed << " failed, "
+                  << counters.bytes / (1024 * 1024) << " MB, " << gc->textures().pack_textures() << " textures changed\n";
     }
     if (const auto* jit = gc->cpu_jit()) {
         std::cout << "Translated beforehand " << jit->prepared() << " blocks, used " << jit->prepared_used() << ", known "

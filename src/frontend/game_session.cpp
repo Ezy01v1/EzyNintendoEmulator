@@ -36,7 +36,7 @@ std::unique_ptr<System> create_system(const Game& game, const ImageSettings& ima
         raise_process_priority();
         return GameCubeSystem::create(game.path, true, true, true, image.gc_anisotropic, true,
                                       folder.empty() ? std::filesystem::path{} : folder / "gc-shaders.bin", image.gc_scale,
-                                      gc::CardFile::beside(game.path));
+                                      gc::CardFile::beside(game.path), image.gc_textures);
     }
     std::ifstream file(game.path, std::ios::binary);
     if (!file) return nullptr;

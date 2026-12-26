@@ -4,11 +4,15 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <shellapi.h>
+
 #include <algorithm>
 #include <system_error>
 #include <utility>
 
 #include "app_state.hpp"
+#include "gc/disc.hpp"
+#include "gc/gx/texture_pack.hpp"
 
 namespace ezy::frontend {
 
@@ -96,9 +100,30 @@ void App::image_rows(std::vector<Row>& out, ImageSettings image, std::optional<C
                        .choice = image.gc_scale - 1, .choices = {"1x", "2x", "3x", "4x"}});
     }
     toggle(Console::GameCube, "Texturas m\xC3\xA1s n\xC3\xADtidas", "GameCube: suelos y paredes claros a lo lejos", &ImageSettings::gc_anisotropic);
+    toggle(Console::GameCube, "Texturas HD", "GameCube: usa los paquetes de su carpeta, si hay para el juego", &ImageSettings::gc_textures);
     toggle(Console::N64, "Filtro suave de N64", "Suaviza los bordes, como la consola real", &ImageSettings::n64_filter);
     toggle(Console::N64, "Modo r\xC3\xA1pido de N64", "En pruebas: acelera algunos juegos, como Mario Kart 64", &ImageSettings::n64_fast);
     toggle(Console::GameBoy, "Colores reales de GB y GBC", "Los tonos suaves de la pantalla original", &ImageSettings::gb_colors);
+}
+
+// Opens the folder where the texture packs go: the game's own, or the one with all of them.
+App::Row App::textures_row(const std::optional<Game>& game) {
+    return {.label = "Abrir la carpeta de texturas HD",
+            .help = game ? "Descomprime ah\xC3\xAD un paquete de texturas hecho para Dolphin"
+                         : "Dentro, una carpeta por juego con su c\xC3\xB3" "digo, como GK2E52",
+            .change = [this, game](int by) {
+                if (by != 0) return;
+                auto folder = folder_ / "textures";
+                if (game) {
+                    const auto disc = gc::Disc::open(game->path);
+                    if (!disc) return;
+                    const auto own = gc::gx::TexturePack::folder_of(folder, disc->game_id());
+                    folder = own.empty() ? folder / disc->game_id() : own;
+                }
+                std::error_code ec;
+                std::filesystem::create_directories(folder, ec);
+                ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }};
 }
 
 std::vector<App::Row> App::rows() {
@@ -131,6 +156,7 @@ std::vector<App::Row> App::rows() {
             save();
         });
         for (std::size_t i = first; i < out.size(); ++i) out[i].enabled = entry.image.has_value();
+        if (game.console == Console::GameCube && !folder_.empty()) out.push_back(textures_row(game));
         return out;
     }
     const auto percent = [&](const char* label, const char* help, int Settings::* field, int max) {
@@ -179,6 +205,7 @@ std::vector<App::Row> App::rows() {
                 settings_.image = image;
                 save();
             });
+            if (!folder_.empty()) out.push_back(textures_row(std::nullopt));
             break;
         case 2:
             percent("Volumen del juego", "M\xC3\xBAsica y efectos de los juegos", &Settings::game_volume, 100);

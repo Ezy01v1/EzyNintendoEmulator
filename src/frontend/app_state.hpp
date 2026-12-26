@@ -173,6 +173,7 @@ private:
     [[nodiscard]] std::vector<Row> rows();
     void image_rows(std::vector<Row>& out, ImageSettings image, std::optional<Console> only,
                     const std::function<void(const ImageSettings&)>& set);
+    [[nodiscard]] Row textures_row(const std::optional<Game>& game);
     void act_settings(Action action);
     void draw_settings();
     void draw_row(const Row& row, const Box& box, bool focused);
