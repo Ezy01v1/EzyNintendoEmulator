@@ -338,37 +338,42 @@ void op_psq_stx(Gekko& cpu, u32 w) {
 
 #if defined(_M_X64) || defined(__SSE2__)
 // One or two values from or to host memory: the arithmetic of dequantize() and quantize(), with
-// the host rounding in FPSCR[RN]'s mode.
-void load_integers(PairedSingle& to, const std::uint8_t* from, u32 type, float factor, bool one) {
-    const bool wide = type == kQuantU16 || type == kQuantS16;
-    s32 lane[2]{};
-    for (int i = 0; i < (one ? 1 : 2); ++i) {
-        const u32 raw = wide ? u32{from[2 * i]} << 8 | from[2 * i + 1] : from[i];
-        lane[i] = type == kQuantS8 ? static_cast<std::int8_t>(raw) : type == kQuantS16 ? static_cast<std::int16_t>(raw)
-                                                                                       : static_cast<s32>(raw);
+// the host rounding in FPSCR[RN]'s mode. `type` is an integer one, 4 to 7.
+__m128i swap_halves(__m128i v) { return _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8)); }
+
+template <bool One>
+void load_integers(PairedSingle& to, const std::uint8_t* from, u32 type, float factor) {
+    __m128i v;
+    int raw = 0;
+    if (type & 1) {
+        std::memcpy(&raw, from, One ? 2 : 4);
+        v = swap_halves(_mm_cvtsi32_si128(raw));
+        v = type == kQuantU16 ? _mm_unpacklo_epi16(v, _mm_setzero_si128()) : _mm_srai_epi32(_mm_unpacklo_epi16(v, v), 16);
+    } else {
+        std::memcpy(&raw, from, One ? 1 : 2);
+        v = _mm_cvtsi32_si128(raw);
+        v = _mm_unpacklo_epi8(v, v);
+        v = _mm_unpacklo_epi16(v, v);
+        v = type == kQuantU8 ? _mm_srli_epi32(v, 24) : _mm_srai_epi32(v, 24);
     }
-    const auto v = _mm_cvtepi32_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(lane)));
-    auto d = _mm_cvtps_pd(_mm_mul_ps(v, _mm_set1_ps(factor)));
-    if (one) d = _mm_move_sd(_mm_set1_pd(1.0), d);
+    auto d = _mm_cvtps_pd(_mm_mul_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(factor)));
+    if constexpr (One) d = _mm_move_sd(_mm_set1_pd(1.0), d);
     _mm_storeu_pd(&to.ps0, d);
 }
-void store_integers(const PairedSingle& from, std::uint8_t* to, u32 type, float factor, bool one) {
-    const bool wide = type == kQuantU16 || type == kQuantS16;
-    const bool is_signed = type == kQuantS8 || type == kQuantS16;
-    const float high = is_signed ? (wide ? 32767.0f : 127.0f) : (wide ? 65535.0f : 255.0f);
-    const float low = is_signed ? -high - 1.0f : 0.0f;
+template <bool One>
+void store_integers(const PairedSingle& from, std::uint8_t* to, u32 type, float factor) {
+    static constexpr float kLow[]{0.0f, 0.0f, -128.0f, -32768.0f}, kHigh[]{255.0f, 65535.0f, 127.0f, 32767.0f};
     auto v = _mm_mul_ps(_mm_cvtpd_ps(_mm_loadu_pd(&from.ps0)), _mm_set1_ps(factor));
     const auto number = _mm_cmpord_ps(v, v);
-    v = _mm_and_ps(_mm_min_ps(_mm_max_ps(v, _mm_set1_ps(low)), _mm_set1_ps(high)), number);
-    s32 lane[4];
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(lane), _mm_cvttps_epi32(v));
-    for (int i = 0; i < (one ? 1 : 2); ++i) {
-        if (wide) {
-            to[2 * i] = static_cast<std::uint8_t>(lane[i] >> 8);
-            to[2 * i + 1] = static_cast<std::uint8_t>(lane[i]);
-        } else {
-            to[i] = static_cast<std::uint8_t>(lane[i]);
-        }
+    v = _mm_and_ps(_mm_min_ps(_mm_max_ps(v, _mm_set1_ps(kLow[type & 3])), _mm_set1_ps(kHigh[type & 3])), number);
+    const auto lanes = static_cast<u64>(_mm_cvtsi128_si64(_mm_cvttps_epi32(v)));
+    const auto first = static_cast<u32>(lanes), second = static_cast<u32>(lanes >> 32);
+    if (type & 1) {
+        const u32 both = (first >> 8 & 0xFF) | (first & 0xFF) << 8 | (second >> 8 & 0xFF) << 16 | (second & 0xFF) << 24;
+        std::memcpy(to, &both, One ? 2 : 4);
+    } else {
+        const u32 both = (first & 0xFF) | (second & 0xFF) << 8;
+        std::memcpy(to, &both, One ? 1 : 2);
     }
 }
 u32 host_word(const std::uint8_t* from) {
@@ -386,8 +391,10 @@ void store_floats(const PairedSingle& from, std::uint8_t* to, bool one) {
 }
 constexpr bool kHostTransfers = true;
 #else
-void load_integers(PairedSingle&, const std::uint8_t*, u32, float, bool) {}
-void store_integers(const PairedSingle&, std::uint8_t*, u32, float, bool) {}
+template <bool One>
+void load_integers(PairedSingle&, const std::uint8_t*, u32, float) {}
+template <bool One>
+void store_integers(const PairedSingle&, std::uint8_t*, u32, float) {}
 void load_floats(PairedSingle&, const std::uint8_t*, bool) {}
 void store_floats(const PairedSingle&, std::uint8_t*, bool) {}
 constexpr bool kHostTransfers = false;
@@ -395,50 +402,50 @@ constexpr bool kHostTransfers = false;
 
 }  // namespace
 
-bool GekkoOps::try_psq(Gekko& cpu, std::uint32_t word, std::uint8_t* ram,
+template <bool Store, bool One>
+bool GekkoOps::try_psq(Gekko& cpu, std::uint32_t word, std::uint32_t ea, std::span<std::uint8_t> ram,
                        std::uint32_t code_page, std::uint8_t* locked_cache) noexcept {
     // FP and LSQE are guarded at native entry. Check the live type before
     // calling the shared conversions, which throw for reserved encodings.
-    const bool indexed = (word >> 26) == 4;
-    const bool store = indexed ? (word >> 1 & 1) != 0 : (word >> 26) >= 60;
-    const bool update = indexed ? (word >> 6 & 1) != 0 : (word >> 26 & 1) != 0;
-    const auto index = indexed ? x_gqr(word) : d_gqr(word);
-    const auto type = (cpu.state().gqr[index] >> (store ? 0 : 16)) & 7u;
-    if ((type && type < 4) || cpu.data_ram_.data() != ram) return false;
-    const auto ea = !indexed ? psq_d_ea(cpu, word, update) : update ? ea_xu(cpu, word) : ea_x(cpu, word);
+    const auto index = (word >> 26) == 4 ? x_gqr(word) : d_gqr(word);
+    const auto format = cpu.state().gqr[index] >> (Store ? 0 : 16);
+    const auto type = format & 7u;
+    if (type && type < 4) return false;
     // Prove even the widest format is wholly in direct RAM. This also
     // covers unaligned pairs, including stores starting below the code page.
-    const bool one = indexed ? x_one(word) : d_one(word);
-    const auto offset = ea - 0x80000000u, reach = one ? 4u : 8u;
-    auto* at = one ? direct<std::uint32_t>(cpu, ea) : direct<std::uint64_t>(cpu, ea);
-    const bool in_ram = at != nullptr;
+    constexpr auto reach = One ? 4u : 8u;
+    const auto offset = ea - 0x80000000u;
+    const bool in_ram = std::uint64_t{offset} + reach <= ram.size();
+    std::uint8_t* at = ram.data() + offset;
     if (!in_ram) {
         if (locked_cache && ea - Memory::kLockedCacheBase <= Memory::kLockedCacheSize - reach)
             at = locked_cache + (ea - Memory::kLockedCacheBase);
-        else if ((at = far_ram(cpu, ea, reach, store, ram, cpu.data_ram_.size())) == nullptr)
+        else if ((at = far_ram(cpu, ea, reach, Store, ram.data(), cpu.data_ram_.size())) == nullptr)
             return false;
-    } else if (store && offset < code_page + 4096u && offset + reach > code_page) {
+    } else if (Store && offset < code_page + 4096u && offset + reach > code_page) {
         return false;
     }
-    if (kHostTransfers) {
-        const auto field = (cpu.state().gqr[index] >> (store ? 8 : 24)) & 63;
-        const auto factor = scale_factor(field, !store);
+    if constexpr (kHostTransfers) {
+        const auto factor = scale_factor(format >> 8 & 63, !Store);
         auto& reg = fpr(cpu, rd(word));
-        if (store) {
-            const u32 bytes = (type == kQuantFloat ? 4u : type == kQuantU16 || type == kQuantS16 ? 2u : 1u) << (one ? 0 : 1);
+        if constexpr (Store) {
+            const u32 bytes = (type == kQuantFloat ? 4u : type & 1 ? 2u : 1u) << (One ? 0 : 1);
             if (in_ram) cpu.bus_.mem1_writes().note(offset, bytes);
-            if (type) store_integers(reg, at, type, factor, one);
-            else store_floats(reg, at, one);
+            if (type) store_integers<One>(reg, at, type, factor);
+            else store_floats(reg, at, One);
         } else if (type) {
-            load_integers(reg, at, type, factor, one);
+            load_integers<One>(reg, at, type, factor);
         } else {
-            load_floats(reg, at, one);
+            load_floats(reg, at, One);
         }
-    } else if (store) store_quantized(cpu, word, ea, one, index);
-    else load_quantized(cpu, word, ea, one, index);
-    if (update) cpu.state().gpr[static_cast<std::size_t>(ra(word))] = ea;
+    } else if constexpr (Store) store_quantized(cpu, word, ea, One, index);
+    else load_quantized(cpu, word, ea, One, index);
     return true;
 }
+template bool GekkoOps::try_psq<false, false>(Gekko&, std::uint32_t, std::uint32_t, std::span<std::uint8_t>, std::uint32_t, std::uint8_t*) noexcept;
+template bool GekkoOps::try_psq<false, true>(Gekko&, std::uint32_t, std::uint32_t, std::span<std::uint8_t>, std::uint32_t, std::uint8_t*) noexcept;
+template bool GekkoOps::try_psq<true, false>(Gekko&, std::uint32_t, std::uint32_t, std::span<std::uint8_t>, std::uint32_t, std::uint8_t*) noexcept;
+template bool GekkoOps::try_psq<true, true>(Gekko&, std::uint32_t, std::uint32_t, std::span<std::uint8_t>, std::uint32_t, std::uint8_t*) noexcept;
 
 void install_paired_ops(GekkoDecodeTables& t) {
     t.primary[56] = needs_fp<op_psq_l<false>>;
