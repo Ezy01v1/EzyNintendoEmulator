@@ -73,6 +73,7 @@ void Memory::write_io(std::uint32_t paddr, std::uint64_t value, int bytes) {
 }
 
 std::uint64_t Memory::read_device(std::uint32_t paddr, int bytes) {
+    if (watch_) watch_->device();
     if (paddr >= kMmioBase && paddr < kMmioEnd) {
         if (bytes == 2 || bytes == 4) {
             std::uint32_t offset = 0;
@@ -90,6 +91,7 @@ std::uint64_t Memory::read_device(std::uint32_t paddr, int bytes) {
 }
 
 void Memory::write_device(std::uint32_t paddr, std::uint64_t value, int bytes) {
+    if (watch_) watch_->device();
     if (paddr >= kMmioBase && paddr < kMmioEnd) {
         if (bytes == 2 || bytes == 4) {
             std::uint32_t offset = 0;
@@ -133,6 +135,7 @@ std::uint64_t Memory::read64(std::uint32_t paddr) {
 void Memory::write8(std::uint32_t paddr, std::uint8_t value) {
     if (std::uint8_t* p = ram(paddr, 1)) {
         if (paddr < kMem1Size) mem1_writes().note(paddr, 1);
+        if (watch_) watch_->writing(p, 1, &value);
         *p = value;
     }
     else write_io(paddr, value, 1);
@@ -140,6 +143,11 @@ void Memory::write8(std::uint32_t paddr, std::uint8_t value) {
 void Memory::write16(std::uint32_t paddr, std::uint16_t value) {
     if (std::uint8_t* p = ram(paddr, 2)) {
         if (paddr < kMem1Size) mem1_writes().note(paddr, 2);
+        if (watch_) {
+            std::uint8_t bytes[2];
+            store_be(bytes, value, 2);
+            watch_->writing(p, 2, bytes);
+        }
         store_be(p, value, 2);
     }
     else write_io(paddr, value, 2);
@@ -147,6 +155,11 @@ void Memory::write16(std::uint32_t paddr, std::uint16_t value) {
 void Memory::write32(std::uint32_t paddr, std::uint32_t value) {
     if (std::uint8_t* p = ram(paddr, 4)) {
         if (paddr < kMem1Size) mem1_writes().note(paddr, 4);
+        if (watch_) {
+            std::uint8_t bytes[4];
+            store_be(bytes, value, 4);
+            watch_->writing(p, 4, bytes);
+        }
         store_be(p, value, 4);
     }
     else write_io(paddr, value, 4);
@@ -154,6 +167,11 @@ void Memory::write32(std::uint32_t paddr, std::uint32_t value) {
 void Memory::write64(std::uint32_t paddr, std::uint64_t value) {
     if (std::uint8_t* p = ram(paddr, 8)) {
         if (paddr < kMem1Size) mem1_writes().note(paddr, 8);
+        if (watch_) {
+            std::uint8_t bytes[8];
+            store_be(bytes, value, 8);
+            watch_->writing(p, 8, bytes);
+        }
         store_be(p, value, 8);
     }
     else write_io(paddr, value, 8);

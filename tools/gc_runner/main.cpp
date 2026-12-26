@@ -215,7 +215,7 @@ int usage() {
     std::cerr << "Usage: ezy_gc_runner <disc.iso|.gcm> --fields N [--stats-every N]\n"
               << "       [--screenshot out.bmp [--screenshot-every N [--screenshot-from N]]]\n"
               << "       [--profile out.csv [--profile-from N]] [--gx-profile-from N]\n"
-              << "       [--sample out.csv [--sample-from N]] [--speed-every N] [--shader-cache file] [--show] [--field-log out.csv]\n"
+              << "       [--sample out.csv [--sample-from N] [--sample-guest]] [--speed-every N] [--shader-cache file] [--show] [--field-log out.csv]\n"
               << "       [--background-shaders | --general-shaders] [--code-cache file] [--pace [--no-prepare]]\n"
               << "       [--trace N] [--dump-end] [--gx-warp] [--cpu-jit] [--gc-idle-skip] [--gc-dual-core] [--gc-async-copies] [--gc-anisotropic] [--gc-scale 1-4]\n"
               << "       [--wav out.wav] [--card card.raw] [--tolerant] [--press field:button[+button...][:fields]]...\n"
@@ -231,7 +231,7 @@ int main(int argc, char* argv[]) {
     int profile_from = 0, gx_profile_from = 0, sample_from = 1, speed_every = 0;
     std::string screenshot, profile_path, sample_path, shader_cache, wav, card, field_log_path, code_cache;
     std::vector<Press> presses;
-    bool tolerant = false, show = false, pace = false, prepare = true;
+    bool tolerant = false, show = false, pace = false, prepare = true, sample_guest = false;
     int scale = 1;
     auto shaders = ezy::gc::gx::PixelShaders::Own;
     bool dump_end = false, gx_warp = false, cpu_jit = false, idle_skip = false, threaded_gx = false, anisotropic = false;
@@ -252,6 +252,8 @@ int main(int argc, char* argv[]) {
             if (!parse_int(argv[++i], profile_from) || profile_from <= 0) return usage();
         } else if (arg == "--sample" && i + 1 < argc) {
             sample_path = argv[++i];
+        } else if (arg == "--sample-guest") {
+            sample_guest = true;
         } else if (arg == "--sample-from" && i + 1 < argc) {
             if (!parse_int(argv[++i], sample_from) || sample_from <= 0) return usage();
         } else if (arg == "--speed-every" && i + 1 < argc) {
@@ -450,7 +452,17 @@ int main(int argc, char* argv[]) {
     ezy::gc::InstructionProfile profile;
     const auto report = ezy::gc_runner::run_fields(*gc, fields, std::cout, stats_every, on_field,
                                                    profile_path.empty() ? nullptr : &profile, profile_from);
-    if (!sample_path.empty() && (sampler_failed || !sampler.write(sample_path, "Gekko native code"))) {
+    // --sample-guest: the native code by the guest block it is for.
+    const auto native_name = [&](std::uintptr_t address) {
+        std::string name = "Gekko native code";
+        if (const auto block = sample_guest && gc->cpu_jit() ? gc->cpu_jit()->block_at(address) : 0u) {
+            char text[32];
+            std::snprintf(text, sizeof text, " %08X", block);
+            name += text;
+        }
+        return name;
+    };
+    if (!sample_path.empty() && (sampler_failed || !sampler.write(sample_path, native_name))) {
         std::cerr << "Could not sample the threads\n";
         return 1;
     }

@@ -155,6 +155,9 @@ private:
     [[nodiscard]] bool worth_native(std::uint32_t pc, std::uint32_t before);
     std::uint32_t run_jit_block(std::uint32_t& last);
     void skip_idle_loop();
+    // Longer loops that wait, through any number of functions: see prove_idle().
+    void skip_waiting();
+    [[nodiscard]] bool prove_idle(std::int64_t& looks);
     [[nodiscard]] gx::DrawState prepare_draw();
     void draw_now(std::span<const gx::PrimitiveRange> ranges, std::vector<gx::LoadedVertex>& vertices, gx::CullMode cull);
     void queue_batch(const gx::RawBatch& batch, bool in_mem1);
@@ -180,6 +183,15 @@ private:
     std::uint64_t jit_instructions_ = 0;
     bool idle_skip_ = false;
     std::uint64_t idle_instructions_ = 0;
+    // How many cycles one trip takes of the loop the Gekko is in, which changes nothing at all; 0: none
+    // is known, or something has happened since that can end it.
+    std::uint32_t waiting_trip_ = 0;
+    bool event_passed_ = false;            // since the last look for such a loop
+    // Instructions that looking for them may still take in the interpreter: at a place not known to
+    // be in one, each field gives a few; at the others, what was skipped pays for it.
+    std::int64_t looks_left_ = 0, looks_earned_ = 0;
+    std::vector<std::uint8_t> waits_;      // by code address / 64: how much a loop there deserves a look
+    MemoryWatch watch_;
     GxFifo gx_;
     // The draw state of the last batch, and what it was made from.
     std::shared_ptr<const gx::DrawState> last_draw_;

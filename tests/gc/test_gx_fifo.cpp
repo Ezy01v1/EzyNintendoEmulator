@@ -1175,6 +1175,34 @@ TEST_CASE("the guest goes on after a token, and sees the CP's pointers before th
     rig.gx.stop_thread();
 }
 
+// Its interrupt found Luigi's Mansion half way through a command of its next picture, where the
+// console's GX had long been done with so little.
+TEST_CASE("a draw done never comes later than the console's GX could take") {
+    GxRig rig;
+    std::atomic<bool> slow{true};
+    rig.gx.set_raw_sink({[](const gx::RawBatch&, bool) {}, [&] {
+        if (slow.exchange(false)) std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }});
+    std::uint64_t cycles = 1000;
+    rig.gx.set_clock([&] { return cycles; });
+    rig.gx.start_thread(rig.ram);
+    rig.linked_fifo(0x60000, 0x67FE0);
+    rig.pi.write32(kPiMask, 1u << Pi::kPeFinish);
+    rig.gx.pe().write16(kPeCtrl, kTokenEnable | kFinishEnable);
+    CHECK(rig.gx.cycles_until_owed(cycles) == ~std::uint64_t{0});
+    rig.send(Cmds{}.nop(0x100).bp(0x45, 2).pad());
+    const auto wait = rig.gx.cycles_until_owed(cycles);
+    CHECK(wait >= 0x100);
+    CHECK(wait < 100'000);
+    const auto done = [&] { return (rig.pi.cause() >> Pi::kPeFinish & 1) != 0; };
+    rig.gx.poll(cycles + wait - 1);
+    CHECK_FALSE(done());
+    rig.gx.poll(cycles + wait);
+    CHECK(done());
+    CHECK(rig.gx.cycles_until_owed(cycles) == ~std::uint64_t{0});
+    rig.gx.stop_thread();
+}
+
 // Luigi's Mansion starts a draw done while the interrupt of the last one is still to come, and
 // counts on both: with one for the two, it waited for ever.
 TEST_CASE("the guest gets the interrupt of every token and draw done, however late it answers") {

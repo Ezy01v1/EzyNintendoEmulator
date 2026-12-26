@@ -180,9 +180,25 @@ public:
     void stop_thread();
     // Until every command written so far is done. Throws what one threw.
     void sync();
+    // The interrupt of a token or a draw done may come late, when the thread gets there, but not
+    // later than the console's GX could take: the game may count on it, and write its next commands
+    // half way through when it comes. `clock` gives the Gekko's cycles.
+    void set_clock(std::function<std::uint64_t()> clock) { clock_ = std::move(clock); }
+    // Cycles until the Gekko has to wait for one.
+    [[nodiscard]] std::uint64_t cycles_until_owed(std::uint64_t now) const {
+        return owed_.empty() ? ~std::uint64_t{0} : owed_.front().when > now ? owed_.front().when - now : 0;
+    }
     // Between instructions, often.
+    void poll(std::uint64_t now) {
+        if (!owed_.empty() && owed_.front().when <= now) collect_owed(now);
+        poll();
+    }
     void poll() {
         if (worker_ && (worker_->reading || worker_->gate.load(std::memory_order_relaxed) == Worker::kWanted)) attend();
+    }
+    // The thread has nothing to do, or there is none.
+    [[nodiscard]] bool idle() const {
+        return !worker_ || (!worker_->reading && worker_->written == worker_->done.load(std::memory_order_acquire));
     }
     // The Gekko only waits for an interrupt: until the CP has read all it can.
     void finish_reading() {
@@ -315,6 +331,8 @@ private:
     void attend();
     void grant();
     void catch_up(std::uint64_t most);
+    void owe();  // the burst just written has a token or a draw done
+    void collect_owed(std::uint64_t now);
     [[nodiscard]] bool asks_for_idle(std::uint32_t offset);
     // Runs the complete commands at the start of `data`. `pos` ends as the bytes they took (a
     // command cut short by the end of `data` is left); it moves past each command as it
@@ -407,6 +425,13 @@ private:
         std::exception_ptr failure;                // with it nothing more runs
     };
     std::unique_ptr<Worker> worker_;
+    struct Owed {
+        std::uint64_t when = 0, written = 0;  // Worker::written with the command
+    };
+    std::deque<Owed> owed_;
+    std::uint64_t gx_free_ = 0;       // when the console's GX would be done with what it has
+    std::uint64_t owed_bursts_ = 0;   // Worker::bursts at the last of them
+    std::function<std::uint64_t()> clock_;
     std::span<const std::uint8_t> read_;  // MEM1 for whoever runs the commands
 
     // The EFB pixels the Gekko has read lately.

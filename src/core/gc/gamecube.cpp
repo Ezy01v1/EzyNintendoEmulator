@@ -1,7 +1,9 @@
 #include "gc/gamecube.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstring>
 #include <utility>
 
 #include "gc/disc.hpp"
@@ -15,6 +17,14 @@
 #include "gc/hle_boot.hpp"
 
 namespace ezy::gc {
+
+namespace {
+// Of the looks for waiting loops (see prove_idle).
+constexpr std::uint32_t kLongestTrip = 6000, kWaitShift = 6;
+// An instruction takes the interpreter as long as native code takes so many.
+constexpr std::int64_t kInterpreterCost = 12;
+constexpr std::int64_t kLooksPerField = 1500, kMostLooks = 60'000;
+}  // namespace
 
 std::unique_ptr<GameCube> GameCube::create(const std::filesystem::path& path, std::unique_ptr<gx::Backend> backend) {
     auto disc = Disc::open(path);
@@ -74,8 +84,12 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
     });
 
     // Interrupt wiring: peripherals -> PI cause bits -> the Gekko's external interrupt line.
-    pi_.set_line_sink([this](bool level) { cpu_.set_external_interrupt(level); });
+    pi_.set_line_sink([this](bool level) {
+        cpu_.set_external_interrupt(level);
+        waiting_trip_ = 0;
+    });
     mi_.set_irq_sink([this](bool level) { pi_.set_cause(Pi::kMi, level); });
+    gx_.set_clock([this] { return scheduler_.now(); });
     pi_.set_fifo_reset_sink([this] { gx_.reset_pipe(); });
 
     hle_boot(cpu_, memory_, *disc_);
@@ -244,6 +258,8 @@ void GameCube::execute_field(InstructionProfile* profile) {
     };
     // Whoever has asked for the memory may have edited RAM directly between fields.
     if (cpu_jit_ && memory_shared_) cpu_jit_->recheck_code();
+    looks_left_ = std::min<std::int64_t>(2 * kLongestTrip, looks_left_ + kLooksPerField);
+    waiting_trip_ = 0;  // whoever runs the machine may have changed something between fields
     const std::uint64_t fields_before = vi_.fields();
     if constexpr (!Profile) {
         if (!cpu_jit_ && !idle_skip_) {
@@ -295,9 +311,110 @@ void GameCube::execute_field(InstructionProfile* profile) {
                 }
             }
         }
-        gx_.poll();
+        gx_.poll(scheduler_.now());
         if (idle_skip_ && last - 8u == cpu_.pc() && vi_.fields() == fields_before) skip_idle_loop();
+        if constexpr (!Profile) {
+            if (event_passed_ && idle_skip_ && cpu_jit_ && pc_trace_.empty() && vi_.fields() == fields_before) skip_waiting();
+        }
     }
+}
+
+namespace {
+bool same_but_time(const GekkoState& a, const GekkoState& b) {
+    return a.pc == b.pc && a.npc == b.npc && a.gpr == b.gpr && std::memcmp(a.fpr.data(), b.fpr.data(), sizeof a.fpr) == 0 &&
+           a.fpscr == b.fpscr && a.cr == b.cr && a.xer == b.xer && a.lr == b.lr && a.ctr == b.ctr && a.msr == b.msr &&
+           a.srr0 == b.srr0 && a.srr1 == b.srr1 && a.dar == b.dar && a.dsisr == b.dsisr && a.sprg == b.sprg && a.ibat == b.ibat &&
+           a.dbat == b.dbat && a.gqr == b.gqr && a.sr == b.sr && a.sdr1 == b.sdr1 && a.hid0 == b.hid0 && a.hid1 == b.hid1 &&
+           a.hid2 == b.hid2 && a.hid4 == b.hid4 && a.wpar == b.wpar && a.dmau == b.dmau && a.dmal == b.dmal && a.l2cr == b.l2cr &&
+           a.perf_monitor == b.perf_monitor && a.reservation == b.reservation && a.reservation_address == b.reservation_address;
+}
+
+// Reads or writes the time, or does what a second time could do otherwise.
+bool depends_on_time(std::uint32_t word) {
+    if (word >> 26 != 31) return false;
+    const auto xo = word >> 1 & 0x3FF, spr = (word >> 16 & 31) | (word >> 6 & 0x3E0);
+    if (xo == 371) return true;                    // mftb
+    if (xo == 339 || xo == 467) return spr == 22 || (spr >= 268 && spr <= 287) || spr >= 936;  // the decrementer, the time base, counters, DMA
+    return xo == 982 || xo == 470;                 // icbi, dcbi
+}
+}  // namespace
+
+// Runs one trip of the loop the Gekko may be in, in the interpreter, as it would have run anyway.
+// If the machine is then exactly as before, without having asked any device or the time, so it will
+// be after every other trip, until an event: nothing else changes what the loop looks at.
+bool GameCube::prove_idle(std::int64_t& looks) {
+    const auto start = cpu_.state();
+    struct Watched {
+        GameCube& gc;
+        explicit Watched(GameCube& g) : gc(g) {
+            gc.watch_.begin();
+            gc.memory_.set_watch(&gc.watch_);
+            gc.cpu_.set_fastmem({});
+        }
+        ~Watched() {
+            gc.memory_.set_watch(nullptr);
+            gc.cpu_.set_fastmem(gc.memory_.mem1());
+        }
+    } watched(*this);
+    std::array<std::uint32_t, 64> places{};
+    std::size_t known = 0;
+    const auto& state = cpu_.state();
+    for (std::uint32_t n = 1; n <= kLongestTrip; ++n) {
+        --looks;
+        if (cycles_until_interrupt() <= 1) return false;
+        const auto at = state.pc - 0x80000000u;
+        if (at >= Memory::kMem1Size - 4 || !(state.msr & Gekko::kMsrIr)) return false;
+        if (depends_on_time(memory_.read32(at))) return false;
+        const auto place = at >> kWaitShift;
+        if (known < places.size() && std::find(places.begin(), places.begin() + static_cast<std::ptrdiff_t>(known), place) == places.begin() + static_cast<std::ptrdiff_t>(known))
+            places[known++] = place;
+        step();
+        if (watch_.devices() || event_passed_) return false;
+        if (state.pc != start.pc || !same_but_time(state, start)) continue;
+        if (!watch_.restored()) return false;
+        waiting_trip_ = n;
+        for (std::size_t i = 0; i < known; ++i) waits_[places[i]] = 4;
+        return true;
+    }
+    return false;
+}
+
+void GameCube::skip_waiting() {
+    event_passed_ = false;
+    const auto& state = cpu_.state();
+    if (state.external_interrupt || state.decrementer_pending) {
+        waiting_trip_ = 0;
+        return;
+    }
+    const auto at = state.pc - 0x80000000u;
+    if (at >= Memory::kMem1Size) return;
+    if (!waiting_trip_) {
+        if (waits_.empty()) waits_.resize(Memory::kMem1Size >> kWaitShift);
+        auto& worth = waits_[at >> kWaitShift];
+        // Where no loop has been found, a look now and then.
+        auto& looks = worth ? looks_earned_ : looks_left_;
+        if (looks < (worth ? 0 : kLongestTrip)) return;
+        const bool proven = prove_idle(looks);
+        event_passed_ = false;
+        if (!proven) {
+            if (worth && !--worth) looks_earned_ = std::max<std::int64_t>(looks_earned_, 0);
+            return;
+        }
+        // The GX can be what is waited for, and a copy of its can change what the loop looks at.
+        if (!gx_.idle()) {
+            gx_.finish_reading();
+            waiting_trip_ = 0;
+            event_passed_ = true;
+            return;
+        }
+    }
+    const auto limit = cycles_until_interrupt();
+    if (limit <= waiting_trip_) return;
+    const auto cycles = static_cast<std::uint32_t>(std::min<std::uint64_t>((limit - 1) / waiting_trip_, 8'000'000 / waiting_trip_) * waiting_trip_);
+    looks_earned_ = std::min(kMostLooks, looks_earned_ + cycles / kInterpreterCost);
+    idle_instructions_ += cycles;
+    instructions_ += cycles;
+    retire(cycles);
 }
 
 void GameCube::step() {
@@ -329,7 +446,7 @@ void GameCube::set_known_code(std::vector<KnownBlock> blocks) {
 }
 
 std::uint64_t GameCube::cycles_until_interrupt() const {
-    const auto event = scheduler_.cycles_until_event();
+    const auto event = std::min(scheduler_.cycles_until_event(), gx_.cycles_until_owed(scheduler_.now()));
     const auto& state = cpu_.state();
     if ((state.msr & Gekko::kMsrEe) != 0 && (state.external_interrupt || state.decrementer_pending)) return 0;
     // Also with interrupts off: native code can switch them on.
@@ -420,6 +537,7 @@ void GameCube::retire(std::uint32_t cycles) {
     if (cycle_remainder_ >= 12) {
         cpu_.advance_timebase(cycle_remainder_ / 12);
         cycle_remainder_ %= 12;
+        if (cpu_.state().decrementer_pending) waiting_trip_ = 0;
     }
     if (scheduler_.may_have_due()) dispatch_due_events();
 }
@@ -434,7 +552,11 @@ void GameCube::dispatch_due_events() {
 }
 
 void GameCube::dispatch_events() {
+    event_passed_ = true;
     while (const auto due = scheduler_.pop_due()) {
+        // The others write to memory, or can.
+        if (due->type != EventType::ViLine && due->type != EventType::SiPoll && due->type != EventType::AiDmaBlock &&
+            due->type != EventType::AiSample) waiting_trip_ = 0;
         switch (due->type) {
             case EventType::ViLine:
                 if (vi_.on_event(due->when)) {

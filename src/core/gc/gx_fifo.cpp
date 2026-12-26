@@ -258,13 +258,11 @@ constexpr std::uint64_t kSubmitBursts = 16, kMaxBehind = 1024;
 // What the Gekko can notice without asking the PE: the thread has it still meanwhile. A token
 // without an interrupt only shows in the token register, and pe_read16() waits for the thread.
 bool stops_gekko(std::uint8_t reg) { return reg == kBpDrawDone || reg == kBpTokenInt || reg == kBpCopy; }
-// Of those, a copy changes MEM1, and the Gekko waits for it at once. An interrupt comes when it
-// comes, as on the console: the game computes its next frame while the GX finishes this one.
-bool needs_sync(std::uint8_t reg) { return reg == kBpCopy; }
 
-// Whether LOAD_BP_REG of one of those registers can start in these bytes, the first being the
+// Whether LOAD_BP_REG of one of these registers can start in these bytes, the first being the
 // one before `block`. (Any two such bytes count, also inside other data.)
-bool may_need_sync(std::uint8_t before, const std::uint8_t* block) {
+template <std::uint8_t... Regs>
+bool may_load(std::uint8_t before, const std::uint8_t* block) {
 #if defined(_M_X64) || defined(__SSE2__)
     auto found = _mm_setzero_si128();
     auto carry = _mm_cvtsi32_si128(before);
@@ -272,16 +270,20 @@ bool may_need_sync(std::uint8_t before, const std::uint8_t* block) {
         const auto reg = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + i));
         const auto op = _mm_or_si128(_mm_slli_si128(reg, 1), carry);  // the byte before each
         carry = _mm_srli_si128(reg, 15);
-        const auto is = [&](std::uint8_t r) { return _mm_cmpeq_epi8(reg, _mm_set1_epi8(static_cast<char>(r))); };
-        found = _mm_or_si128(found, _mm_and_si128(is(kBpCopy), _mm_cmpeq_epi8(op, _mm_set1_epi8(0x61))));
+        const auto is_load = _mm_cmpeq_epi8(op, _mm_set1_epi8(0x61));
+        ((found = _mm_or_si128(found, _mm_and_si128(_mm_cmpeq_epi8(reg, _mm_set1_epi8(static_cast<char>(Regs))), is_load))), ...);
     }
     return _mm_movemask_epi8(found) != 0;
 #else
     for (std::size_t i = 0; i < GxFifo::kBurst; before = block[i++])
-        if (before == 0x61 && needs_sync(block[i])) return true;
+        if (before == 0x61 && ((block[i] == Regs) || ...)) return true;
     return false;
 #endif
 }
+// A copy changes MEM1, and the Gekko waits for it at once. An interrupt comes when it comes, as on
+// the console: the game computes its next frame while the GX finishes this one.
+bool may_need_sync(std::uint8_t before, const std::uint8_t* block) { return may_load<kBpCopy>(before, block); }
+bool may_interrupt(std::uint8_t before, const std::uint8_t* block) { return may_load<kBpDrawDone, kBpTokenInt>(before, block); }
 }  // namespace
 
 void GxFifo::start_thread(std::span<const std::uint8_t> mem1) {
@@ -303,6 +305,8 @@ void GxFifo::stop_thread() {
     w.submitted.notify_one();
     w.thread.join();
     worker_.reset();
+    owed_.clear();
+    owed_bursts_ = 0;
     read_ = mem1_;
     state_.set_mem1(mem1_);
 }
@@ -316,13 +320,34 @@ void GxFifo::submit() {
     w.submitted.notify_one();
 }
 
+// The console's GX takes tens of cycles for each byte of a real picture. With less than that, a game
+// that sends little is not left without its interrupt while a shader is compiled.
+constexpr std::uint64_t kCyclesPerByte = 12;
+
+void GxFifo::owe() {
+    const auto& w = *worker_;
+    if (!clock_) return;
+    while (!owed_.empty() && w.done.load(std::memory_order_acquire) >= owed_.front().written) owed_.pop_front();
+    gx_free_ = std::max(gx_free_, clock_()) + (w.bursts - std::exchange(owed_bursts_, w.bursts)) * kBurst * kCyclesPerByte;
+    owed_.push_back({gx_free_, w.written + 1});  // its value can be in the next burst
+}
+
+void GxFifo::collect_owed(std::uint64_t now) {
+    while (!owed_.empty() && owed_.front().when <= now) {
+        const auto upto = owed_.front().written;
+        owed_.pop_front();
+        if (worker_) catch_up(worker_->written - std::min(upto, worker_->written));
+    }
+}
+
 void GxFifo::notice_burst() {
     auto& w = *worker_;
-    const bool now = w.sync_next;
+    const bool now = w.sync_next, interrupts = may_interrupt(w.last, gather_.data);
     w.sync_next = may_need_sync(w.last, gather_.data);  // its value can be in the next burst
     w.last = gather_.data[kBurst - 1];
     ++w.written;
     ++w.bursts;
+    if (interrupts) owe();
     if (w.reading) {
         // This burst waits behind the breakpoint. Only a FIFO that fills up concerns the Gekko.
         w.unread += kBurst;

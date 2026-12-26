@@ -7,6 +7,7 @@
 
 #include "gc/gekko/cpu_bus.hpp"
 #include "gc/guest_ram.hpp"
+#include "gc/idle_loop.hpp"
 #include "gc/mmio.hpp"
 #include "gc/omissions.hpp"
 
@@ -44,6 +45,9 @@ public:
     void map_mmio(MmioBlock block, MmioHandler* handler) { mmio_[static_cast<std::size_t>(block)] = handler; }
     // Not owned; nullptr (the default): an access that is not modeled throws.
     void set_omissions(Omissions* omissions) { omissions_ = omissions; }
+    // Not owned; nullptr (the default): nobody. It is told every write to RAM and every use of a
+    // device made through this bus.
+    void set_watch(MemoryWatch* watch) { watch_ = watch; }
     // The write-gather pipe's consumer (or nullptr). Not owned.
     void set_write_gather_pipe(WriteGatherPipe* pipe) { pipe_ = pipe; }
     // Not owned: the EFB's 32-bit window, by offset from 0x08000000. nullptr, the default: not modeled.
@@ -93,6 +97,7 @@ private:
     WriteGatherPipe* pipe_ = nullptr;
     MmioHandler* efb_ = nullptr;
     Omissions* omissions_ = nullptr;
+    MemoryWatch* watch_ = nullptr;
     bool locked_cache_enabled_ = false;  // HID2[LCE], as the Gekko last reported it
 };
 

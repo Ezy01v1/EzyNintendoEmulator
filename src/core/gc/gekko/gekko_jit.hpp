@@ -61,6 +61,8 @@ public:
     // How many translations prepare() has made, and how many of them have been run.
     [[nodiscard]] std::uint64_t prepared() const { return prepared_; }
     [[nodiscard]] std::uint64_t prepared_used() const { return prepared_used_; }
+    // The guest address of the block whose common path is at this address, or 0. For profiles.
+    [[nodiscard]] std::uint32_t block_at(std::uintptr_t native) const;
     // Whether native code for `pc` waits to be run.
     [[nodiscard]] bool translated(std::uint32_t pc) const {
         const auto physical = pc - 0x80000000u;

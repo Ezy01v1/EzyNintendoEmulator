@@ -983,6 +983,16 @@ GekkoJit::Translation& GekkoJit::translate(std::uint32_t physical, std::uint32_t
     return t;
 }
 
+std::uint32_t GekkoJit::block_at(std::uintptr_t native) const {
+    const Translation* found = nullptr;
+    for (const auto& t : linked_) {
+        const auto at = reinterpret_cast<std::uintptr_t>(t.fn);
+        if (t.fn && at <= native && (!found || at > reinterpret_cast<std::uintptr_t>(found->fn))) found = &t;
+    }
+    constexpr std::uintptr_t kLongest = 16 * 1024;
+    return found && native - reinterpret_cast<std::uintptr_t>(found->fn) < kLongest ? 0x80000000u + found->physical : 0;
+}
+
 void GekkoJit::set_known_code(std::vector<KnownBlock> blocks) {
     known_ = std::move(blocks);
     known_keys_.clear();

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -17,7 +19,10 @@ public:
     // Function,File,Samples,Percent as CSV; with all the threads, a column before them with the
     // thread (0 is the one that called start) and the percentages of each. `native`: the name
     // of what runs outside any module, a JIT's code.
-    bool write(const std::string& path, const std::string& native);
+    bool write(const std::string& path, const std::string& native) {
+        return write(path, [&](std::uintptr_t) { return native; });
+    }
+    bool write(const std::string& path, const std::function<std::string(std::uintptr_t)>& native);
 
 private:
     struct Impl;
