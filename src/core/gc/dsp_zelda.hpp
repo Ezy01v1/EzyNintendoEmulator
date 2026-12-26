@@ -35,7 +35,8 @@ namespace ezy::gc {
 // its 0xCDD10003; then they queue. Each is acknowledged with DSP_SYNC 0xDCD10004 (with the DSP
 // interrupt) and 0xF3550000 | the command word's high half (SendCommandAck STANDARD), except
 // command 02. By the command word's bits 24-30:
-//   00, 03, 0A, 0B, 0F  no effect; 0C, 0D, 0E: their parameters are not used here.
+//   00, 03, 0A, 0B, 0F  no effect; 0C, 0D: their parameters are not used here.
+//   0E  (2 words) on the Wii, which has no ARAM: where in main memory the samples' addresses start.
 //   01  setup (5 words): voices per frame = the low half; then the VPB base, the coefficient
 //       tables, the AFC coefficients and the reverb PB base.
 //   02  render (3 words) (bits 16-23) frames: volume, then the left and right output buffers. For each

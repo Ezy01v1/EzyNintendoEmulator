@@ -62,7 +62,7 @@ Dsp::Dsp(Scheduler& scheduler, Pi& pi, std::span<std::uint8_t> mem1, const Ai& a
       aram_(aram_storage_.empty() ? mem1.subspan(kMem2Base) : std::span(aram_storage_)),
       high_mask_(aram_storage_.empty() ? 0x1FFF : 0x03FF),
       control_(kHalt | kInit),
-      zelda_(mem1, aram_, [this](std::uint32_t mail, bool interrupt) { push_mail(mail, interrupt); }, [this] { raise_dsp_interrupt(); }),
+      zelda_(mem1, aram_storage_.empty() ? std::span<const std::uint8_t>(mem1) : aram_, [this](std::uint32_t mail, bool interrupt) { push_mail(mail, interrupt); }, [this] { raise_dsp_interrupt(); }),
       ax_(mem1, aram_,
           [this](std::uint32_t mail, std::uint64_t cycles) {
               if (!cycles) return push_mail(mail, true);

@@ -37,6 +37,7 @@ public:
     // The setup command's addresses: the voices, the tables (resampling, patterns, sines), the
     // AFC coefficients and the reverbs.
     void set_up(std::uint32_t voices, std::uint32_t tables, std::uint32_t afc, std::uint32_t reverbs);
+    void set_sample_base(std::uint32_t base) { sample_base_ = base; }
     // The render command's volume (4.12) and buffers, which each frame advances.
     void set_output(std::uint16_t volume, std::uint32_t left, std::uint32_t right);
 
@@ -71,7 +72,10 @@ private:
     void read_reverbs();
     void write_reverbs();
 
-    [[nodiscard]] std::uint8_t aram8(std::uint32_t at) const { return at < aram_.size() ? aram_[at] : std::uint8_t{0}; }
+    [[nodiscard]] std::uint8_t aram8(std::uint32_t at) const {
+        at = (at + sample_base_) & 0x3FFFFFFF;
+        return at < aram_.size() ? aram_[at] : std::uint8_t{0};
+    }
     [[nodiscard]] std::uint16_t read16(std::uint32_t address) const;
     template <std::size_t N, class T>
     void read(std::uint32_t address, std::array<T, N>& words) const;
@@ -82,6 +86,7 @@ private:
     std::span<const std::uint8_t> aram_;
     Mem1Writes writes_;
     bool loud_ = false;
+    std::uint32_t sample_base_ = 0;
 
     std::uint32_t voices_ = 0, reverbs_ = 0;
     std::array<std::int16_t, 0x100> resampling_{};  // 64 positions of 4 coefficients
