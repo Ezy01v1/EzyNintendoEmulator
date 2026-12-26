@@ -113,7 +113,6 @@ std::uint64_t leading_zeros(jit::Context*, std::uint64_t value, std::uint64_t, s
 }
 
 std::uint64_t quantized_transfer(jit::Context* ctx, std::uint64_t word, std::uint64_t page, std::uint64_t) noexcept {
-    const RoundToNearest rounding(static_cast<Gekko*>(ctx->user)->state());
     return !GekkoOps::try_psq(*static_cast<Gekko*>(ctx->user), static_cast<std::uint32_t>(word),
                               ctx->ram, static_cast<std::uint32_t>(page), ctx->scratchpad);
 }
@@ -211,14 +210,19 @@ constexpr std::uint32_t kSplit = 4;     // it ends before the first instruction 
 
 class GekkoBlock {
 public:
-    GekkoBlock(std::uint32_t ram_size, std::uint32_t physical, bool anywhere, jit::Helper system_call)
-        : system_call_(system_call), ram_size_(ram_size), code_page_(physical & ~(kPageBytes - 1)), start_(0x80000000u + physical), anywhere_(anywhere) {}
+    GekkoBlock(std::uint32_t ram_size, std::uint32_t physical, bool anywhere, jit::Helper system_call, jit::Helper time_base)
+        : system_call_(system_call), time_base_(time_base), ram_size_(ram_size), code_page_(physical & ~(kPageBytes - 1)), start_(0x80000000u + physical), anywhere_(anywhere) {}
 
     bool emit(std::uint32_t word, std::uint32_t offset) {
         const auto opcode = word >> 26;
         switch (opcode) {
         case 4:
             if (xo10(word) == 1014) return zero(word, offset, true);
+            if (const auto form = xo10(word) & 63; form == 6 || form == 7 || form == 38 || form == 39) {  // psq_lx, psq_stx
+                requirements_ |= kNeedsRam | kNeedsFp;
+                quantized(word, offset, form >= 38);
+                return true;
+            }
             [[fallthrough]];
         case 59: case 63:
             return floating(word);
@@ -255,13 +259,16 @@ public:
             branch(word, offset, opcode == 16);
             return true;
         case 19:
-            if (xo10(word) == 449 || xo10(word) == 193 || xo10(word) == 257) {
+            if (const auto xo = xo10(word); xo == 449 || xo == 417 || xo == 33 || xo == 193 || xo == 289 || xo == 257 || xo == 129 || xo == 225) {
                 const auto cr = load(offsetof(GekkoState, cr));
                 const auto a = ir_.binary(Op::Shr, cr, imm(31 - ra(word)));
-                const auto b = ir_.binary(Op::Shr, cr, imm(31 - rb(word)));
-                const auto op = xo10(word) == 449 ? Op::Or : xo10(word) == 193 ? Op::Xor : Op::And;
+                auto b = ir_.binary(Op::Shr, cr, imm(31 - rb(word)));
+                // cror, crorc, crnor; crxor, creqv; crand, crandc, crnand
+                const auto op = xo == 449 || xo == 417 || xo == 33 ? Op::Or : xo == 193 || xo == 289 ? Op::Xor : Op::And;
+                if (xo == 417 || xo == 129) b = ir_.binary(Op::Xor, b, imm(1));
                 const auto shift = 31 - rd(word);
-                const auto bit = ir_.binary(Op::And, ir_.binary(op, a, b), imm(1));
+                auto bit = ir_.binary(Op::And, ir_.binary(op, a, b), imm(1));
+                if (xo == 33 || xo == 289 || xo == 225) bit = ir_.binary(Op::Xor, bit, imm(1));
                 const auto keep = ir_.binary(Op::And, cr, imm(~(1u << shift)));
                 store(offsetof(GekkoState, cr), ir_.binary(Op::Or, keep, ir_.binary(Op::Shl, bit, imm(shift))));
                 return true;
@@ -327,6 +334,11 @@ public:
                                                 ir_.call(switch_interrupts, ir_.convert(Op::Zext32, Type::I64, gpr(rd(word))), wide(0), wide(0)));
                 ir_.exit_if(ir_.compare(Cond::Eq, result, imm(kRefused)), add_exit(offset, pc_delta(offset)));
                 ir_.exit_if(ir_.compare(Cond::Eq, result, imm(kDoneAndLeave)), add_exit(offset + 4, pc_delta(offset + 4)));
+                return true;
+            }
+            if (const auto number = spr_number(word); xo == 371 && (number == spr::kTbl || number == spr::kTbu)) { // mftb
+                const auto time = ir_.call(time_base_, wide(offset / 4), wide(number == spr::kTbu), wide(0));
+                store_gpr(rd(word), ir_.convert(Op::Trunc, Type::I32, time));
                 return true;
             }
             return emit_extended(word);
@@ -477,6 +489,14 @@ private:
         return ir_.add_exit((offset / 4) | pc_tag);
     }
 
+    // A paired transfer in the format its GQR has when it runs.
+    void quantized(std::uint32_t word, std::uint32_t offset, bool update) {
+        flush_gprs();
+        const auto failed = ir_.call(quantized_transfer, wide(word), wide(code_page_), wide(0));
+        ir_.exit_if(ir_.convert(Op::Trunc, Type::I32, failed), add_exit(offset, pc_delta(offset)));
+        if (update) gprs_[static_cast<std::size_t>(ra(word))] = {};
+    }
+
     // `raw`: a stfiwx, an indexed stfs of the register's low word as it is.
     bool memory(std::uint32_t word, std::uint32_t offset, std::uint32_t form, bool indexed, bool raw = false) {
         const auto opcode = form & ~1u;
@@ -499,9 +519,7 @@ private:
             // Keep the common GQR0 float path inline. Other registers often
             // select integer formats and can change between visits.
             if (index != 0) {
-                const auto failed = ir_.call(quantized_transfer, wide(word), wide(code_page_), wide(0));
-                ir_.exit_if(ir_.convert(Op::Trunc, Type::I32, failed), add_exit(offset, pc_delta(offset)));
-                if (update) gprs_[static_cast<std::size_t>(ra(word))] = {};
+                quantized(word, offset, update);
                 return true;
             }
             requirements_ |= 1u << (is_store ? 16 : 8);
@@ -731,6 +749,12 @@ private:
         case 202: // addze
             add_extended(word, gpr(ra(word)), imm(0));
             return true;
+        case 232: // subfme
+            add_extended(word, ir_.binary(Op::Xor, gpr(ra(word)), imm(~0u)), imm(~0u));
+            return true;
+        case 234: // addme
+            add_extended(word, gpr(ra(word)), imm(~0u));
+            return true;
         case 104: // neg, without OE
             produce(rd(word), ir_.binary(Op::Sub, imm(0), gpr(ra(word))), rc(word));
             return true;
@@ -802,7 +826,7 @@ private:
         branched_ = true;
     }
 
-    jit::Helper system_call_;
+    jit::Helper system_call_, time_base_;
     std::uint32_t ram_size_;
     std::uint32_t requirements_ = 0;
     std::uint32_t code_page_;
@@ -940,7 +964,7 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key, s
 
     const bool linked = !(key & kUnlinked);
     const auto block_ram = std::min((key & kFullRam) ? kFullRamSize : kFastRamSize, static_cast<std::uint32_t>(ram_.size()));
-    GekkoBlock builder(block_ram, physical, !linked, system_call);
+    GekkoBlock builder(block_ram, physical, !linked, system_call, time_base);
     std::uint32_t compiled = 0, before_units = 0;  // the instructions that need no unit
     while (compiled < count && builder.emit(instruction_word(words[compiled]), compiled * 4u)) {
         ++compiled;
@@ -948,7 +972,7 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key, s
         if (builder.complete()) break;
     }
     if ((key & kSplit) && before_units != 0 && before_units != compiled) {
-        builder = GekkoBlock(block_ram, physical, !linked, system_call);
+        builder = GekkoBlock(block_ram, physical, !linked, system_call, time_base);
         for (compiled = 0; compiled < before_units; ++compiled) builder.emit(instruction_word(words[compiled]), compiled * 4u);
     }
 
@@ -1039,6 +1063,14 @@ std::uint64_t GekkoJit::system_call(jit::Context* ctx, std::uint64_t pc, std::ui
     return 1;
 }
 
+// The time base `before` instructions into the block that runs, which the chain has not counted yet.
+std::uint64_t GekkoJit::time_base(jit::Context* ctx, std::uint64_t before, std::uint64_t upper, std::uint64_t) noexcept {
+    const auto& chain = *reinterpret_cast<const Chain*>(ctx);
+    const auto cycles = chain.clock - static_cast<std::uint32_t>(chain.left) + static_cast<std::uint32_t>(before);
+    const auto now = static_cast<const Gekko*>(ctx->user)->state().tb + cycles / 12;
+    return upper ? now >> 32 : static_cast<std::uint32_t>(now);
+}
+
 // The store that completes a burst of the write-gather pipe, and with it the CP's work.
 std::uint32_t GekkoJit::fill_gather(jit::Context* ctx, std::uint64_t value, std::uint32_t bytes) noexcept {
     auto& cpu = *static_cast<Gekko*>(ctx->user);
@@ -1065,19 +1097,19 @@ bool GekkoJit::interrupted(const GekkoState& state) {
     return (state.msr & Gekko::kMsrEe) != 0 && (state.external_interrupt || state.decrementer_pending);
 }
 
-std::uint32_t GekkoJit::run(Gekko& cpu, std::uint64_t cycle_limit) {
+std::uint32_t GekkoJit::run(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t cycles) {
     std::uint32_t last = 0;
-    return execute(cpu, cycle_limit, last, true);
+    return execute(cpu, cycle_limit, last, true, cycles);
 }
 
-std::uint32_t GekkoJit::run_chain(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last) {
+std::uint32_t GekkoJit::run_chain(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last, std::uint32_t cycles) {
     // A timer or interrupt can cut a hot block short. Back off only when
     // the block itself cannot run, never for a short scheduling slice.
-    return execute(cpu, cycle_limit, last, false);
+    return execute(cpu, cycle_limit, last, false, cycles);
 }
 
 // With `trace`, stop after the first block that runs, at its own exit.
-std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last, bool trace) {
+std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last, bool trace, std::uint32_t cycles) {
     interpret_next_ = false;
     if (cycle_limit < min_words_) return 0;
     auto& state = cpu.state();
@@ -1171,6 +1203,7 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
         if (linked) {
             const auto left = static_cast<std::int32_t>(limit - total);
             chain.left = left;
+            chain.clock = cycles + limit;
             chain.current = numbers_[physical >> 2];
             if (rounding != kNearest) set_host_rounding(rounding);
             result = dispatcher_.enter(chain_);
@@ -1182,6 +1215,7 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
         } else {
             if (total && current && fast) ++linked_blocks_;
             chain.left = 0;
+            chain.clock = cycles + total;
             if (rounding != kNearest) set_host_rounding(rounding);
             result = t->fn(&chain.context);
             if (rounding != kNearest) set_host_rounding(kNearest);

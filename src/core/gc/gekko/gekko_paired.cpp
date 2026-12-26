@@ -337,8 +337,8 @@ void op_psq_stx(Gekko& cpu, u32 w) {
 }
 
 #if defined(_M_X64) || defined(__SSE2__)
-// The integer types, one or two values from or to host memory: the arithmetic of dequantize()
-// and, rounding to nearest, quantize().
+// One or two values from or to host memory: the arithmetic of dequantize() and quantize(), with
+// the host rounding in FPSCR[RN]'s mode.
 void load_integers(PairedSingle& to, const std::uint8_t* from, u32 type, float factor, bool one) {
     const bool wide = type == kQuantU16 || type == kQuantS16;
     s32 lane[2]{};
@@ -371,11 +371,26 @@ void store_integers(const PairedSingle& from, std::uint8_t* to, u32 type, float 
         }
     }
 }
-constexpr bool kHostIntegers = true;
+u32 host_word(const std::uint8_t* from) {
+    return u32{from[0]} << 24 | u32{from[1]} << 16 | u32{from[2]} << 8 | from[3];
+}
+void load_floats(PairedSingle& to, const std::uint8_t* from, bool one) {
+    to.ps0 = from_bits(single_to_double(host_word(from)));
+    to.ps1 = one ? 1.0 : from_bits(single_to_double(host_word(from + 4)));
+}
+void store_floats(const PairedSingle& from, std::uint8_t* to, bool one) {
+    for (int i = 0; i < (one ? 1 : 2); ++i) {
+        const u32 word = double_to_single_ftz(bits(i ? from.ps1 : from.ps0));
+        for (int k = 0; k < 4; ++k) to[4 * i + k] = static_cast<std::uint8_t>(word >> (24 - 8 * k));
+    }
+}
+constexpr bool kHostTransfers = true;
 #else
 void load_integers(PairedSingle&, const std::uint8_t*, u32, float, bool) {}
 void store_integers(const PairedSingle&, std::uint8_t*, u32, float, bool) {}
-constexpr bool kHostIntegers = false;
+void load_floats(PairedSingle&, const std::uint8_t*, bool) {}
+void store_floats(const PairedSingle&, std::uint8_t*, bool) {}
+constexpr bool kHostTransfers = false;
 #endif
 
 }  // namespace
@@ -384,15 +399,16 @@ bool GekkoOps::try_psq(Gekko& cpu, std::uint32_t word, std::uint8_t* ram,
                        std::uint32_t code_page, std::uint8_t* locked_cache) noexcept {
     // FP and LSQE are guarded at native entry. Check the live type before
     // calling the shared conversions, which throw for reserved encodings.
-    const bool store = (word >> 26) >= 60;
-    const bool update = (word >> 26) & 1;
-    const auto index = d_gqr(word);
+    const bool indexed = (word >> 26) == 4;
+    const bool store = indexed ? (word >> 1 & 1) != 0 : (word >> 26) >= 60;
+    const bool update = indexed ? (word >> 6 & 1) != 0 : (word >> 26 & 1) != 0;
+    const auto index = indexed ? x_gqr(word) : d_gqr(word);
     const auto type = (cpu.state().gqr[index] >> (store ? 0 : 16)) & 7u;
     if ((type && type < 4) || cpu.data_ram_.data() != ram) return false;
-    const auto ea = psq_d_ea(cpu, word, update);
+    const auto ea = !indexed ? psq_d_ea(cpu, word, update) : update ? ea_xu(cpu, word) : ea_x(cpu, word);
     // Prove even the widest format is wholly in direct RAM. This also
     // covers unaligned pairs, including stores starting below the code page.
-    const bool one = d_one(word);
+    const bool one = indexed ? x_one(word) : d_one(word);
     const auto offset = ea - 0x80000000u, reach = one ? 4u : 8u;
     auto* at = one ? direct<std::uint32_t>(cpu, ea) : direct<std::uint64_t>(cpu, ea);
     const bool in_ram = at != nullptr;
@@ -404,17 +420,19 @@ bool GekkoOps::try_psq(Gekko& cpu, std::uint32_t word, std::uint8_t* ram,
     } else if (store && offset < code_page + 4096u && offset + reach > code_page) {
         return false;
     }
-    const bool nearest = (cpu.state().fpscr & Gekko::kFpscrRn) == 0;
-    if (kHostIntegers && type && (!store || nearest)) {
+    if (kHostTransfers) {
         const auto field = (cpu.state().gqr[index] >> (store ? 8 : 24)) & 63;
         const auto factor = scale_factor(field, !store);
         auto& reg = fpr(cpu, rd(word));
         if (store) {
-            const u32 bytes = (type == kQuantU16 || type == kQuantS16 ? 2u : 1u) << (one ? 0 : 1);
+            const u32 bytes = (type == kQuantFloat ? 4u : type == kQuantU16 || type == kQuantS16 ? 2u : 1u) << (one ? 0 : 1);
             if (in_ram) cpu.bus_.mem1_writes().note(offset, bytes);
-            store_integers(reg, at, type, factor, one);
-        } else {
+            if (type) store_integers(reg, at, type, factor, one);
+            else store_floats(reg, at, one);
+        } else if (type) {
             load_integers(reg, at, type, factor, one);
+        } else {
+            load_floats(reg, at, one);
         }
     } else if (store) store_quantized(cpu, word, ea, one, index);
     else load_quantized(cpu, word, ea, one, index);

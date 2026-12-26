@@ -2,13 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "disc_builder.hpp"
@@ -980,6 +983,131 @@ TEST_CASE("the CP reads up to a breakpoint on its thread while the guest goes on
         CHECK((rig->status() & kHiMark) != 0);
     }
     threaded.gx.stop_thread();
+}
+
+// A game asks how much room the FIFO has before each batch. On the console the pointer moves while
+// it does: the answer must not wait for the whole frame before.
+TEST_CASE("the guest sees how far the CP has read without waiting for it") {
+    GxRig rig;
+    std::atomic<bool> stopped{false}, go_on{false}, waited{false};
+    rig.gx.set_bp_sink([&](std::uint32_t) {  // 0x66 in the FIFO: the thread stays there
+        stopped = true;
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!go_on && !waited) {
+            if (std::chrono::steady_clock::now() > limit) waited = true;
+            std::this_thread::yield();
+        }
+    });
+    rig.gx.start_thread(rig.ram);
+    constexpr std::uint32_t kBase = 0x50000, kLast = 0x6FFE0, kSize = kLast - kBase + 32;
+    rig.linked_fifo(kBase, kLast);
+    rig.cp_write32(kCpHiMark, kSize - 0x1000);
+    constexpr std::uint16_t kRunning = kGpRead | kGpLink | kBpEnable | kBpInt;
+    std::uint32_t at = kBase;
+    const auto advance = [&](std::uint32_t bytes) { return at = kBase + (at - kBase + bytes) % kSize; };
+    rig.cp_write32(kCpBreakpoint, at);
+    rig.gx.cp().write16(kCpCtrl, kRunning);
+    // Frames of 0xA000 in a ring of 0x20000: the reads cross 64 KiB and the end.
+    for (int frame = 0; frame < 20; ++frame) {
+        CAPTURE(frame);
+        stopped = go_on = false;
+        const auto start = at;
+        rig.send(Cmds{}.nop(0x8000).bp(0x66, 0).nop(0x2000 - 5));
+        const auto end = advance(0xA000);
+        rig.gx.cp().write16(kCpCtrl, kRunning & ~kGpRead & ~kBpInt);
+        rig.cp_write32(kCpBreakpoint, end);
+        rig.gx.cp().write16(kCpCtrl, kRunning);
+        while (!stopped) std::this_thread::yield();
+        const auto there = kBase + (start - kBase + 0x8000) % kSize;
+        CHECK(rig.cp_read32(kCpRptr) == there);
+        CHECK(rig.cp_read32(kCpDistance) == 0x2000);
+        rig.send(Cmds{}.nop(0x800));
+        CHECK(rig.cp_read32(kCpDistance) == 0x2800);
+        CHECK(rig.cp_read32(kCpRptr) == there);
+        CHECK_FALSE(waited);
+        go_on = true;
+        CHECK(rig.cp_read32(kCpWptr) == advance(0x800));  // any other register does wait
+        CHECK(rig.cp_read32(kCpRptr) == end);
+        CHECK(rig.cp_read32(kCpDistance) == 0x800);
+        // What is behind the breakpoint goes with the next frame; read it now.
+        go_on = true;
+        rig.gx.cp().write16(kCpCtrl, kRunning & ~kGpRead & ~kBpInt);
+        rig.cp_write32(kCpBreakpoint, at);
+        rig.gx.cp().write16(kCpCtrl, kRunning);
+        CHECK(rig.cp_read32(kCpWptr) == at);
+    }
+    // Asked over and over with nothing written in between, the guest is waiting: until it is read.
+    const auto pile_up = [&](std::uint32_t bytes) {
+        stopped = go_on = false;
+        rig.send(Cmds{}.bp(0x66, 0).nop(static_cast<int>(bytes - 5)));
+        const auto end = advance(bytes);
+        rig.gx.cp().write16(kCpCtrl, kRunning & ~kGpRead & ~kBpInt);
+        rig.cp_write32(kCpBreakpoint, end);
+        rig.gx.cp().write16(kCpCtrl, kRunning);
+        while (!stopped) std::this_thread::yield();
+    };
+    const auto release_soon = [&] {
+        return std::thread([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            go_on = true;
+        });
+    };
+    pile_up(0x1000);
+    for (int i = 0; i < 4; ++i) CHECK(rig.cp_read32(kCpDistance) == 0x1000);
+    auto soon = release_soon();
+    int asked = 0;
+    while (asked < 100 && rig.cp_read32(kCpDistance) != 0) ++asked;
+    CHECK(asked < 100);
+    soon.join();
+    // And with little room left it has to know exactly.
+    pile_up(kSize - 0x2000);
+    soon = release_soon();
+    CHECK(rig.cp_read32(kCpDistance) == 0);
+    soon.join();
+    CHECK_FALSE(waited);
+    rig.gx.stop_thread();
+}
+
+TEST_CASE("the guest answers a token's interrupt while the CP reads on") {
+    GxRig rig;
+    std::atomic<bool> go_on{false}, waited{false};
+    rig.gx.set_bp_sink([&](std::uint32_t command) {
+        if (command >> 24 != 0x66) return;
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!go_on && !waited) {
+            if (std::chrono::steady_clock::now() > limit) waited = true;
+            std::this_thread::yield();
+        }
+    });
+    rig.gx.start_thread(rig.ram);
+    rig.linked_fifo(0x60000, 0x67FE0);
+    rig.pi.write32(kPiMask, 1u << Pi::kPeToken);
+    rig.gx.pe().write16(kPeCtrl, kTokenEnable | kFinishEnable);
+    constexpr std::uint16_t kRunning = kGpRead | kGpLink | kBpEnable | kBpInt;
+    const auto cause = [&](unsigned bit) { return (rig.pi.cause() >> bit & 1) != 0; };
+    std::uint32_t end = 0x60000;
+    rig.cp_write32(kCpBreakpoint, end);
+    rig.gx.cp().write16(kCpCtrl, kRunning);
+    for (std::uint32_t frame = 0; frame < 10; ++frame) {
+        CAPTURE(frame);
+        go_on = false;
+        rig.send(Cmds{}.bp(0x48, 0x100 + frame).bp(0x66, 0).bp(0x47, 0x200 + frame).pad());
+        end += 32;
+        rig.gx.cp().write16(kCpCtrl, kRunning & ~kGpRead & ~kBpInt);
+        rig.cp_write32(kCpBreakpoint, end);
+        rig.gx.cp().write16(kCpCtrl, kRunning);
+        for (int i = 0; i < 100'000'000 && !cause(Pi::kPeToken); ++i) rig.gx.poll();
+        REQUIRE(cause(Pi::kPeToken));
+        CHECK(rig.gx.pe().read16(kPeToken) == 0x100 + frame);
+        CHECK(rig.gx.pe().read16(kPeCtrl) == (kTokenEnable | kFinishEnable));
+        rig.gx.pe().write16(kPeCtrl, kTokenEnable | kFinishEnable | kTokenAck);
+        CHECK_FALSE(cause(Pi::kPeToken));
+        CHECK_FALSE(waited);
+        go_on = true;
+        // Without an interrupt to answer, it wants to know what comes of all it has sent.
+        CHECK(rig.gx.pe().read16(kPeToken) == 0x200 + frame);
+    }
+    rig.gx.stop_thread();
 }
 
 TEST_CASE("the PI FIFO reset drops the gathered bytes and the CP's partial command") {

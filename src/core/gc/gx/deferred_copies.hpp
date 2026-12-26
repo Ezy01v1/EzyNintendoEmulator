@@ -27,6 +27,10 @@ namespace ezy::gc::gx {
 // - A copy with no page of its own is protected with whatever is beside it. An access that
 //   cannot reach the copied bytes runs alone, as a single step with the page open, and leaves
 //   the copy pending. A page that needs it too often is resolved instead.
+// - If that happens again and again on a page where the guest has not once touched the copied bytes
+//   themselves, such copies on it are "loose" from then on: not protected, as if they were all
+//   edge. (Only with an alias.) The GPU's image serves the draws, and the bytes are written when
+//   they have come, or as the edges are.
 // - With `alias`, a second view of MEM1 without the protection, two threads can use this: the
 //   Gekko, whose accesses fault, and the CP, which reads the alias and calls prepare_access()
 //   for what a copy may have written. Copies are only made while the Gekko waits. Without it
@@ -50,6 +54,7 @@ public:
         std::uint64_t faults = 0;         // accesses that found a protected page
         std::uint64_t stepped = 0;        // of those, beside a copy: it stayed pending
         std::uint64_t by_hand = 0;        // of those, without opening the page
+        std::uint64_t loose = 0;          // copies that were not protected, beside busy data
         std::uint64_t edges = 0;          // copies whose edges end_field() wrote
         std::uint64_t gpu_textures = 0;   // draws' textures taken from a copy without MEM1
         std::uint64_t shown = 0;          // pictures shown from a copy without MEM1
@@ -112,7 +117,9 @@ private:
         TextureFormat texture_format{};
         int texture_width = 0, texture_height = 0;
         int fields = 0;
-        // MEM1 as the copy was made, before the first and after the last protected page.
+        bool loose = false;
+        // MEM1 as the copy was made, before the first and after the last protected page; all of it
+        // in `head` for a loose one.
         std::vector<std::uint8_t> head, tail;
 
         [[nodiscard]] std::size_t bytes() const { return std::size_t{rows - 1} * stride + row_bytes; }
@@ -154,8 +161,15 @@ private:
 
     [[nodiscard]] bool guardable(const Pending& p) const;
     [[nodiscard]] Pages pages_of(std::size_t at, std::size_t bytes) const;
-    // The pages to protect: those wholly inside, or all of them if there is none.
+    // The pages to protect: those wholly inside, or all of them if there is none. None (last is
+    // before first) for a loose copy.
     [[nodiscard]] Pages guarded(const Pending& p) const;
+    [[nodiscard]] bool has_own_page(const Pending& p) const;
+    [[nodiscard]] bool on_busy_page(const Pending& p);
+    // Stops protecting the small copies on the page.
+    void loosen(std::size_t page);
+    // The guest has written nothing over a loose copy.
+    [[nodiscard]] bool untouched(const Pending& p) const;
     void open(const Pending& p) const;   // every page the copy touches
     void close(const Pending& p) const;  // those some pending copy protects
     void save_edges(Pending& p) const;
@@ -177,6 +191,14 @@ private:
     std::uintptr_t base_ = 0;             // mem1_'s first host page
     std::vector<std::uint8_t> page_refs_;  // pending copies per host page
     std::vector<std::uint8_t> page_steps_;  // steps since a copy last covered the page
+    // How often a page has been resolved because of the data beside its copies; kTouched if the
+    // guest has used the copied bytes. It is learnt again after a while without copies there.
+    struct Busy {
+        std::uint8_t times = 0;
+        std::uint32_t field = 0;
+    };
+    std::vector<Busy> page_busy_;
+    std::uint32_t field_ = 0;
     std::vector<std::size_t> open_pages_;   // during a step
     std::vector<Pending> pending_;
     std::vector<std::uint32_t> retired_;

@@ -1665,6 +1665,148 @@ TEST_CASE("Gekko chains quantized transfers with live formats and guards the exe
     CHECK(cpu.gpr(4) == 0x80002FF6);
 }
 
+TEST_CASE("quantized transfers match the interpreter in every format, scale and rounding mode") {
+    if (!GekkoJit::available()) return;
+    Memory ram;
+    GekkoJit jit(ram.mem1());
+    Gekko cpu(ram), ref(ram);
+    cpu.set_fastmem(ram.mem1());
+    map_link_ram(cpu);
+    cpu.set_msr(cpu.msr() | Gekko::kMsrFp);
+    cpu.set_spr(spr::kHid2, Gekko::kHid2Lsqe);
+    constexpr std::uint64_t special[]{0, 0x8000000000000000ULL, 1, 0xB80FFFFFFFFFFFFFULL, 0x3810000000000000ULL,
+        0x3FF000001FFFFFFFULL, 0x40DFFFFFFFFFFFFFULL, 0xC0E0000020000001ULL, 0x7FEFFFFFFFFFFFFFULL, 0x7FF0000000000000ULL,
+        0xFFF0000000000000ULL, 0x7FF123456789FFFFULL, 0x7FF8000000000000ULL};
+    std::mt19937_64 rng(11);
+    const auto lane = [&] {
+        if (rng() % 4 == 0) return std::bit_cast<double>(special[rng() % std::size(special)]);
+        return std::ldexp(static_cast<double>(static_cast<std::int64_t>(rng())), static_cast<int>(rng() % 40) - 75);
+    };
+    int native = 0;
+    for (int one = 0; one < 2; ++one) {
+        // A load through GQR5 and a store through GQR6, each at any byte.
+        const auto at = static_cast<std::uint32_t>(0x3000 + 0x40 * one);
+        ram.write32(at, psq_l(1, 0, 4, one, 5));
+        ram.write32(at + 4, psq_st(2, 0, 5, one, 6));
+        ram.write32(at + 8, b(4));
+        for (int i = 0; i < 6000; ++i) {
+            constexpr std::uint32_t types[]{0, 4, 5, 6, 7};
+            const auto format = [&] { return types[rng() % 5] | static_cast<std::uint32_t>(rng() % 64) << 8; };
+            cpu.set_gqr(5, format() << 16);
+            cpu.set_gqr(6, format());
+            cpu.state().fpscr = static_cast<std::uint32_t>(rng() % 4) | (rng() % 2 ? Gekko::kFpscrNi : 0);
+            const auto offset = static_cast<std::uint32_t>(rng() % 8);
+            ram.write64(0x4000, rng()), ram.write64(0x4008, rng());
+            for (std::uint32_t k = 0; k < 16; k += 8) ram.write64(0x5000 + k, ~0ull), ram.write64(0x6000 + k, ~0ull);
+            cpu.set_pc(0x80000000u + at);
+            cpu.set_ps(2, lane(), lane());
+            cpu.set_gpr(4, 0x80004000u + offset);
+            cpu.set_gpr(5, 0x80005000u + offset);
+            ref.state() = cpu.state();
+            ref.set_gpr(5, 0x80006000u + offset);
+            ref.step(), ref.step();
+            CAPTURE(cpu.state().fpscr);
+            CAPTURE(cpu.state().gqr[5]);
+            CAPTURE(cpu.state().gqr[6]);
+            // An unaligned one can be the interpreter's.
+            const auto done = jit.run(cpu, 3);
+            native += done == 3;
+            for (auto n = done; n < 2; ++n) cpu.step();
+            REQUIRE(std::bit_cast<std::uint64_t>(cpu.ps0(1)) == std::bit_cast<std::uint64_t>(ref.ps0(1)));
+            REQUIRE(std::bit_cast<std::uint64_t>(cpu.ps1(1)) == std::bit_cast<std::uint64_t>(ref.ps1(1)));
+            REQUIRE(ram.read64(0x5000) == ram.read64(0x6000));
+            REQUIRE(ram.read64(0x5008) == ram.read64(0x6008));
+        }
+    }
+    CHECK(native > 2000);
+}
+
+// The time base in the middle of a chain is what the interpreter reads there, and what goes with
+// it in Spider-Man 2's most used code: indexed paired transfers, addme and all the CR operations.
+TEST_CASE("native chains read the exact time base and run indexed paired transfers") {
+    if (!GekkoJit::available()) return;
+    std::mt19937 rng(3);
+    const auto pick = [&](std::uint32_t n) { return static_cast<int>(rng() % n); };
+    std::uint64_t native = 0, all = 0;
+    for (int round = 0; round < 40; ++round) {
+        CAPTURE(round);
+        Memory ram, ref_ram;
+        GekkoJit jit(ram.mem1());
+        Gekko cpu(ram), ref(ref_ram);
+        cpu.set_fastmem(ram.mem1());
+        map_link_ram(cpu);
+        cpu.set_msr(cpu.msr() | Gekko::kMsrFp);
+        cpu.set_spr(spr::kHid2, Gekko::kHid2Lsqe);
+        std::uint32_t to = 0x3000;
+        const auto put = [&](std::uint32_t word) {
+            ram.write32(to, word);
+            ref_ram.write32(to, word);
+            to += 4;
+        };
+        constexpr int tbl = 268, tbu = 269;
+        const auto mftb = [](int d, int number) { return x_form(31, d, number & 31, number >> 5, 371); };
+        for (int n = 40; n > 0; --n) {
+            const int d = 5 + pick(6);
+            switch (pick(8)) {
+            case 0: case 1: put(mftb(d, tbl)); break;
+            case 2: put(mftb(d, tbu)); break;
+            case 3: put(addme(d, 5 + pick(6), false, pick(2) != 0)); break;
+            case 4: {
+                constexpr int xos[]{33, 129, 193, 225, 257, 289, 417, 449};
+                put(x_form(19, pick(32), pick(32), pick(32), xos[pick(8)]));
+                break;
+            }
+            // psq_lx, psq_stx and their updates: frS, rA, rB, W, the GQR.
+            case 5: put(x_form(4, pick(4), 16, 17, pick(2) << 5 | 6) | static_cast<std::uint32_t>(pick(2) << 10 | pick(8) << 7)); break;
+            case 6: put(x_form(4, pick(4), 16, 17, pick(2) << 5 | 7) | static_cast<std::uint32_t>(pick(2) << 10 | pick(8) << 7)); break;
+            default: put(add(d, 5 + pick(6), 5 + pick(6))); break;
+            }
+        }
+        put(rlwinm(16, 16, 0, 20, 31));  // the address back into its page
+        put(addis(16, 16, static_cast<int>(0xFFFF8000)));
+        put(addi(16, 16, 0x4000));
+        put(b(0x3000 - static_cast<int>(to)));
+        for (std::uint32_t i = 0; i < 0x2100; i += 4) {
+            const auto word = static_cast<std::uint32_t>(rng());
+            ram.write32(0x4000 + i, word), ref_ram.write32(0x4000 + i, word);
+        }
+        constexpr std::uint32_t types[]{0, 4, 5, 6, 7};
+        for (int i = 0; i < 8; ++i)
+            cpu.set_gqr(i, types[pick(5)] | static_cast<std::uint32_t>(pick(64)) << 8 | types[pick(5)] << 16 | static_cast<std::uint32_t>(pick(64)) << 24);
+        for (int i = 5; i < 11; ++i) cpu.set_gpr(i, static_cast<std::uint32_t>(rng()));
+        cpu.set_gpr(16, 0x80004000), cpu.set_gpr(17, 8);
+        cpu.set_pc(0x80003000);
+        cpu.state().tb = 0x1FFFFFE00ull + rng() % 64;
+        ref.state() = cpu.state();
+        std::uint32_t remainder = static_cast<std::uint32_t>(pick(12)), ref_remainder = remainder;
+        const auto retire = [](Gekko& on, std::uint32_t& rest, std::uint32_t count) {
+            rest += count;
+            on.advance_timebase(rest / 12);
+            rest %= 12;
+        };
+        for (int run = 0; run < 400; ++run) {
+            std::uint32_t last = 0;
+            auto count = jit.run_chain(cpu, 1 + rng() % 300, last, remainder);
+            native += count;
+            if (!count) cpu.step(), count = 1;
+            retire(cpu, remainder, count);
+            all += count;
+            for (std::uint32_t i = 0; i < count; ++i) ref.step(), retire(ref, ref_remainder, 1);
+            REQUIRE(cpu.pc() == ref.pc());
+            REQUIRE(cpu.state().tb == ref.state().tb);
+            REQUIRE(cpu.state().gpr == ref.state().gpr);
+            REQUIRE(cpu.state().cr == ref.state().cr);
+            REQUIRE(cpu.state().xer == ref.state().xer);
+            for (int f = 0; f < 4; ++f) {
+                REQUIRE(std::bit_cast<std::uint64_t>(cpu.ps0(f)) == std::bit_cast<std::uint64_t>(ref.ps0(f)));
+                REQUIRE(std::bit_cast<std::uint64_t>(cpu.ps1(f)) == std::bit_cast<std::uint64_t>(ref.ps1(f)));
+            }
+        }
+        for (std::uint32_t i = 0; i < 0x2100; i += 4) REQUIRE(ram.read32(0x4000 + i) == ref_ram.read32(0x4000 + i));
+    }
+    CHECK(native * 10 > all * 9);
+}
+
 TEST_CASE("Gekko JIT guards floating memory operations and paired quantization") {
     if (!GekkoJit::available()) return;
     Memory ram;

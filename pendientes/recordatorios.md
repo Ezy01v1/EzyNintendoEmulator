@@ -2140,12 +2140,42 @@ y la de Donkey Kong 64 siguen tras cerrar; «Modo rápido de N64» en 5 juegos; 
 GBA y GameCube (desde la pausa); Double Dash en Mushroom Bridge y Sherbet Land. Release 255/255, Debug 13/13.
 
 **Pendiente**
-- [ ] Spider-Man 2 aún baja al 59 % en la ciudad. A 1x va mejor: limita también la gráfica.
+- [x] Spider-Man 2 en la ciudad (hecho el 2026-12-25: ver la sección siguiente).
 - [ ] Sunshine en Ciudad Delfino: sin medir, hay que jugar el primer nivel para llegar.
 - [ ] Sin probar: sala de guardado de Metroid Fusion, guardar en Luigi's Mansion, una copa entera
       de Double Dash, guardar tras conseguir una estrella en Mario 64 o acabar misión en GoldenEye.
 - [ ] El vídeo de entrada de Double Dash va al 80-85 %.
 - [ ] **Solo puede hacerlo el usuario:** escuchar el sonido, y sentir los botones y la vibración.
+
+### 2026-12-25 — Spider-Man 2 en la ciudad (rama `perf/spider-man-2`)
+
+Campos por segundo sin ventana, a 3x (60 = 100 %), con el mismo guion de botones:
+| Sitio | Antes | Ahora |
+|---|---|---|
+| Azotea, quieto | 52-58 | 63-70 |
+| Corriendo y saltando | 50-52 | 56-65 |
+| El peor tramo del recorrido, balanceándose | 40-42 | 57-58 |
+
+**Qué lo frenaba**
+- **Una sola página de MEM1:** tres copias diminutas del EFB junto a datos que la CPU usa sin parar.
+  Unos 80 fallos de página por campo y, cada pocos campos, 5 ms esperando a la gráfica. Ahora
+  `DeferredCopies` aprende esas páginas y deja de protegerlas (copias «loose»). Es inexacto si el
+  juego lee esos bytes antes de que lleguen; no se hace en páginas donde ya los tocó. En Double Dash
+  también bajan los fallos, de 265.000 a 38.000.
+- **¿Queda sitio en el FIFO?** Lo pregunta unas 200 veces por campo y la primera esperaba a toda la
+  imagen. El puntero de lectura y la distancia dicen ahora por dónde va el hilo (`read_meanwhile`).
+- **Interrupción del token:** contestarla también esperaba a toda la imagen.
+- **JIT:** `mftb` (4.000 por campo, exacto dentro de la cadena), `psq_lx/stx`, `addme`, `subfme` y
+  todas las operaciones de CR son nativas; `psq_st` es rápido en cualquier redondeo (el juego trunca).
+
+Comprobado: Release 255/255, Debug 13/13. Mismas imágenes y velocidad igual o mejor en Double Dash,
+Melee, Sunshine y Luigi's Mansion. Twilight Princess y Dave Mirra solo llegaron a sus menús.
+
+**Pendiente**
+- [ ] Que el usuario lo juegue con su mando en la ventana: solo se midió un barrio y sin ventana.
+- [ ] Si algo baja del 100 %, lo siguiente es el código nativo del Gekko (la mitad del tiempo) y las
+      lecturas del CP, que aún salen al intérprete.
+- Para repetirlo: el guion está en `build/sm2` (`run.sh`, `move.txt`; no está en Git).
 
 **Wii: sin empezar.** `E:\Rom nintendo\WII` está vacía: no hay con qué probar. Lo que se aprovecha es
 casi todo lo de GameCube (la CPU y la gráfica son las mismas, 1,5 veces más rápidas). Lo que falta:

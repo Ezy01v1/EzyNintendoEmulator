@@ -344,6 +344,80 @@ TEST_CASE("deferred copies with a second view of MEM1") {
     }
 }
 
+// Spider-Man 2 keeps small copies beside data that it uses all the time.
+TEST_CASE("small copies on a page that the guest never leaves alone") {
+    if (!gx::DeferredCopies::available()) return;
+    constexpr std::size_t kSize = 0x100000;
+    GuestRam ram(kSize);
+    REQUIRE(!ram.alias().empty());
+    const auto sync = gx::make_d3d11_backend(true), async = gx::make_d3d11_backend(true);
+    std::vector<std::uint8_t> expected(kSize, 0xAA);
+    std::ranges::copy(expected, ram.data());
+    gx::State sa{expected}, sb{ram.alias()};
+    gx::DeferredCopies deferred{*async, ram.bytes(), ram.alias()};
+    constexpr std::uint32_t kAt = 0x40060, kBytes = 0x800;
+    const auto copy = [&](unsigned seed) {
+        fill_efb(*sync, seed), fill_efb(*async, seed);
+        for (auto* state : {&sa, &sb}) {
+            const auto bp = [&](std::uint8_t reg, std::uint32_t value) { state->load_bp(std::uint32_t{reg} << 24 | value); };
+            bp(0x53, 21u << 12 | 22u << 18), bp(0x54, 21), bp(0x4E, 256);
+            bp(0x49, 8 | 40 << 10), bp(0x4A, 31 | 31 << 10), bp(0x4B, kAt >> 5), bp(0x4D, 256 >> 5);
+        }
+        gx::efb_copy(sa, *sync, expected, kRgb565, 0);
+        gx::efb_copy(sb, *async, ram.bytes(), kRgb565, 0, {}, &deferred);
+    };
+    const auto at = [&](std::uint32_t address) -> volatile std::uint8_t& { return ram.bytes()[address]; };
+    const auto use_page = [&] {
+        for (std::uint32_t i = 0; i < 600; ++i) {
+            const auto beside = i & 1 ? 0x40000 + i % 0x60 : kAt + kBytes + i;
+            expected[beside] = static_cast<std::uint8_t>(i);
+            at(beside) = static_cast<std::uint8_t>(i);
+        }
+    };
+    const auto& n = deferred.counters();
+    SUBCASE("they stop being protected") {
+        for (unsigned round = 0; round < 12; ++round) copy(round), use_page();
+        const auto faults = n.faults, resolved = n.resolved;
+        copy(20);
+        use_page();
+        CHECK(n.faults == faults);
+        CHECK(n.resolved == resolved);  // nobody waited for the GPU
+        // A draw takes it from the GPU.
+        const auto texture = deferred.texture(kAt, TextureFormat::RGB565, 32, 32);
+        CHECK(texture.id != 0);
+        SUBCASE("whoever has to be exact is") {
+            deferred.prepare_access(kAt + 0x100, 4);
+            CHECK(std::ranges::equal(ram.bytes(), expected));
+        }
+        SUBCASE("the bytes come by themselves") {
+            for (int i = 0; i < gx::DeferredCopies::kEdgeFields; ++i) deferred.end_field();
+            CHECK(std::ranges::equal(ram.bytes(), expected));
+        }
+        SUBCASE("what the guest writes there is newer") {
+            expected[kAt + 0x123] ^= 0xFF;
+            const auto value = at(kAt + 0x123) = expected[kAt + 0x123];
+            // The bytes of this copy have not come: tell the two apart.
+            CHECK(value == expected[kAt + 0x123]);
+            CHECK(deferred.texture(kAt, TextureFormat::RGB565, 32, 32).id == 0);
+        }
+    }
+    SUBCASE("unless the guest reads them") {
+        for (unsigned round = 0; round < 12; ++round) {
+            copy(round);
+            CHECK(at(kAt + 0x40) == expected[kAt + 0x40]);
+            use_page();
+            copy(round + 50);
+            use_page();
+        }
+        const auto resolved = n.resolved;
+        copy(20);
+        CHECK(at(kAt + 0x7F0) == expected[kAt + 0x7F0]);
+        CHECK(n.resolved == resolved + 1);
+    }
+    deferred.resolve_all();
+    CHECK(std::ranges::equal(ram.bytes(), expected));
+}
+
 TEST_CASE("the shared pages at the edges of a deferred copy") {
     if (!gx::DeferredCopies::available()) return;
     Pair p;

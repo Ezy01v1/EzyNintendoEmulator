@@ -33,7 +33,7 @@ public:
     void recheck_code();
     [[nodiscard]] std::uint64_t partial_stores() const { return chain_->context.gathered; }
     [[nodiscard]] static bool available();
-    [[nodiscard]] std::uint32_t run(Gekko& cpu, std::uint64_t cycle_limit);
+    [[nodiscard]] std::uint32_t run(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t cycles = 0);
 
     [[nodiscard]] std::uint64_t flushes() const { return cache_.stats().flushes; }
     [[nodiscard]] std::size_t code_bytes() const { return cache_.code().used(); }
@@ -54,7 +54,8 @@ public:
     void check(const Gekko& cpu);
 
     // Run consecutive hot blocks without tracing. last receives the final instruction PC.
-    [[nodiscard]] std::uint32_t run_chain(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last);
+    // `cycles`: how many the time base in the state is behind, less than a tick (12).
+    [[nodiscard]] std::uint32_t run_chain(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last, std::uint32_t cycles = 0);
 
     // Frequency is only a scheduling hint. Aliases may affect compilation timing,
     // never the block chosen (run verifies its address and code generation).
@@ -95,6 +96,7 @@ private:
         std::uint32_t blocked;  // requirements that do not hold now
         std::uint32_t last;     // the last instruction before the latest link
         std::uint32_t current;  // number of the block entered; at an exit without a link, of the one that left
+        std::uint32_t clock;    // the cycles since the time base in the state are clock - left
         GekkoJit* owner;
     };
     struct Dispatcher {
@@ -105,9 +107,10 @@ private:
     static Dispatcher make_dispatcher(std::int32_t targets);
 
     static std::uint64_t system_call(jit::Context* ctx, std::uint64_t pc, std::uint64_t, std::uint64_t) noexcept;
+    static std::uint64_t time_base(jit::Context* ctx, std::uint64_t before, std::uint64_t upper, std::uint64_t) noexcept;
     static std::uint32_t fill_gather(jit::Context* ctx, std::uint64_t value, std::uint32_t bytes) noexcept;
     [[nodiscard]] static bool interrupted(const GekkoState& state);
-    std::uint32_t execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last, bool trace);
+    std::uint32_t execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last, bool trace, std::uint32_t cycles);
     const jit::Block& compile(std::uint32_t physical, std::uint32_t key, std::uint32_t number);
     [[nodiscard]] bool same_code(const Translation& t) const;
     std::uint32_t number_of(std::uint32_t physical);

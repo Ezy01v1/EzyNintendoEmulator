@@ -34,6 +34,9 @@ constexpr std::size_t kMaxAccess = 32;
 // A step costs two exceptions, some microseconds; reading a copy back, a wait for the GPU, which
 // can take milliseconds.
 constexpr std::uint8_t kMaxSteps = 250;
+// A page is busy after having been resolved so often because of what is beside its copies.
+constexpr std::uint8_t kBusyPage = 4, kTouched = 255;
+constexpr std::uint32_t kBusyFields = 120;
 
 #ifdef _WIN32
 std::mutex registry_mutex;
@@ -123,6 +126,7 @@ DeferredCopies::DeferredCopies(Backend& backend, std::span<std::uint8_t> mem1, s
     : backend_(backend), mem1_(mem1), raw_(alias.empty() ? mem1 : alias), aliased_(!alias.empty()), base_(reinterpret_cast<std::uintptr_t>(mem1.data()) & ~(kPage - 1)) {
     page_refs_.resize((reinterpret_cast<std::uintptr_t>(mem1.data()) + mem1.size() - base_ + kPage - 1) / kPage);
     page_steps_.resize(page_refs_.size());
+    page_busy_.resize(page_refs_.size());
     pending_.reserve(kMaxPending);
     open_pages_.reserve(8);
 #ifdef _WIN32
@@ -169,7 +173,47 @@ DeferredCopies::Pages DeferredCopies::pages_of(std::size_t at, std::size_t bytes
     return {start / kPage, (start + bytes - 1) / kPage};
 }
 
+bool DeferredCopies::has_own_page(const Pending& p) const {
+    const auto start = reinterpret_cast<std::uintptr_t>(mem1_.data()) + p.dest - base_;
+    return (start + kPage - 1) / kPage < (start + p.bytes()) / kPage;
+}
+
+bool DeferredCopies::on_busy_page(const Pending& p) {
+    if (!aliased_ || p.xfb || has_own_page(p)) return false;
+    bool busy = false;
+    const auto pages = pages_of(p.dest, p.bytes());
+    for (auto page = pages.first; page <= pages.last; ++page) {
+        auto& b = page_busy_[page];
+        if (field_ - b.field > kBusyFields) b.times = 0;
+        b.field = field_;
+        if (b.times == kTouched) return false;
+        busy = busy || b.times >= kBusyPage;
+    }
+    return busy;
+}
+
+void DeferredCopies::loosen(std::size_t page) {
+    for (auto& p : pending_) {
+        const auto pages = guarded(p);
+        if (page < pages.first || page > pages.last || !on_busy_page(p)) continue;
+        // Nobody has reached these bytes since the copy.
+        const auto all = raw_.subspan(p.dest, p.bytes());
+        p.head.assign(all.begin(), all.end());
+        p.tail.clear();
+        p.loose = true;
+        ++counters_.loose;
+        for (auto at = pages.first; at <= pages.last; ++at) --page_refs_[at];
+        open(p);
+        close(p);
+    }
+}
+
+bool DeferredCopies::untouched(const Pending& p) const {
+    return !p.loose || std::ranges::equal(p.head, raw_.subspan(p.dest, p.bytes()));
+}
+
 DeferredCopies::Pages DeferredCopies::guarded(const Pending& p) const {
+    if (p.loose) return {1, 0};
     const auto start = reinterpret_cast<std::uintptr_t>(mem1_.data()) + p.dest - base_;
     const auto first = (start + kPage - 1) / kPage, end = (start + p.bytes()) / kPage;
     return first < end ? Pages{first, end - 1} : pages_of(p.dest, p.bytes());
@@ -193,6 +237,12 @@ void DeferredCopies::close(const Pending& p) const {
 // Without an alias the caller has opened the pages.
 void DeferredCopies::save_edges(Pending& p) const {
     const auto pages = guarded(p);
+    if (p.loose) {
+        const auto all = raw_.subspan(p.dest, p.bytes());
+        p.head.assign(all.begin(), all.end());
+        p.tail.clear();
+        return;
+    }
     const auto begin = reinterpret_cast<std::uintptr_t>(mem1_.data()) + p.dest, end = begin + p.bytes();
     const auto first = base_ + pages.first * kPage, last = base_ + (pages.last + 1) * kPage;
     const auto all = raw_.subspan(p.dest, p.bytes());
@@ -238,15 +288,19 @@ void DeferredCopies::begin_copy() {
 void DeferredCopies::add(Pending p) {
     p.serial = ++counters_.deferred;
     forget_kept(p);
+    p.loose = on_busy_page(p);
+    counters_.loose += p.loose;
     const auto pages = guarded(p);
-    page_steps_[pages.first] = page_steps_[pages.last] = 0;
+    if (!p.loose) page_steps_[pages.first] = page_steps_[pages.last] = 0;
+    // One that is not protected in the same way goes first.
+    discard([&](const Pending& o) { return o.same_place(p) && o.loose != p.loose; });
     const auto old = std::ranges::find_if(pending_, [&](const Pending& o) { return o.same_place(p); });
     if (old != pending_.end()) {
         // Nobody looked at the old bytes, and the pages are already protected. If the old copy
         // was drawn with, the new one will be too: make its texture while no draw is queued.
         // The edge pages may be protected by a small copy beside this one.
         const auto touched = pages_of(p.dest, p.bytes());
-        const bool shared = (touched.first < pages.first && page_refs_[touched.first]) ||
+        const bool shared = p.loose || (touched.first < pages.first && page_refs_[touched.first]) ||
                             (touched.last > pages.last && page_refs_[touched.last]);
         if (shared && !aliased_) open(p);
         save_edges(p);
@@ -429,6 +483,7 @@ void DeferredCopies::resolve_fetched() {
 
 void DeferredCopies::end_field() {
     std::lock_guard lock(mutex_);
+    ++field_;
     check();
     for (auto& p : pending_) {
         if ((p.head.empty() && p.tail.empty()) || ++p.fields < kEdgeFields - 1 || p.fields > kEdgeFields) continue;
@@ -448,7 +503,8 @@ TextureHandle DeferredCopies::texture(std::uint32_t address, TextureFormat forma
     Pending* found = nullptr;
     if (const auto it = std::ranges::find_if(pending_, here); it != pending_.end()) {
         // Not with another on it.
-        if (std::ranges::none_of(pending_, [&](const Pending& o) { return o.serial != it->serial && o.overlaps(*it); })) found = &*it;
+        if (untouched(*it) && std::ranges::none_of(pending_, [&](const Pending& o) { return o.serial != it->serial && o.overlaps(*it); }))
+            found = &*it;
     } else if (const auto old = std::ranges::find_if(kept_, [&](const Kept& k) { return here(k.copy); });
                old != kept_.end() && still_there(*old)) {
         found = &old->copy;
@@ -494,7 +550,7 @@ TextureHandle DeferredCopies::compose(std::uint32_t address, TextureFormat forma
     const std::uint32_t tile_bytes = bits == 32 ? 64 : 32;
     for (const auto* copy : copies) {
         const auto& p = *copy;
-        if (p.xfb || p.dest < address || bits != texel_bits(efb_copy_texture_format(p.format)) ||
+        if (p.xfb || p.dest < address || !untouched(p) || bits != texel_bits(efb_copy_texture_format(p.format)) ||
             (!parts.empty() && p.format != copied)) return {};
         // Its level, and the place in it.
         std::size_t at = p.dest - address, bytes = 0;
@@ -664,6 +720,8 @@ DeferredCopies::Fault DeferredCopies::on_fault(std::uintptr_t address, std::size
     }
     ++counters_.faults;
     const auto at = address - reinterpret_cast<std::uintptr_t>(mem1_.data());
+    if (std::ranges::any_of(pending_, [&](const Pending& p) { return at < p.end() && p.dest < at + std::max<std::size_t>(bytes, 1); }))
+        page_busy_[page].times = kTouched;
     // An access that comes from the page before faults at the first byte of this one.
     if (!bytes || address % kPage == 0) bytes = kMaxAccess, by_hand = false;
     // Beside the copies, unless they can be written without waiting.
@@ -687,6 +745,11 @@ DeferredCopies::Fault DeferredCopies::on_fault(std::uintptr_t address, std::size
             ++page_steps_[page];
             ++counters_.stepped;
             return Fault::Step;
+        }
+        if (auto& busy = page_busy_[page].times; beside && busy < kTouched) {
+            if (busy < kBusyPage) ++busy;
+            if (busy == kBusyPage) loosen(page);
+            if (!page_refs_[page]) return Fault::Retry;
         }
         resolve([&](const Pending& p) {
             const auto pages = guarded(p);
