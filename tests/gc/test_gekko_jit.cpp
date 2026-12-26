@@ -1961,7 +1961,9 @@ TEST_CASE("inline floating-point operations match the interpreter for every kind
         default: return single();
         }
     };
-    constexpr int kScalar[]{20, 21, 25, 28, 29, 30, 31}, kPair[]{12, 13, 14, 15, 20, 21, 25, 28, 29, 30, 31};
+    // fdiv, fsel (double only), fsub...; ps_sum0, ps_sum1, ps_muls0..., ps_div, ps_sel, ps_sub...
+    constexpr int kScalar[]{23, 18, 20, 21, 25, 28, 29, 30, 31},
+        kPair[]{10, 11, 12, 13, 14, 15, 18, 20, 21, 23, 25, 28, 29, 30, 31};
     Memory ram;
     GekkoJit jit(ram.mem1());
     Gekko cpu(ram), ref(ram);
@@ -1970,7 +1972,7 @@ TEST_CASE("inline floating-point operations match the interpreter for every kind
         const auto start = 0x3000u + 64u * static_cast<std::uint32_t>(round);
         cpu.set_pc(start);
         cpu.set_msr(Gekko::kMsrFp);
-        cpu.set_fpscr((pick(4) ? 4u : 0u) | (pick(12) ? 0u : static_cast<unsigned>(pick(4))) | static_cast<unsigned>(pick(32)) << 12);
+        cpu.set_fpscr((pick(4) ? 4u : 0u) | (pick(2) ? 0x82000000u : 0u) | (pick(12) ? 0u : static_cast<unsigned>(pick(4))) | static_cast<unsigned>(pick(32)) << 12);
         cpu.set_cr(static_cast<std::uint32_t>(rng()));
         for (int i = 0; i < 8; ++i)
             cpu.set_ps(i, std::bit_cast<double>(operand()), std::bit_cast<double>(operand()));
@@ -1978,12 +1980,13 @@ TEST_CASE("inline floating-point operations match the interpreter for every kind
         for (int i = 0; i < kOps; ++i) {
             const auto reg = [&](int shift) { return static_cast<std::uint32_t>(pick(8)) << shift; };
             std::uint32_t word = reg(21) | reg(16) | reg(11) | reg(6);
-            switch (pick(5)) {
+            switch (pick(6)) {
+            case 5: word = 63u << 26 | reg(21) | reg(11) | 12u << 1; break;  // frsp
             case 0: word = 63u << 26 | static_cast<std::uint32_t>(pick(8)) << 23 | reg(16) | reg(11) | (pick(2) ? 64u : 0u); break;
             case 1: word = 4u << 26 | static_cast<std::uint32_t>(pick(8)) << 23 | reg(16) | reg(11) | static_cast<std::uint32_t>(pick(4)) << 6; break;
-            case 2: word |= 63u << 26 | static_cast<std::uint32_t>(kScalar[pick(7)]) << 1; break;
-            case 3: word |= 59u << 26 | static_cast<std::uint32_t>(kScalar[pick(7)]) << 1; break;
-            default: word |= 4u << 26 | static_cast<std::uint32_t>(kPair[pick(11)]) << 1; break;
+            case 2: word |= 63u << 26 | static_cast<std::uint32_t>(kScalar[pick(9)]) << 1; break;
+            case 3: word |= 59u << 26 | static_cast<std::uint32_t>(kScalar[1 + pick(8)]) << 1; break;
+            default: word |= 4u << 26 | static_cast<std::uint32_t>(kPair[pick(15)]) << 1; break;
             }
             ram.write32(start + 4 * static_cast<std::uint32_t>(i), word);
         }

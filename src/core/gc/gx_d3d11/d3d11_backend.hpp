@@ -24,7 +24,8 @@ namespace ezy::gc::gx {
 //   pixel shader is generated from the DrawState's PixelShaderKey (hlsl_gen.hpp) and cached
 //   per key, with PixelConstants in constant buffer b0 and texture map i in t<i>/s<i>.
 //   With a `shader_cache` file (shader_cache.hpp) the ones compiled in earlier runs are created
-//   with the device, and new ones are added to it.
+//   with the device, and new ones are added to it. PixelShaders says what a draw does with a key
+//   that has no shader yet: compiling one takes some 25 ms, which the player sees as a pause.
 // - Draw: viewport (with its depth range), scissor, depth (enable, function, update), the
 //   textures the TEV stages sample (a sampling stage without a texture throws BackendError),
 //   and the BlendState: dual-source blending (the 8-bit TEV alpha is the second output) with
@@ -41,9 +42,14 @@ namespace ezy::gc::gx {
 //   640x528, the middle one of each group of pixels; copy_texture and show_copy give the larger
 //   size where the copy was made with it.
 // - Errors: any failed HRESULT throws BackendError with d3d11_error_message.
+enum class PixelShaders {
+    Own,         // it waits for the key's own shader
+    Background,  // it uses the general shader (hlsl_gen.hpp) until the key's own is compiled
+    General,     // always the general shader: for the tests
+};
 [[nodiscard]] std::unique_ptr<Backend> make_d3d11_backend(bool warp, bool anisotropic = false,
                                                          const std::filesystem::path& shader_cache = {},
-                                                         int scale = 1);
+                                                         int scale = 1, PixelShaders shaders = PixelShaders::Own);
 
 // The message of a failed Direct3D call `call` (an HRESULT `hr`): the call and the HRESULT in
 // hex; for DXGI_ERROR_DEVICE_REMOVED and DXGI_ERROR_DEVICE_RESET (a lost device), also the

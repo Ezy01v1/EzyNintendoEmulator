@@ -1141,13 +1141,38 @@ private:
             if (f.pair) a_.movupd(to, xmmword_ptr(guest_base(), reg(offset)));
             else a_.movsd(to, qword_ptr(guest_base(), reg(offset)));
         };
-        const bool fused = f.kind >= Kind::MulAdd;
+        if (f.kind == Kind::Select) {
+            load(xmm0, f.a);
+            load(xmm1, f.c);
+            load(xmm2, f.b);
+            a_.xorpd(xmm3, xmm3);
+            a_.cmppd(xmm3, xmm0, Imm(2));  // 0 <= a, false for a NaN
+            a_.andpd(xmm1, xmm3);
+            a_.andnpd(xmm3, xmm2);
+            a_.orpd(xmm1, xmm3);
+            if (f.pair) a_.movupd(xmmword_ptr(guest_base(), reg(f.d)), xmm1);
+            else a_.movsd(qword_ptr(guest_base(), reg(f.d)), xmm1);
+            return;
+        }
+        const bool fused = f.kind >= Kind::MulAdd, sum = f.kind == Kind::Sum0 || f.kind == Kind::Sum1;
         const auto slow = a_.new_label(), odd = a_.new_label(), good = a_.new_label(), done = a_.new_label();
         if (f.check_mode) {
             a_.test(byte_ptr(guest_base(), reg(f.mode)), Imm(3));
             a_.jnz(slow);
         }
-        load(xmm0, f.a);
+        if (sum) {
+            a_.movsd(xmm0, qword_ptr(guest_base(), reg(f.a)));
+            a_.addsd(xmm0, qword_ptr(guest_base(), reg(f.b) + 8));
+            if (f.kind == Kind::Sum0) {
+                a_.movhpd(xmm0, qword_ptr(guest_base(), reg(f.c) + 8));
+            } else {
+                a_.movsd(xmm1, qword_ptr(guest_base(), reg(f.c)));
+                a_.unpcklpd(xmm1, xmm0);
+                a_.movapd(xmm0, xmm1);
+            }
+        } else {
+            load(xmm0, f.kind == Kind::Round ? f.b : f.a);
+        }
         if (f.kind >= Kind::Mul) {
             const auto lane = reg(f.c) + (f.factor == Factor::Second ? 8 : 0);
             if (f.single) {
@@ -1163,15 +1188,17 @@ private:
                 a_.unpcklpd(xmm1, xmm1);
             }
         }
-        if (f.kind != Kind::Mul) load(xmm2, f.b);
+        if (f.kind != Kind::Mul && !sum) load(xmm2, f.b);
         if (f.pair) {
             a_.mov(rcx, Imm(reinterpret_cast<std::uintptr_t>(constants)));
             switch (f.kind) {
                 case Kind::Add: a_.addpd(xmm0, xmm2); break;
                 case Kind::Sub: a_.subpd(xmm0, xmm2); break;
+                case Kind::Div: a_.divpd(xmm0, xmm2); break;
                 case Kind::Mul: a_.mulpd(xmm0, xmm1); break;
                 case Kind::MulAdd: a_.vfmadd213pd(xmm0, xmm1, xmm2); break;
                 case Kind::MulSub: a_.vfmsub213pd(xmm0, xmm1, xmm2); break;
+                default: break;
             }
             if (fused) {
                 a_.movapd(xmm3, xmm0);
@@ -1197,9 +1224,11 @@ private:
             switch (f.kind) {
                 case Kind::Add: a_.addsd(xmm0, xmm2); break;
                 case Kind::Sub: a_.subsd(xmm0, xmm2); break;
+                case Kind::Div: a_.divsd(xmm0, xmm2); break;
                 case Kind::Mul: a_.mulsd(xmm0, xmm1); break;
                 case Kind::MulAdd: a_.vfmadd213sd(xmm0, xmm1, xmm2); break;
                 case Kind::MulSub: a_.vfmsub213sd(xmm0, xmm1, xmm2); break;
+                default: break;
             }
             a_.movq(rax, xmm0);
             if (fused && f.single) {
@@ -1219,11 +1248,35 @@ private:
                 a_.cvtss2sd(xmm0, xmm0);
             }
         }
+        if (f.kind == Kind::Round) {
+            constexpr std::uint32_t kXx = 0x02000000, kFr = 0x00040000, kFi = 0x00020000;
+            const auto exact = a_.new_label();
+            a_.mov(eax, dword_ptr(guest_base(), reg(f.mode)));
+            a_.and_(eax, Imm(static_cast<std::int32_t>(~(kFr | kFi))));
+            a_.ucomisd(xmm0, xmm2);
+            a_.je(exact);
+            a_.test(eax, Imm(kXx));
+            a_.jz(slow);
+            a_.or_(eax, Imm(kFi));
+            // Of the same sign: the larger pattern is the larger magnitude.
+            a_.movq(rcx, xmm0);
+            a_.movq(rdx, xmm2);
+            a_.cmp(rcx, rdx);
+            a_.jbe(exact);
+            a_.or_(eax, Imm(kFr));
+            a_.bind(exact);
+            a_.mov(dword_ptr(guest_base(), reg(f.mode)), eax);
+        }
         if (f.negate) {
             if (!f.pair) a_.mov(rcx, Imm(reinterpret_cast<std::uintptr_t>(constants)));
             a_.xorpd(xmm0, constant(3));
         }
-        a_.movq(xmm1, xmm0);
+        if (f.kind == Kind::Sum1) {
+            a_.movapd(xmm1, xmm0);
+            a_.psrldq(xmm1, Imm(8));
+        } else {
+            a_.movq(xmm1, xmm0);
+        }
         if (f.single && !f.pair) a_.unpcklpd(xmm0, xmm0);
         if (f.pair || f.single) a_.movupd(xmmword_ptr(guest_base(), reg(f.d)), xmm0);
         else a_.movsd(qword_ptr(guest_base(), reg(f.d)), xmm0);

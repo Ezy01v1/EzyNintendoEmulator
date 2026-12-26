@@ -139,7 +139,10 @@ public:
     // Execute a paired transfer, D-form or indexed, only when it cannot reach a device,
     // raise an exception or modify the native block's source instructions. The host has to
     // round as the guest does, as in native code.
-    static bool try_psq(Gekko& cpu, std::uint32_t word, std::uint8_t* ram,
+    // `ram` is what the usual BATs map from 0x80000000 on, checked at the block's entry. The
+    // caller has the address and, after an update form, stores it.
+    template <bool Store, bool One>
+    static bool try_psq(Gekko& cpu, std::uint32_t word, std::uint32_t ea, std::span<std::uint8_t> ram,
                         std::uint32_t code_page, std::uint8_t* locked_cache) noexcept;
     static std::uint8_t read8(Gekko& cpu, std::uint32_t ea) { return read<std::uint8_t, &Gekko::read8>(cpu, ea); }
     static std::uint16_t read16(Gekko& cpu, std::uint32_t ea) { return read<std::uint16_t, &Gekko::read16>(cpu, ea); }

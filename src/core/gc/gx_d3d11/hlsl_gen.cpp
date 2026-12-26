@@ -130,13 +130,8 @@ std::string alpha_compare(unsigned func, const char* ref) {
     return std::string("(prev.a") + kOps[func] + ref + ")";
 }
 
-}  // namespace
-
-std::string generate_pixel_shader(const PixelShaderKey& key) {
-    std::string o;
-    o.reserve(8192);
-    o += "// GX pixel shader: " + std::to_string(key.stages) + " TEV stages, " + std::to_string(key.texgens) +
-         " texgens\n";
+// What every pixel shader starts with: PixelConstants, the textures and the inputs and outputs.
+void write_declarations(std::string& o, bool logic_op) {
     o += R"(cbuffer PixelConstants : register(b0) {
     int4 colors[4];
     int4 kcolors[4];
@@ -169,8 +164,18 @@ struct PsIn {
 )";
     for (int i = 0; i < 8; ++i) o += "    float3 tex" + std::to_string(i) + " : TEXCOORD" + std::to_string(i) + ";\n";
     o += "};\n";
-    o += key.logic_op ? "struct PsOut { uint4 ocol0 : SV_Target0; };\n"
+    o += logic_op ? "struct PsOut { uint4 ocol0 : SV_Target0; };\n"
                       : "struct PsOut { float4 ocol0 : SV_Target0; float4 ocol1 : SV_Target1; };\n";
+}
+
+}  // namespace
+
+std::string generate_pixel_shader(const PixelShaderKey& key) {
+    std::string o;
+    o.reserve(8192);
+    o += "// GX pixel shader: " + std::to_string(key.stages) + " TEV stages, " + std::to_string(key.texgens) +
+         " texgens\n";
+    write_declarations(o, key.logic_op);
     if (key.alpha_test && key.early_z) o += "[earlydepthstencil]\n";
     o += R"(PsOut main(PsIn i) {
     PsOut o;
@@ -288,6 +293,229 @@ struct PsIn {
         o += key.rgba6 ? "    o.ocol0.rgb = float3(prev.rgb >> 2) / 63.0;\n" : "    o.ocol0.rgb = float3(prev.rgb) / 255.0;\n";
         o += key.dst_alpha ? "    o.ocol0.a = float(alpha_refs.w >> 2) / 63.0;\n" : "    o.ocol0.a = float(prev.a >> 2) / 63.0;\n";
         o += "    o.ocol1 = float4(0.0, 0.0, 0.0, float(prev.a) / 255.0);\n";
+    }
+    o += "    return o;\n}\n";
+    return o;
+}
+
+GeneralConstants general_constants(const PixelShaderKey& key, const PixelConstants& constants) {
+    GeneralConstants k;
+    const unsigned texgens = key.texgens < 8 ? key.texgens : 8u, stages = key.stages < 16 ? key.stages : 16u;
+    const auto coordinate = [&](unsigned c) { return static_cast<int>(c < texgens ? c : 0u); };
+    const auto swap = [](const std::array<std::uint8_t, 4>& s) {
+        return static_cast<int>((s[0] & 3u) | (s[1] & 3u) << 2 | (s[2] & 3u) << 4 | (s[3] & 3u) << 6);
+    };
+    const auto konst = [&](unsigned sel, std::size_t channel, bool alpha) {
+        constexpr std::array<int, 8> kFractionValues{255, 223, 191, 159, 128, 96, 64, 32};
+        if (sel < 8) return kFractionValues[sel];
+        if (sel < 12 || (alpha && sel < 16)) return 0;
+        if (sel < 16) return constants.konst[sel - 12][channel];
+        return constants.konst[sel % 4][(sel - 16) / 4];
+    };
+    k.general = {stages, texgens, key.fog, texgens != 0 ? 1u : 0u};
+    k.alpha = {key.alpha_comp0 & 7u, key.alpha_comp1 & 7u, key.alpha_logic & 3u, key.alpha_test ? 1u : 0u};
+    k.flags[0] = (key.rgba6 ? 1u : 0u) | (key.dither ? 2u : 0u) | (key.dst_alpha ? 4u : 0u) |
+                 (key.fog_orthographic ? 8u : 0u) | (key.fog_range ? 16u : 0u);
+    for (unsigned n = 0; n < stages; ++n) {
+        const TevStageKey& s = key.stage[n];
+        auto& out = k.stage[n];
+        const std::uint32_t cc = s.color, ac = s.alpha;
+        for (unsigned arg = 0; arg < 4; ++arg) out.inputs[arg] = (cc >> (12 - 4 * arg) & 15) | (ac >> (13 - 3 * arg) & 7) << 16;
+        const bool samples = s.texture && texgens != 0;
+        out.what = {s.ras, samples ? s.texmap & 7u : 8u, static_cast<std::uint32_t>(coordinate(s.texcoord)),
+                    (cc >> 22 & 3) | (ac >> 22 & 3) << 2};
+        out.swaps[0] = swap(s.ras_swap) | swap(s.tex_swap) << 8;
+        for (std::size_t c = 0; c < 4; ++c) {
+            const std::uint32_t combiner = c < 3 ? cc : ac;
+            const unsigned bias = combiner >> 16 & 3, scale = combiner >> 20 & 3;
+            const bool subtract = (combiner >> 18 & 1) != 0, clamped = (combiner >> 19 & 1) != 0;
+            out.konst[c] = c < 3 ? konst(s.konst_color & 31u, c, false) : konst(s.konst_alpha & 31u, 3, true);
+            out.offset[c] = bias == 1 ? 128 : bias == 2 ? -128 : 0;
+            out.left[c] = scale == 3 ? 0 : static_cast<int>(scale);
+            out.round[c] = scale == 3 ? 0 : subtract ? 127 : 128;
+            out.negate[c] = subtract ? -1 : 0;
+            out.right[c] = scale == 3 ? 1 : 0;
+            out.low[c] = clamped ? 0 : -1024;
+            out.high[c] = clamped ? 255 : 1023;
+            if (c < 2) continue;
+            out.compare[c - 2] = bias == 3 ? 1 : 0;
+            out.compare[c] = static_cast<int>(scale | (subtract ? 8u : 0u));
+        }
+        // indirect_stage()'s cases.
+        const std::uint32_t cmd = s.indirect;
+        const unsigned bt = cmd & 3, fmt = cmd >> 2 & 3, bias = cmd >> 4 & 7, bs = cmd >> 7 & 3;
+        const unsigned index = cmd >> 9 & 3, id = cmd >> 11 & 3;
+        const auto mask = [](unsigned w) { return w == 0 ? -1 : w >= 6 ? 0 : ((256 >> (w - 1)) << 7) - 1; };
+        const bool offsets = bt < key.ind_stages && index != 0 && id != 3, bumps = bt < key.ind_stages && bs != 0;
+        out.indirect = {8, 0, mask(cmd >> 13 & 7), mask(cmd >> 16 & 7)};
+        // The coordinate matters if this stage reads its texture there or the next one adds to it.
+        const bool adds = (cmd >> 20 & 1) != 0, added_to = n + 1 < stages && (key.stage[n + 1].indirect >> 20 & 1) != 0;
+        out.bump = {3, 0, 0, (adds ? 1 : 0) | (samples || adds || added_to || offsets || bumps ? 2 : 0)};
+        if (!offsets && !bumps) continue;
+        out.indirect[0] = key.indirect[bt].texmap & 7;
+        out.indirect[1] = coordinate(key.indirect[bt].texcoord);
+        const auto& scales = constants.ind_scale[bt / 2];
+        out.shift = {0, 0, scales[bt % 2 * 2], scales[bt % 2 * 2 + 1]};
+        constexpr std::array<int, 4> kBump{0, 5, 4, 3}, kFormat{0, 3, 4, 5};
+        if (bumps) out.bump[0] = static_cast<int>(bs - 1), out.bump[1] = kBump[fmt];
+        if (!offsets) continue;
+        out.bump[2] = kFormat[fmt];
+        out.matrix[0] = id == 0 ? static_cast<int>(2 * index - 1) : id == 1 ? 8 : 9;
+        for (unsigned f = 0; f < 3; ++f) out.matrix[1 + f] = (bias >> f & 1) == 0 ? 0 : fmt == 0 ? -128 : 1;
+        out.shift[0] = constants.ind_matrix[2 * (index - 1)][3];
+    }
+    return k;
+}
+
+std::string generate_general_shader(GeneralVariant variant) {
+    std::string o = "// GX pixel shader for any key\n";
+    write_declarations(o, variant.logic_op);
+    o += R"(struct Stage {
+    uint4 inputs, what;
+    int4 swaps, konst, offset, left, round, negate, right, low, high, compare, indirect, bump, matrix_, shift;
+};
+cbuffer GeneralConstants : register(b1) {
+    uint4 general;
+    uint4 alpha_test;
+    uint4 flags;
+    Stage stages[16];
+};
+int4 sample_map(uint m, int2 uv) {
+    int4 t = int4(0, 0, 0, 0);
+    [branch] switch (m) {
+)";
+    for (int i = 0; i < 8; ++i) {
+        const std::string m = std::to_string(i);
+        o += "        case " + m + ": t = sample_texture(tex" + m + ", samp" + m + ", " + m + ", uv); break;\n";
+    }
+    o += R"(    }
+    return t;
+}
+int2 fixpoint(PsIn i, uint c) {
+    float3 stq = float3(0, 0, 0);
+    if (c >= general.y) return int2(0, 0);
+    [branch] switch (c) {
+)";
+    for (int i = 0; i < 8; ++i) o += "        case " + std::to_string(i) + ": stq = i.tex" + std::to_string(i) + "; break;\n";
+    o += R"(    }
+    return int2((stq.z == 0.0 ? stq.xy : stq.xy / stq.z) * float2(texdims[c].zw * 128));
+}
+int channel(int4 v, uint c) { return (c & 2) != 0 ? ((c & 1) != 0 ? v.a : v.b) : ((c & 1) != 0 ? v.g : v.r); }
+int4 swapped(int4 v, uint s) { return int4(channel(v, s), channel(v, s >> 2), channel(v, s >> 4), channel(v, s >> 6)); }
+struct Registers { int4 prev, c0, c1, c2, tex, ras, konst; };
+int4 combiner_input(uint arg, Registers r) {
+    uint c = arg & 15, a = arg >> 16;
+    int4 low = (c & 4) != 0 ? ((c & 2) != 0 ? r.c2 : r.c1) : ((c & 2) != 0 ? r.c0 : r.prev);
+    int4 high = (c & 4) != 0 ? ((c & 1) != 0 ? ((c & 2) != 0 ? int4(0, 0, 0, 0) : int4(128, 128, 128, 128))
+                                             : ((c & 2) != 0 ? r.konst : int4(255, 255, 255, 255)))
+                             : ((c & 2) != 0 ? r.ras : r.tex);
+    int4 v = (c & 8) != 0 ? high : low;
+    int3 color = (c & 1) != 0 && c < 12 ? v.aaa : v.rgb;
+    int alpha = (a & 4) != 0 ? ((a & 2) != 0 ? ((a & 1) != 0 ? 0 : r.konst.a) : ((a & 1) != 0 ? r.ras.a : r.tex.a))
+                             : ((a & 2) != 0 ? ((a & 1) != 0 ? r.c2.a : r.c1.a) : ((a & 1) != 0 ? r.c0.a : r.prev.a));
+    return int4(color, alpha);
+}
+// A compare stage's four results; `mode` as its GX scale, 8 for ==.
+int4 compared(int4 a, int4 b, int4 c, int4 d, uint mode) {
+    bool eq = (mode & 8) != 0;
+    if ((mode & 3) == 3) return d + ((eq ? a == b : a > b) ? c : int4(0, 0, 0, 0));
+    int3 weights = int3(1, (mode & 3) != 0 ? 256 : 0, (mode & 3) == 2 ? 65536 : 0);
+    int left = idot(a.rgb, weights), right = idot(b.rgb, weights);
+    return d + ((eq ? left == right : left > right) ? c : int4(0, 0, 0, 0));
+}
+bool passes(int alpha, uint func, int ref) {
+    return ((func & 1) != 0 && alpha < ref) || ((func & 2) != 0 && alpha == ref) || ((func & 4) != 0 && alpha > ref);
+}
+)";
+    if (variant.early_z) o += "[earlydepthstencil]\n";
+    o += R"(PsOut main(PsIn i) {
+    PsOut o;
+    Registers r;
+    r.prev = colors[0], r.c0 = colors[1], r.c1 = colors[2], r.c2 = colors[3];
+    r.tex = r.ras = r.konst = int4(0, 0, 0, 0);
+    int4 ras0 = int4(round(i.col0 * 255.0)), ras1 = int4(round(i.col1 * 255.0)), result = int4(0, 0, 0, 0);
+    int2 tevcoord = int2(0, 0);
+    int alphabump = 0;
+    [loop] for (uint n = 0; n < general.x; ++n) {
+        Stage s = stages[n];
+        [branch] if ((s.bump.w & 2) != 0) {
+            int2 uv = fixpoint(i, s.what.z), offset = int2(0, 0);
+            [branch] if (s.indirect.x < 8) {
+                int3 texel = sample_map(s.indirect.x, fixpoint(i, s.indirect.y) >> s.shift.zw).abg;
+                if (s.bump.x < 3) alphabump = (channel(int4(texel, 0), s.bump.x) << s.bump.y) & 248;
+                int3 crd = (texel >> s.bump.z) + s.matrix_.yzw;
+                [branch] if (s.matrix_.x >= 8) {
+                    offset = (uv * (s.matrix_.x == 8 ? crd.x : crd.y)) >> 8;
+                } else if (s.matrix_.x != 0) {
+                    offset = int2(idot(ind_matrix[s.matrix_.x - 1].xyz, crd), idot(ind_matrix[s.matrix_.x].xyz, crd)) >> 3;
+                }
+                offset = s.shift.x >= 0 ? offset >> s.shift.x : offset << -s.shift.x;
+            }
+            int2 moved = (uv & s.indirect.zw) + offset;
+            tevcoord = (((s.bump.w & 1) != 0 ? tevcoord + moved : moved) << 8) >> 8;
+        }
+        int4 raster = s.what.x == 0 ? ras0 : s.what.x == 1 ? ras1 : s.what.x == 5 ? alphabump.xxxx
+                    : s.what.x == 6 ? (alphabump | (alphabump >> 5)).xxxx : int4(0, 0, 0, 0);
+        r.ras = swapped(raster, s.swaps.x);
+        r.konst = s.konst;
+        r.tex = general.w != 0 ? int4(255, 255, 255, 255) : int4(0, 0, 0, 0);
+        [branch] if (s.what.y < 8) r.tex = swapped(sample_map(s.what.y, tevcoord), s.swaps.x >> 8);
+
+        int4 a = combiner_input(s.inputs.x, r) & 255, b = combiner_input(s.inputs.y, r) & 255;
+        int4 c = combiner_input(s.inputs.z, r) & 255, d = combiner_input(s.inputs.w, r);
+        int4 lerped = ((((a << 8) + (b - a) * (c + (c >> 7))) << s.left) + s.round) >> 8;
+        result = (((d + s.offset) << s.left) + ((lerped ^ s.negate) - s.negate)) >> s.right;
+        [branch] if ((s.compare.x | s.compare.y) != 0) {
+            if (s.compare.x != 0) result.rgb = compared(a, b, c, d, s.compare.z).rgb;
+            if (s.compare.y != 0) result.a = compared(a, b, c, d, s.compare.w).a;
+        }
+        result = clamp(result, s.low, s.high);
+        uint color_to = s.what.w & 3, alpha_to = s.what.w >> 2;
+        r.prev = int4(color_to == 0 ? result.rgb : r.prev.rgb, alpha_to == 0 ? result.a : r.prev.a);
+        r.c0 = int4(color_to == 1 ? result.rgb : r.c0.rgb, alpha_to == 1 ? result.a : r.c0.a);
+        r.c1 = int4(color_to == 2 ? result.rgb : r.c1.rgb, alpha_to == 2 ? result.a : r.c1.a);
+        r.c2 = int4(color_to == 3 ? result.rgb : r.c2.rgb, alpha_to == 3 ? result.a : r.c2.a);
+    }
+    int4 prev = result & 255;  // the last stage's, wherever it went
+
+    if (alpha_test.w != 0) {
+        bool first = passes(prev.a, alpha_test.x, alpha_refs.x), second = passes(prev.a, alpha_test.y, alpha_refs.y);
+        uint logic = alpha_test.z;
+        if (!(logic == 0 ? first && second : logic == 1 ? first || second : logic == 2 ? first != second : first == second))
+            discard;
+    }
+    if (prev.a == 1) prev.a = 0;
+    bool rgba6 = (flags.x & 1) != 0;
+    if ((flags.x & 3) == 3) {
+        int2 dither = int2(i.pos.xy) & 1;
+        prev.rgb = (prev.rgb - (prev.rgb >> 6)) + (dither.x ^ dither.y) * 2 + dither.y;
+    }
+    if (general.z != 0) {
+        int zCoord = clamp(int(round(i.pos.z * 16777215.0)), 0, 16777215);
+        float ze = (flags.x & 8) != 0 ? fog_f.x * float(zCoord) / 16777216.0
+                                      : (fog_f.x * 16777216.0) / float(fog_i.y - (zCoord >> fog_i.w));
+        if ((flags.x & 16) != 0) {
+            float column = min(abs(i.pos.x * fog_f.w - fog_range[2].w) / 32.0, 9.999);
+            uint near_column = uint(column), far_column = near_column + 1;
+            ze *= lerp(fog_range[near_column >> 2][near_column & 3], fog_range[far_column >> 2][far_column & 3],
+                       frac(column));
+        }
+        float fog = clamp(ze - fog_f.y, 0.0, 1.0);
+        if (general.z == 4) fog = 1.0 - exp2(-8.0 * fog);
+        else if (general.z == 5) fog = 1.0 - exp2(-8.0 * fog * fog);
+        else if (general.z == 6) fog = exp2(-8.0 * (1.0 - fog));
+        else if (general.z == 7) fog = exp2(-8.0 * (1.0 - fog) * (1.0 - fog));
+        int ifog = int(round(fog * 256.0));
+        prev.rgb = (prev.rgb * (256 - ifog) + fog_color.rgb * ifog) >> 8;
+    }
+)";
+    if (variant.logic_op) {
+        o += "    o.ocol0 = uint4(rgba6 ? prev & 0xFC : prev);\n";
+    } else {
+        o += R"(    o.ocol0.rgb = rgba6 ? float3(prev.rgb >> 2) / 63.0 : float3(prev.rgb) / 255.0;
+    o.ocol0.a = float((flags.x & 4) != 0 ? alpha_refs.w >> 2 : prev.a >> 2) / 63.0;
+    o.ocol1 = float4(0.0, 0.0, 0.0, float(prev.a) / 255.0);
+)";
     }
     o += "    return o;\n}\n";
     return o;

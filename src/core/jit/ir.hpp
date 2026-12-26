@@ -30,13 +30,19 @@ inline constexpr ExitId kNoExit = ~0U;
 using Helper = std::uint64_t (*)(Context*, std::uint64_t, std::uint64_t, std::uint64_t) noexcept;
 
 // PowerPC arithmetic on guest registers, two doubles each, at these guest offsets: d = a + b,
-// a - b, a * c, a * c + b or a * c - b. Handled inline only while the rounding mode, the low
+// a - b, a / b, a * c, a * c + b or a * c - b. Handled inline only while the rounding mode, the low
 // two bits of the byte at guest offset `mode`, is 0 (to nearest; known without check_mode) and every
 // lane is an exact case: the result a zero or in the normal range of its format, `c` of a
 // single operation already a 24-bit value, a fused result not halfway between two singles.
 // Anything else calls `slow` (nullptr: never inline) with the two arguments, before d changes.
+// The others, never negated:
+// - Sum0, Sum1 (pair, single): the first lane of a plus the second of b in lane 0 or 1 of d, with
+//   the other lane from c. The note gets the sum.
+// - Round (not pair, single): b, with FPSCR[FI], [FR] and [XX] in the word at `mode`; `slow` if it
+//   has to set XX.
+// - Select: in each lane c if a >= 0, else b. No note; without `pair` the second lane stays.
 struct FloatOp {
-    enum class Kind : std::uint8_t { Add, Sub, Mul, MulAdd, MulSub };
+    enum class Kind : std::uint8_t { Add, Sub, Div, Sum0, Sum1, Round, Select, Mul, MulAdd, MulSub };
     enum class Factor : std::uint8_t { Same, First, Second };  // the lane of c each lane uses
     Kind kind{};
     Factor factor{};

@@ -140,6 +140,29 @@ TEST_CASE("DI Read DMAs the disc bytes to MEM1 and raises TCINT after its delay"
     CHECK_THROWS_AS(di.read32(0x28), BusError);
 }
 
+TEST_CASE("a disc read under way is finished by whoever needs the disc next") {
+    DiRig rig("di_overlap");
+    std::vector<std::uint8_t> first(0x400), second(0x400), all(0x800);
+    REQUIRE(rig.disc->read(0, all));
+    CHECK_FALSE(rig.disc->end_read());  // none was begun
+    CHECK_FALSE(rig.disc->begin_read(rig.disc->size() - 1, first));
+    CHECK_FALSE(rig.disc->end_read());
+    for (int i = 0; i < 200; ++i) {
+        std::ranges::fill(first, std::uint8_t{0xEE});
+        REQUIRE(rig.disc->begin_read(0, first));
+        REQUIRE(rig.disc->read(0x400, second));
+        REQUIRE(rig.disc->end_read());
+        CHECK(std::equal(first.begin(), first.end(), all.begin()));
+        CHECK(std::equal(second.begin(), second.end(), all.begin() + 0x400));
+    }
+    // The machine may go with a command running.
+    rig.di->write32(kDimar, 0x00100000);
+    rig.di->write32(kDilength, 0x400);
+    rig.command(0xA8000000, 0, 0x400, 3);
+    rig.di.reset();
+    CHECK_FALSE(rig.disc->end_read());
+}
+
 TEST_CASE("DI rejects a DMA outside MEM1 with an error") {
     DiRig rig("di_bounds");
     auto& di = *rig.di;

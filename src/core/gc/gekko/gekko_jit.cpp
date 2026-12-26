@@ -112,9 +112,12 @@ std::uint64_t leading_zeros(jit::Context*, std::uint64_t value, std::uint64_t, s
     return static_cast<unsigned>(std::countl_zero(static_cast<std::uint32_t>(value)));
 }
 
-std::uint64_t quantized_transfer(jit::Context* ctx, std::uint64_t word, std::uint64_t page, std::uint64_t) noexcept {
-    return !GekkoOps::try_psq(*static_cast<Gekko*>(ctx->user), static_cast<std::uint32_t>(word),
-                              ctx->ram, static_cast<std::uint32_t>(page), ctx->scratchpad);
+// The instruction in the low half, how much of the RAM the block may reach directly in the high one.
+template <bool Store, bool One>
+std::uint64_t quantized_transfer(jit::Context* ctx, std::uint64_t what, std::uint64_t page, std::uint64_t ea) noexcept {
+    return !GekkoOps::try_psq<Store, One>(*static_cast<Gekko*>(ctx->user), static_cast<std::uint32_t>(what),
+                                          static_cast<std::uint32_t>(ea), {ctx->ram, static_cast<std::size_t>(what >> 32)},
+                                          static_cast<std::uint32_t>(page), ctx->scratchpad);
 }
 
 // Context::far_ram, at an offset from 0x80000000: what the pages or another BAT map.
@@ -220,7 +223,10 @@ public:
             if (xo10(word) == 1014) return zero(word, offset, true);
             if (const auto form = xo10(word) & 63; form == 6 || form == 7 || form == 38 || form == 39) {  // psq_lx, psq_stx
                 requirements_ |= kNeedsRam | kNeedsFp;
-                quantized(word, offset, form >= 38);
+                const bool update = form >= 38;
+                const auto index = gpr(rb(word));
+                quantized(word, offset, ra(word) == 0 && !update ? index : ir_.binary(Op::Add, gpr(ra(word)), index), update,
+                          (form & 1) != 0, (word >> 10 & 1) != 0);
                 return true;
             }
             [[fallthrough]];
@@ -419,7 +425,7 @@ private:
             store(offsetof(GekkoState, cr), ir_.binary(Op::Or, kept, ir_.binary(Op::Shl, order, imm(shift))));
             return true;
         }
-        if (!rc(word) && inline_float(f, a)) {
+        if (!rc(word) && (a != 12 || pair || xo == 12) && inline_float(f, a)) {
             f.check_mode = false;  // execute() has the host round in the guest's mode
             ir_.float_math(f);
             return true;
@@ -437,8 +443,15 @@ private:
         if (f.pair && xo >= 12 && xo <= 15) {
             f.kind = xo < 14 ? Kind::Mul : Kind::MulAdd;
             f.factor = xo & 1 ? Factor::Second : Factor::First;
+        } else if (f.pair && (xo == 10 || xo == 11)) {
+            f.kind = xo == 10 ? Kind::Sum0 : Kind::Sum1;
+        } else if (xo == 12) {  // frsp, among the scalars
+            f.kind = Kind::Round;
+            f.single = true;
         } else {
             switch (xo) {
+            case 18: f.kind = Kind::Div; break;
+            case 23: f.kind = Kind::Select; break;
             case 20: f.kind = Kind::Sub; break;
             case 21: f.kind = Kind::Add; break;
             case 25: f.kind = Kind::Mul; break;
@@ -490,11 +503,14 @@ private:
     }
 
     // A paired transfer in the format its GQR has when it runs.
-    void quantized(std::uint32_t word, std::uint32_t offset, bool update) {
+    void quantized(std::uint32_t word, std::uint32_t offset, Value ea, bool update, bool is_store, bool one) {
         flush_gprs();
-        const auto failed = ir_.call(quantized_transfer, wide(word), wide(code_page_), wide(0));
+        const auto helper = is_store ? (one ? quantized_transfer<true, true> : quantized_transfer<true, false>)
+                                     : (one ? quantized_transfer<false, true> : quantized_transfer<false, false>);
+        const auto failed = ir_.call(helper, wide(std::uint64_t{ram_size_} << 32 | word), wide(code_page_),
+                                     ir_.convert(Op::Zext32, Type::I64, ea));
         ir_.exit_if(ir_.convert(Op::Trunc, Type::I32, failed), add_exit(offset, pc_delta(offset)));
-        if (update) gprs_[static_cast<std::size_t>(ra(word))] = {};
+        if (update) store_gpr(ra(word), ea);
     }
 
     // `raw`: a stfiwx, an indexed stfs of the register's low word as it is.
@@ -519,7 +535,8 @@ private:
             // Keep the common GQR0 float path inline. Other registers often
             // select integer formats and can change between visits.
             if (index != 0) {
-                quantized(word, offset, update);
+                const auto distance = static_cast<std::uint32_t>(static_cast<std::int32_t>(word << 20) >> 20);
+                quantized(word, offset, ir_.add_offset(gpr(ra(word)), distance), update, is_store, (word & 0x8000) != 0);
                 return true;
             }
             requirements_ |= 1u << (is_store ? 16 : 8);

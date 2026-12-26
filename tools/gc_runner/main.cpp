@@ -19,11 +19,16 @@
 //   --sample out.csv [--sample-from N]: where every thread is, each millisecond from field N on
 //       (tools/common/sampler.hpp). --speed-every N: the fields per second of each N fields.
 //   --shader-cache file: as ezyemu's, so that a second run does not compile them again.
+//   --field-log out.csv: the milliseconds each field took and what was made for the first time in it
+//       (shaders, translated blocks, textures), and the waits for the disc, to find short pauses that an average hides.
+//   --background-shaders: as ezyemu, draw with the general pixel shader while a new one is compiled.
+//   --general-shaders: always draw with it.
 //   --show: have each picture made for a window, as ezyemu does, without one.
 //   --cpu-jit: run supported blocks through the experimental Gekko JIT.
 //   --gc-async-copies: keep EFB copies on the GPU until something reads them (experimental).
 //   --gc-idle-skip: skip validated polling loops (experimental).
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -41,6 +46,7 @@
 
 #include "../common/sampler.hpp"
 #include "gc/card_file.hpp"
+#include "gc/disc.hpp"
 #include "gc/dsp.hpp"
 #include "gc/gamecube.hpp"
 #include "gc/gekko/gekko_jit.hpp"
@@ -205,7 +211,8 @@ int usage() {
     std::cerr << "Usage: ezy_gc_runner <disc.iso|.gcm> --fields N [--stats-every N]\n"
               << "       [--screenshot out.bmp [--screenshot-every N [--screenshot-from N]]]\n"
               << "       [--profile out.csv [--profile-from N]] [--gx-profile-from N]\n"
-              << "       [--sample out.csv [--sample-from N]] [--speed-every N] [--shader-cache file] [--show]\n"
+              << "       [--sample out.csv [--sample-from N]] [--speed-every N] [--shader-cache file] [--show] [--field-log out.csv]\n"
+              << "       [--background-shaders | --general-shaders]\n"
               << "       [--trace N] [--dump-end] [--gx-warp] [--cpu-jit] [--gc-idle-skip] [--gc-dual-core] [--gc-async-copies] [--gc-anisotropic] [--gc-scale 1-4]\n"
               << "       [--wav out.wav] [--card card.raw] [--tolerant] [--press field:button[+button...][:fields]]...\n"
               << "       buttons: a b x y z l r start up down left right, su sd sl sr (the stick), cu cd cl cr\n";
@@ -218,10 +225,11 @@ int main(int argc, char* argv[]) {
     if (argc < 2) return usage();
     int fields = 600, trace = 64, stats_every = 60, screenshot_every = 0, screenshot_from = 0;
     int profile_from = 0, gx_profile_from = 0, sample_from = 1, speed_every = 0;
-    std::string screenshot, profile_path, sample_path, shader_cache, wav, card;
+    std::string screenshot, profile_path, sample_path, shader_cache, wav, card, field_log_path;
     std::vector<Press> presses;
     bool tolerant = false, show = false;
     int scale = 1;
+    auto shaders = ezy::gc::gx::PixelShaders::Own;
     bool dump_end = false, gx_warp = false, cpu_jit = false, idle_skip = false, threaded_gx = false, anisotropic = false;
     bool async_copies = false;
     for (int i = 2; i < argc; ++i) {
@@ -266,6 +274,12 @@ int main(int argc, char* argv[]) {
             if (!parse_int(argv[++i], screenshot_every) || screenshot_every <= 0) return usage();
         } else if (arg == "--screenshot-from" && i + 1 < argc) {
             if (!parse_int(argv[++i], screenshot_from) || screenshot_from <= 0) return usage();
+        } else if (arg == "--field-log" && i + 1 < argc) {
+            field_log_path = argv[++i];
+        } else if (arg == "--background-shaders") {
+            shaders = ezy::gc::gx::PixelShaders::Background;
+        } else if (arg == "--general-shaders") {
+            shaders = ezy::gc::gx::PixelShaders::General;
         } else if (arg == "--show") {
             show = true;
         } else if (arg == "--tolerant") {
@@ -292,7 +306,7 @@ int main(int argc, char* argv[]) {
 
     std::unique_ptr<ezy::gc::gx::Backend> backend;
     try {
-        backend = ezy::gc::gx::make_d3d11_backend(gx_warp, anisotropic, shader_cache, scale);
+        backend = ezy::gc::gx::make_d3d11_backend(gx_warp, anisotropic, shader_cache, scale, shaders);
     } catch (const std::exception& e) {
         std::cerr << "The GX device could not be created: " << e.what() << '\n';
         return 1;
@@ -345,14 +359,46 @@ int main(int argc, char* argv[]) {
     std::function<void(int)> on_field;
     bool periodic_capture_failed = false;
     auto& timings = gc->backend().profile;
-    timings.enabled = gx_profile_from == 1;
+    timings.enabled = gx_profile_from == 1 || !field_log_path.empty();
     ezy::Sampler sampler;
     bool sampler_failed = false;
     auto speed_since = std::chrono::steady_clock::now();
-    if (screenshot_every > 0 || gx_profile_from > 1 || !presses.empty() || !sample_path.empty() || speed_every > 0 || show) {
+    // The drawing thread may still add to its totals: a field can show work of the one before.
+    using FieldTotals = std::array<std::uint64_t, 12>;
+    const auto field_totals = [&]() -> FieldTotals {
+        const auto* jit = gc->cpu_jit();
+        return {timings.shader.calls, timings.shader.ns, timings.shader_compile.calls, timings.shader_compile.ns,
+                jit ? jit->compiled() : 0, jit ? jit->compile_ns() : 0, timings.new_texture.calls, timings.new_texture.ns,
+                gc->stats().di_reads, gc->disc().waited_ns(), timings.drain.ns, timings.copy_map.ns};
+    };
+    std::ofstream field_log;
+    FieldTotals field_before{};
+    auto field_since = speed_since;
+    if (!field_log_path.empty()) {
+        field_log.open(field_log_path);
+        field_log << "field,ms,shaders,shader_ms,compiled,compile_ms,blocks,jit_ms,textures,texture_ms,disc_reads,disc_wait_ms,drain_ms,copy_ms\n";
+        if (!field_log) {
+            std::cerr << "Could not write " << field_log_path << '\n';
+            return 1;
+        }
+    }
+    if (screenshot_every > 0 || gx_profile_from > 1 || !presses.empty() || !sample_path.empty() || speed_every > 0 || show ||
+        field_log.is_open()) {
         on_field = [&](int field) {
             if (!sample_path.empty() && field == sample_from) sampler_failed = !sampler.start(true);
             if (show) (void)gc->coming_xfb();
+            if (field_log.is_open()) {
+                const auto now = std::chrono::steady_clock::now();
+                const auto totals = field_totals();
+                field_log << field << ',' << std::chrono::duration<double, std::milli>(now - field_since).count();
+                for (std::size_t i = 0; i < 10; i += 2)
+                    field_log << ',' << totals[i] - field_before[i] << ',' << static_cast<double>(totals[i + 1] - field_before[i + 1]) / 1e6;
+                for (std::size_t i = 10; i < totals.size(); ++i)
+                    field_log << ',' << static_cast<double>(totals[i] - field_before[i]) / 1e6;
+                field_log << '\n';
+                field_before = totals;
+                field_since = now;
+            }
             if (speed_every > 0 && field % speed_every == 0) {
                 const auto now = std::chrono::steady_clock::now();
                 std::cout << "Speed to field " << field << ": "

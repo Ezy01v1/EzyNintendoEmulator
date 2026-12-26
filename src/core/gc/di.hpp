@@ -48,7 +48,8 @@ class Scheduler;
 // Anything else (another command, a subcommand, a DMA write, a read without DMA) throws
 // BusError naming the command at TSTART, so the PC that issued it is known. So does a DMA
 // whose MEM1 range (DIMAR + DILENGTH) passes the end of MEM1, or a read past the disc's
-// end: nothing is copied and nothing is scheduled.
+// end: nothing is copied and nothing is scheduled. The image is read on the disc's own thread
+// while the command runs; if that fails, the command throws as it finishes.
 class Di final : public MmioHandler {
 public:
     void set_mem1_writes(Mem1Writes writes) { writes_ = writes; }
@@ -60,6 +61,9 @@ public:
 
     // `mem1` is MEM1 in guest order (Memory::mem1()); raises Pi::kDi on `pi`.
     Di(Scheduler& scheduler, Pi& pi, std::span<std::uint8_t> mem1, Disc& disc);
+    ~Di() override;
+    Di(const Di&) = delete;
+    Di& operator=(const Di&) = delete;
 
     // Handles EventType::DiTransfer: the command in flight finishes.
     void on_event();
@@ -89,6 +93,7 @@ private:
     std::array<std::uint32_t, 3> cmd_{};
     std::vector<std::uint8_t> pending_;  // the DMA data of the command in flight
     std::uint32_t dma_address_ = 0;      // where it lands (DIMAR at TSTART, range-checked)
+    bool reading_ = false;               // the disc is still filling pending_
     std::uint64_t reads_ = 0;
 };
 

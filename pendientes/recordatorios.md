@@ -2172,10 +2172,44 @@ Comprobado: Release 255/255, Debug 13/13. Mismas imágenes y velocidad igual o m
 Melee, Sunshine y Luigi's Mansion. Twilight Princess y Dave Mirra solo llegaron a sus menús.
 
 **Pendiente**
-- [ ] Que el usuario lo juegue con su mando en la ventana: solo se midió un barrio y sin ventana.
+- [x] Que el usuario lo juegue con su mando: se ve bien, pero con pausas cortas y lentitud al pelear y
+      al columpiarse (ver la sección siguiente).
 - [ ] Si algo baja del 100 %, lo siguiente es el código nativo del Gekko (la mitad del tiempo) y las
       lecturas del CP, que aún salen al intérprete.
 - Para repetirlo: el guion está en `build/sm2` (`run.sh`, `move.txt`; no está en Git).
+
+### 2026-12-25 (noche) — Pausas y lentitud en Spider-Man 2 (rama `perf/spider-man-2-stutter`)
+
+El usuario jugó 14 minutos. Los promedios de 300 campos escondían las pausas: `ezy_gc_runner
+--field-log x.csv` escribe ahora qué pasó en cada campo.
+
+**Causas y arreglos**
+- **Efectos nuevos (la principal):** compilar cada shader paraba el dibujo unos 25 ms, a veces tres
+  seguidos (96 ms). Ahora uno general (`generate_general_shader`) dibuja cualquiera al momento, con
+  los mismos píxeles, mientras el suyo se compila en otro hilo (`ShaderCompiler`). El general cuesta
+  6-10 veces más a la gráfica: la primera versión, con tablas por píxel, costaba 70 y no servía. La
+  primera vez que se abre un juego se espera cerca de 1 s a que se compile.
+- **Disco:** `Di` leía la imagen en el hilo de la CPU. E: es un disco duro mecánico: 7 ms por lectura y
+  hasta 23. Ahora lee un hilo aparte y `Disc::warm()` pasa el juego a la memoria de Windows sin estorbar.
+  Para medir en frío hay que vaciarla antes (abrir el archivo con FILE_FLAG_NO_BUFFERING).
+- **CPU (el límite, 97 % ocupada):** `ps_sum0/1`, `ps_sel`, `fsel`, `ps_div`, `fdiv(s)` y `frsp` son
+  nativas, y las transferencias por GQR ya no descifran la instrucción en cada llamada.
+
+| Recorrido por la ciudad, a 3x (60 = 100 %) | Antes | Ahora |
+|---|---|---|
+| Velocidad media | 68 | 74 |
+| Campos con la imagen retrasada, de 2.100 | 176-199 | 58-64 |
+| Peor pausa al preparar efectos | 96 ms | ninguna |
+
+Comprobado: Release 255/255, Debug 13/13. Melee, Double Dash, Sunshine, Luigi's Mansion, Twilight
+Princess y Dave Mirra: mismas imágenes y en general más rápidos (el vídeo de Double Dash, de 48 a 55).
+En la ventana, 100 % en la azotea con el disco sin leer.
+
+**Pendiente**
+- [ ] Que el usuario pruebe una pelea: no se reprodujo ninguna con el guion.
+- [ ] Al entrar por primera vez en una zona el JIT traduce hasta 550 bloques de golpe (24 ms).
+- [ ] Ideas del usuario para más adelante: texturas en alta definición (edificios más realistas) y mods.
+      Hoy no hay nada de eso; el sitio sería `TextureCache`, por hash de la textura.
 
 **Wii: sin empezar.** `E:\Rom nintendo\WII` está vacía: no hay con qué probar. Lo que se aprovecha es
 casi todo lo de GameCube (la CPU y la gráfica son las mismas, 1,5 veces más rápidas). Lo que falta:

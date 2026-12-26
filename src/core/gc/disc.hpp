@@ -1,12 +1,16 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 
 namespace ezy::gc {
 
@@ -33,6 +37,22 @@ public:
     // in the file or the read fails; the reader stays usable.
     bool read(std::uint64_t offset, std::span<std::uint8_t> out);
 
+    // The same on a thread of its own, one read at a time: the console's drive takes milliseconds
+    // too, and a hard disk that has to look for the data would stop the game for as long. False,
+    // with nothing begun, when the range does not fit in the file. `out` must stay until end_read(),
+    // which waits for the read and says whether it could be done.
+    bool begin_read(std::uint64_t offset, std::span<std::uint8_t> out);
+    bool end_read();
+    // How long end_read() has had to wait, in all.
+    [[nodiscard]] std::uint64_t waited_ns() const { return waited_ns_; }
+
+    // Has the system read the whole file once, giving way to everything else, so that later reads
+    // find it in memory. Only with plenty of free memory, which it does not keep: it stays the
+    // system's file cache. Nothing outside Windows.
+    void warm();
+
+    ~Disc();
+
     [[nodiscard]] std::string game_id() const;  // 6 characters, e.g. "GM4E01"
     [[nodiscard]] std::uint32_t dol_offset() const { return dol_offset_; }
     [[nodiscard]] std::uint32_t fst_offset() const { return fst_offset_; }
@@ -44,8 +64,21 @@ public:
 
 private:
     Disc() = default;
+    bool read_file(std::uint64_t offset, std::span<std::uint8_t> out);
+    void serve();
 
-    std::ifstream file_;
+    std::filesystem::path path_;
+    std::ifstream file_;  // the reader's while a read is under way
+    std::thread reader_, warmer_;
+    std::atomic<bool> stop_warming_{false};
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    // Under the mutex.
+    enum class ReadState { None, Asked, Done } state_ = ReadState::None;
+    bool stop_ = false, read_ok_ = false;
+    std::uint64_t read_offset_ = 0;
+    std::span<std::uint8_t> read_out_;
+    std::uint64_t waited_ns_ = 0;
     std::uint64_t size_ = 0;
     std::array<std::uint8_t, kHeaderSize> header_{};
     std::uint32_t dol_offset_ = 0, fst_offset_ = 0, fst_size_ = 0, fst_max_size_ = 0;

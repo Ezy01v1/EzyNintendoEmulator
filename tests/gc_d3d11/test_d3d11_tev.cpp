@@ -6,7 +6,9 @@
 #include <array>
 #include <cstdint>
 #include <random>
+#include <ranges>
 #include <string>
+#include <vector>
 
 #include "gc/gx/backend.hpp"
 #include "gc/gx_d3d11/d3d11_backend.hpp"
@@ -304,58 +306,166 @@ TEST_CASE("RGB565 and RGBA6 EFB formats quantise") {
     }
 }
 
+namespace {
+// Any valid key, of those make_pixel_key can give.
+gx::PixelShaderKey random_key(std::mt19937& rng) {
+    const auto pick = [&](unsigned n) { return static_cast<unsigned>(rng() % n); };
+    gx::PixelShaderKey key;
+    key.stages = static_cast<std::uint8_t>(1 + pick(16));
+    key.texgens = static_cast<std::uint8_t>(pick(9));
+    key.ind_stages = static_cast<std::uint8_t>(pick(5));
+    for (unsigned j = 0; j < key.ind_stages; ++j) {
+        key.indirect[j] = {pick(2) != 0, static_cast<std::uint8_t>(pick(8)),
+                           static_cast<std::uint8_t>(key.texgens != 0 ? pick(key.texgens) : 0)};
+    }
+    for (unsigned n = 0; n < key.stages; ++n) {
+        auto& s = key.stage[n];
+        s.color = static_cast<std::uint32_t>(rng() & 0xFFFFFF);
+        s.alpha = static_cast<std::uint32_t>(rng() & 0xFFFFF0);
+        s.texture = key.texgens != 0 && pick(2) != 0;
+        s.texmap = static_cast<std::uint8_t>(pick(8));
+        s.texcoord = static_cast<std::uint8_t>(key.texgens != 0 ? pick(key.texgens) : 0);
+        constexpr std::uint8_t ras[5]{0, 1, 5, 6, 7};
+        s.ras = ras[pick(5)];
+        // A valid indirect command: matrix_id 0-2 with a matrix, 0 without (make_pixel_key's checks).
+        const unsigned matrix = pick(4), id = matrix != 0 ? pick(3) : 0;
+        s.indirect = pick(3) == 0 ? 0u
+                                  : static_cast<std::uint32_t>(pick(4) | pick(4) << 2 | pick(8) << 4 | pick(4) << 7 |
+                                                               matrix << 9 | id << 11 | pick(8) << 13 |
+                                                               pick(8) << 16 | pick(2) << 19 | pick(2) << 20);
+        s.konst_color = static_cast<std::uint8_t>(pick(32));
+        s.konst_alpha = static_cast<std::uint8_t>(pick(32));
+        for (auto& c : s.ras_swap) c = static_cast<std::uint8_t>(pick(4));
+        for (auto& c : s.tex_swap) c = static_cast<std::uint8_t>(pick(4));
+        // As make_pixel_key: an active command (bs or a matrix) marks its indirect stage used.
+        const unsigned bt = s.indirect & 3;
+        if ((s.indirect >> 7 & 3) != 0 || matrix != 0) {
+            if (bt < key.ind_stages && s.indirect != 0) key.indirect[bt].used = true;
+        }
+    }
+    key.alpha_test = pick(2) != 0;
+    key.alpha_comp0 = static_cast<std::uint8_t>(pick(8));
+    key.alpha_comp1 = static_cast<std::uint8_t>(pick(8));
+    key.alpha_logic = static_cast<std::uint8_t>(pick(4));
+    key.early_z = pick(2) != 0;
+    key.rgba6 = pick(2) != 0;
+    key.dither = key.rgba6 && pick(2) != 0;
+    key.dst_alpha = key.rgba6 && pick(2) != 0;
+    constexpr std::uint8_t fog[6]{0, 2, 4, 5, 6, 7};
+    key.fog = fog[pick(6)];
+    key.fog_orthographic = pick(2) != 0;
+    key.fog_range = pick(2) != 0;
+    key.logic_op = pick(4) == 0;
+    return key;
+}
+}  // namespace
+
 TEST_CASE("every generated shader compiles") {
     std::mt19937 rng(20261202);
-    const auto pick = [&](unsigned n) { return static_cast<unsigned>(rng() % n); };
     for (int i = 0; i < 200; ++i) {
-        gx::PixelShaderKey key;
-        key.stages = static_cast<std::uint8_t>(1 + pick(16));
-        key.texgens = static_cast<std::uint8_t>(pick(9));
-        key.ind_stages = static_cast<std::uint8_t>(pick(5));
-        for (unsigned j = 0; j < key.ind_stages; ++j) {
-            key.indirect[j] = {pick(2) != 0, static_cast<std::uint8_t>(pick(8)),
-                               static_cast<std::uint8_t>(key.texgens != 0 ? pick(key.texgens) : 0)};
-        }
-        for (unsigned n = 0; n < key.stages; ++n) {
-            auto& s = key.stage[n];
-            s.color = static_cast<std::uint32_t>(rng() & 0xFFFFFF);
-            s.alpha = static_cast<std::uint32_t>(rng() & 0xFFFFF0);
-            s.texture = key.texgens != 0 && pick(2) != 0;
-            s.texmap = static_cast<std::uint8_t>(pick(8));
-            s.texcoord = static_cast<std::uint8_t>(key.texgens != 0 ? pick(key.texgens) : 0);
-            constexpr std::uint8_t ras[5]{0, 1, 5, 6, 7};
-            s.ras = ras[pick(5)];
-            // A valid indirect command: matrix_id 0-2 with a matrix, 0 without (make_pixel_key's checks).
-            const unsigned matrix = pick(4), id = matrix != 0 ? pick(3) : 0;
-            s.indirect = pick(3) == 0 ? 0u
-                                      : static_cast<std::uint32_t>(pick(4) | pick(4) << 2 | pick(8) << 4 | pick(4) << 7 |
-                                                                   matrix << 9 | id << 11 | pick(8) << 13 |
-                                                                   pick(8) << 16 | pick(2) << 19 | pick(2) << 20);
-            s.konst_color = static_cast<std::uint8_t>(pick(32));
-            s.konst_alpha = static_cast<std::uint8_t>(pick(32));
-            for (auto& c : s.ras_swap) c = static_cast<std::uint8_t>(pick(4));
-            for (auto& c : s.tex_swap) c = static_cast<std::uint8_t>(pick(4));
-            // As make_pixel_key: an active command (bs or a matrix) marks its indirect stage used.
-            const unsigned bt = s.indirect & 3;
-            if ((s.indirect >> 7 & 3) != 0 || matrix != 0) {
-                if (bt < key.ind_stages && s.indirect != 0) key.indirect[bt].used = true;
-            }
-        }
-        key.alpha_test = pick(2) != 0;
-        key.alpha_comp0 = static_cast<std::uint8_t>(pick(8));
-        key.alpha_comp1 = static_cast<std::uint8_t>(pick(8));
-        key.alpha_logic = static_cast<std::uint8_t>(pick(4));
-        key.early_z = pick(2) != 0;
-        key.rgba6 = pick(2) != 0;
-        key.dither = key.rgba6 && pick(2) != 0;
-        key.dst_alpha = key.rgba6 && pick(2) != 0;
-        constexpr std::uint8_t fog[6]{0, 2, 4, 5, 6, 7};
-        key.fog = fog[pick(6)];
-        key.fog_orthographic = pick(2) != 0;
-        key.fog_range = pick(2) != 0;
-        key.logic_op = pick(4) == 0;
+        const auto key = random_key(rng);
         const std::string hlsl = gx::d3d11::generate_pixel_shader(key);
         CAPTURE(hlsl);
         CHECK_NOTHROW((void)gx::d3d11::compile_pixel_shader(hlsl));
     }
+}
+
+TEST_CASE("WARP: the general shader draws what each key's own does") {
+    std::mt19937 rng(20261225);
+    const auto pick = [&](int from, int to) { return from + static_cast<int>(rng() % static_cast<unsigned>(to - from + 1)); };
+    auto own = gx::make_d3d11_backend(true), general = gx::make_d3d11_backend(true, false, {}, 1, gx::PixelShaders::General);
+    // A quad over 16 x 16 pixels with different values at each corner.
+    constexpr int kSize = 16;
+    gx::DrawState draw;
+    draw.viewport = {0, 0, kSize, kSize, 0, 1};
+    draw.scissor = {0, 0, kSize, kSize};
+    for (std::size_t m = 0; m < 8; ++m) {
+        std::vector<std::uint32_t> texels(32 * 32);
+        for (auto& t : texels) t = static_cast<std::uint32_t>(rng());
+        draw.textures[m] = own->texture({}, 32, 32, texels);
+        REQUIRE(general->texture({}, 32, 32, texels).id == draw.textures[m].id);
+    }
+    int visible = 0;
+    for (int i = 0; i < 300; ++i) {
+        draw.pixel = random_key(rng);
+        // Half of them with few stages, as in games: a long chain tends to end in one flat colour.
+        if (i % 2 == 0) draw.pixel.stages = static_cast<std::uint8_t>(1 + draw.pixel.stages % 3);
+        draw.blend.logic_op = draw.pixel.logic_op;
+        draw.blend.logic_mode = 3;  // copy
+        auto& k = draw.constants;
+        for (auto* registers : {&k.colors, &k.konst})
+            for (auto& c : *registers)
+                for (auto& v : c) v = pick(-1024, 1023);
+        k.alpha = {pick(0, 255), pick(0, 255), 0, pick(0, 255)};
+        for (auto& d : k.texdims) d = {32, 32, pick(1, 32), pick(1, 32)};
+        k.fog_color = {pick(0, 255), pick(0, 255), pick(0, 255), 0};
+        k.fog_float = {static_cast<float>(pick(1, 200)) / 100.0f, static_cast<float>(pick(-50, 50)) / 100.0f, 0, 0};
+        k.fog_int = {0, pick(0x900000, 0xFFFFFF), 0, pick(1, 4)};
+        for (auto& s : k.ind_scale)
+            for (auto& v : s) v = pick(0, 4);
+        for (auto& row : k.ind_matrix) row = {pick(-1024, 1023), pick(-1024, 1023), pick(-1024, 1023), pick(-2, 17)};
+        for (std::size_t n = 0; n < 11; ++n) k.fog_range[n] = 1.0f + static_cast<float>(n) / 16.0f;
+        k.fog_range[11] = 8;
+        constexpr float corners[6][2]{{-1, 1}, {1, 1}, {-1, -1}, {-1, -1}, {1, 1}, {1, -1}};
+        std::array<gx::ClipVertex, 6> quad{};
+        for (std::size_t v = 0; v < quad.size(); ++v) {
+            const std::size_t corner = v < 3 ? v : v == 3 ? 2 : v == 4 ? 1 : 3;
+            if (corner < v) {
+                quad[v] = quad[corner];
+                continue;
+            }
+            quad[v].pos[0] = corners[v][0], quad[v].pos[1] = corners[v][1];
+            quad[v].pos[2] = static_cast<float>(pick(0, 100)) / 100.0f, quad[v].pos[3] = 1;
+            for (auto& c : quad[v].color)
+                for (auto& x : c) x = static_cast<float>(pick(0, 255)) / 255.0f;
+            for (auto& t : quad[v].tex) t[0] = static_cast<float>(pick(-20, 20)) / 10.0f, t[1] = static_cast<float>(pick(-20, 20)) / 10.0f, t[2] = 1;
+        }
+        std::array<std::uint32_t, kSize * kSize> expected{}, got{};
+        for (auto* b : {own.get(), general.get()}) {
+            b->clear({0, 0, kSize, kSize}, 0x40302010, 0, true, true, true);
+            b->draw(draw, quad);
+        }
+        own->read_color({0, 0, kSize, kSize}, expected);
+        general->read_color({0, 0, kSize, kSize}, got);
+        const auto different = std::ranges::count_if(std::views::iota(0, kSize * kSize), [&](int n) {
+            return expected[static_cast<std::size_t>(n)] != got[static_cast<std::size_t>(n)];
+        });
+        CAPTURE(i);
+        CAPTURE(gx::d3d11::generate_pixel_shader(draw.pixel));
+        CHECK(different == 0);
+        visible += std::ranges::any_of(expected, [&](std::uint32_t p) { return p != expected[0]; });
+    }
+    CHECK(visible > 100);  // the comparison is of pictures, not of blanks
+}
+
+TEST_CASE("WARP: a new key is drawn at once, and later with its own shader") {
+    auto own = gx::make_d3d11_backend(true), background = gx::make_d3d11_backend(true, false, {}, 1, gx::PixelShaders::Background);
+    background->profile.enabled = true;
+    std::array<gx::ClipVertex, 3> triangle{};
+    triangle[0].pos[0] = -1, triangle[0].pos[1] = 3, triangle[1].pos[0] = 3, triangle[1].pos[1] = -1;
+    triangle[2].pos[0] = -1, triangle[2].pos[1] = -1;
+    for (auto& v : triangle) {
+        v.pos[3] = 1;
+        v.color[0][0] = 0.2f, v.color[0][1] = 0.4f, v.color[0][2] = 0.6f, v.color[0][3] = 1;
+    }
+    gx::DrawState draw;
+    const auto pixel = [&](gx::Backend& b) {
+        std::array<std::uint32_t, 1> px{};
+        b.draw(draw, triangle);
+        b.read_color({5, 5, 1, 1}, px);
+        return px[0];
+    };
+    // Until the general shader is there, a draw waits for its own.
+    for (std::uint32_t c = 0; c < 400; ++c) {
+        draw.pixel.stage[0].color = 0x080000 | (c % 16) << 12 | (c / 16 % 16) << 8 | 0xCA;
+        CAPTURE(c);
+        CHECK(pixel(*background) == pixel(*own));
+        // Each key again, some draws after, when its own may have come.
+        if (c > 20) {
+            draw.pixel.stage[0].color = 0x080000 | ((c - 20) % 16) << 12 | ((c - 20) / 16 % 16) << 8 | 0xCA;
+            CHECK(pixel(*background) == pixel(*own));
+        }
+    }
+    CHECK(background->profile.shader.calls >= 256);
+    CHECK(background->profile.shader_compile.calls < 256);
 }
