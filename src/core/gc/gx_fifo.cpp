@@ -676,11 +676,27 @@ void GxFifo::run_bp_effect(std::uint8_t reg, std::uint32_t stored, std::uint32_t
                                    " is not modeled",
                                at);
             }
+            if (on_worker && finish_signal_ && (pe_ctrl_ & kPeFinishEnable)) {
+                ++later_finishes_;
+                return;
+            }
             finish_signal_ = true;
             update_pe_irq();
             return;
         case kBpToken:
         case kBpTokenInt:
+            if (reg == kBpToken && tokens_wait_.load(std::memory_order_acquire)) {
+                await_gekko();
+                if (!later_tokens_.empty()) {  // it is seen after those
+                    later_tokens_.back() = static_cast<std::uint16_t>(stored);
+                    return;
+                }
+            }
+            if (on_worker && reg == kBpTokenInt && token_signal_ && (pe_ctrl_ & kPeTokenEnable)) {
+                later_tokens_.push_back(static_cast<std::uint16_t>(stored));
+                tokens_wait_.store(true, std::memory_order_release);
+                return;
+            }
             pe_token_.store(static_cast<std::uint16_t>(stored), std::memory_order_release);
             if (reg == kBpTokenInt) {
                 token_signal_ = true;
@@ -807,11 +823,19 @@ void GxFifo::update_pe_irq() {
     pi_.set_cause(Pi::kPeFinish, finish_signal_ && (pe_ctrl_ & kPeFinishEnable));
 }
 
+bool GxFifo::answering_pe() const {
+    return worker_ && ((token_signal_ && (worker_->reading || (pe_ctrl_ & kPeTokenEnable))) ||
+                       (finish_signal_ && (worker_->reading || (pe_ctrl_ & kPeFinishEnable))));
+}
+
 std::uint16_t GxFifo::pe_read16(std::uint32_t offset) {
     if (!answering_pe()) sync();
     if (offset <= kPeConfigLast && !(offset & 1)) return pe_config_[offset / 2];
     if (offset == kPeCtrl) return pe_ctrl_;
-    if (offset == kPeToken) return pe_token_.load(std::memory_order_acquire);
+    if (offset == kPeToken) {
+        if (worker_) submit();  // it may be asking until the token it wants comes
+        return pe_token_.load(std::memory_order_acquire);
+    }
     unmodeled("pixel engine", kPeBlock, "read", offset);  // bounding box, performance counters
 }
 
@@ -825,6 +849,17 @@ void GxFifo::pe_write16(std::uint32_t offset, std::uint16_t value) {
         if (value & kPeTokenAck) token_signal_ = false;
         if (value & kPeFinishAck) finish_signal_ = false;
         pe_ctrl_ = value & (kPeTokenEnable | kPeFinishEnable);
+        update_pe_irq();
+        if (!finish_signal_ && later_finishes_) {
+            --later_finishes_;
+            finish_signal_ = true;
+        }
+        if (!token_signal_ && !later_tokens_.empty()) {
+            pe_token_.store(later_tokens_.front(), std::memory_order_release);
+            later_tokens_.pop_front();
+            tokens_wait_.store(!later_tokens_.empty(), std::memory_order_release);
+            token_signal_ = true;
+        }
         update_pe_irq();
         return;
     }

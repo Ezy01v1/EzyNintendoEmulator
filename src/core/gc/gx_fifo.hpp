@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -335,9 +336,9 @@ private:
     [[nodiscard]] std::uint16_t cp_status() const;
     void update_cp_irq();
     void update_pe_irq();
-    // The guest is answering the PE while the thread reads on. What the PE says only changes
-    // while the Gekko is stopped.
-    [[nodiscard]] bool answering_pe() const { return worker_ && worker_->reading && (token_signal_ || finish_signal_); }
+    // The guest is answering an interrupt of the PE while the thread reads on. The thread only
+    // changes them with the Gekko still, and the answer does not depend on what comes later.
+    [[nodiscard]] bool answering_pe() const;
 
     Pi& pi_;
     std::span<std::uint8_t> mem1_;
@@ -424,6 +425,12 @@ private:
     std::array<std::uint16_t, 5> pe_config_{};
     std::atomic<std::uint16_t> pe_token_{0};  // one without an interrupt changes it at any time
     bool token_signal_ = false, finish_signal_ = false;
+    // The thread can get to the next one before the guest has answered the interrupt of the one
+    // before. On the console there is drawing in between, and games count on one for each: these
+    // come after the answer. Changed with the Gekko still.
+    unsigned later_finishes_ = 0;
+    std::deque<std::uint16_t> later_tokens_;
+    std::atomic<bool> tokens_wait_{false};  // later_tokens_ is not empty
 
     GxCounters counters_, last_field_;
 };

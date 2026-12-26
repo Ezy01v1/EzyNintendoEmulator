@@ -1175,6 +1175,45 @@ TEST_CASE("the guest goes on after a token, and sees the CP's pointers before th
     rig.gx.stop_thread();
 }
 
+// Luigi's Mansion starts a draw done while the interrupt of the last one is still to come, and
+// counts on both: with one for the two, it waited for ever.
+TEST_CASE("the guest gets the interrupt of every token and draw done, however late it answers") {
+    GxRig rig;
+    rig.gx.start_thread(rig.ram);
+    rig.linked_fifo(0x60000, 0x67FE0);
+    rig.pi.write32(kPiMask, 1u << Pi::kPeToken | 1u << Pi::kPeFinish);
+    rig.gx.pe().write16(kPeCtrl, kTokenEnable | kFinishEnable);
+    const auto cause = [&](unsigned bit) { return (rig.pi.cause() >> bit & 1) != 0; };
+    const auto start = std::chrono::steady_clock::now();
+    const auto wait_for = [&](unsigned bit) {
+        while (!cause(bit) && std::chrono::steady_clock::now() - start < std::chrono::seconds(4)) rig.gx.poll();
+        return cause(bit);
+    };
+    for (int round = 0; round < 50; ++round) {
+        for (std::uint32_t i = 1; i <= 3; ++i) {
+            rig.send(Cmds{}.bp(0x48, i).bp(0x45, 2).pad());
+            rig.send(Cmds{}.nop(0x200));
+        }
+        rig.send(Cmds{}.bp(0x47, 0x99).pad());
+        // All of them can be there before the first answer, and its sync() finds the rest.
+        if (round % 2) rig.gx.finish_reading();
+        for (std::uint32_t i = 1; i <= 3; ++i) {
+            CAPTURE(i);
+            REQUIRE(wait_for(Pi::kPeToken));
+            const auto token = rig.gx.pe().read16(kPeToken);
+            CHECK((token == i || (i == 3 && token == 0x99)));
+            rig.gx.pe().write16(kPeCtrl, kTokenEnable | kFinishEnable | kTokenAck);
+            REQUIRE(wait_for(Pi::kPeFinish));
+            rig.gx.pe().write16(kPeCtrl, kTokenEnable | kFinishEnable | kFinishAck);
+        }
+        rig.gx.finish_reading();
+        CHECK(rig.gx.pe().read16(kPeToken) == 0x99);
+        CHECK_FALSE(cause(Pi::kPeToken));
+        CHECK_FALSE(cause(Pi::kPeFinish));
+    }
+    rig.gx.stop_thread();
+}
+
 TEST_CASE("the PI FIFO reset drops the gathered bytes and the CP's partial command") {
     GxRig rig;
     rig.pi.set_fifo_reset_sink([&] { rig.gx.reset_pipe(); });
@@ -1577,10 +1616,14 @@ TEST_CASE("a machine with graphics threads draws the same triangles and answers 
                 bus.write32(Memory::kPipeBase, std::uint32_t{commands.b[i]} << 24 | std::uint32_t{commands.b[i + 1]} << 16 |
                                                    std::uint32_t{commands.b[i + 2]} << 8 | commands.b[i + 3]);
             auto& s = seen[m == &threaded];
-            // Asking the PE waits for the thread; the interrupts have come by then.
-            const auto token = std::uint32_t{bus.read16(kPe + kPeToken)} << 16;
-            s = bus.read32(kPiCause) ^ token;
-            bus.write16(kPe + kPeCtrl, static_cast<std::uint16_t>(kTokenEnable | kFinishEnable | (round % 2 ? kTokenAck | kFinishAck : 0)));
+            (void)m->gc->gx();  // waits for the thread; the first interrupts have come by then
+            constexpr std::uint32_t kBoth = 1u << Pi::kPeToken | 1u << Pi::kPeFinish;
+            s = bus.read32(kPiCause);
+            // The thread can have more of them to give, one for each answer.
+            for (int i = 0; i < 100 && (bus.read32(kPiCause) & kBoth); ++i)
+                bus.write16(kPe + kPeCtrl, kTokenEnable | kFinishEnable | kTokenAck | kFinishAck);
+            CHECK((bus.read32(kPiCause) & kBoth) == 0);
+            s ^= std::uint32_t{bus.read16(kPe + kPeToken)} << 16;
         }
         REQUIRE(seen[0] == seen[1]);
     }
