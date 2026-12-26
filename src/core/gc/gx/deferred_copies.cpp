@@ -616,8 +616,23 @@ void DeferredCopies::render(const Pending& p, std::span<std::uint8_t> out, std::
     }
 }
 
-// Only what the guest has not changed since the copy.
+// Whether the guest has written over the copy itself at its edges, and not only between its rows.
+bool DeferredCopies::reused(const Pending& p) const {
+    const auto all = raw_.subspan(p.dest, p.bytes());
+    const auto changed = [&](const std::vector<std::uint8_t>& saved, std::size_t at) {
+        for (std::size_t i = 0; i < saved.size(); ++i)
+            if (all[at + i] != saved[i] && (at + i) % p.stride < p.row_bytes) return true;
+        return false;
+    };
+    return changed(p.head, 0) || changed(p.tail, p.bytes() - p.tail.size());
+}
+
+// Only what the guest has not changed since the copy. If it has changed anything, nothing: the
+// memory serves for something else, and what the guest wrote there can also be what it was before.
+// (Luigi's Mansion frees a picture when the player skips a scene. A zero of its list of free blocks
+// was where there had been one.)
 void DeferredCopies::update_edges(Pending& p) {
+    if (reused(p)) return;
     const auto update = [](std::span<std::uint8_t> now, std::vector<std::uint8_t>& saved, const std::uint8_t* copied) {
         for (std::size_t i = 0; i < now.size(); ++i) {
             if (now[i] != saved[i]) continue;

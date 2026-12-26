@@ -399,6 +399,9 @@ TEST_CASE("small copies on a page that the guest never leaves alone") {
             // The bytes of this copy have not come: tell the two apart.
             CHECK(value == expected[kAt + 0x123]);
             CHECK(deferred.texture(kAt, TextureFormat::RGB565, 32, 32).id == 0);
+            // And so may be the bytes that it left with the value they had: nothing comes on them.
+            const std::vector<std::uint8_t> guests(ram.bytes().begin() + kAt, ram.bytes().begin() + kAt + 0x800);
+            std::ranges::copy(guests, expected.begin() + kAt);
         }
     }
     SUBCASE("unless the guest reads them") {
@@ -455,7 +458,14 @@ TEST_CASE("the shared pages at the edges of a deferred copy") {
         SUBCASE("a resolve") {}
         SUBCASE("a field end") { p.deferred.end_field(); }
         p.a[0x20060] = 0x3D, first = 0x3D;
+        // With them all the others at the edges: it can have written there what was there before,
+        // as when it frees the picture and begins to use the memory for something else.
+        constexpr std::size_t kEnd = 0x20060 + 1600 * 30;
+        const auto keep = [&](std::size_t from, std::size_t to) { std::copy(p.b.begin() + from, p.b.begin() + to, p.a.begin() + from); };
+        keep(0x20060, 0x20060 + 4096 - page);
+        keep(kEnd - (reinterpret_cast<std::uintptr_t>(p.b.data() + kEnd) & 4095), kEnd);
         end_fields(kFields);
+        CHECK(p.n().faults == 0);
     }
     SUBCASE("and a later copy replaces them") {
         p.a[0x20060] = 0x3D, first = 0x3D;

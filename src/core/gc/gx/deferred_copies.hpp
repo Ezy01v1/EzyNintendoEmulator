@@ -22,7 +22,8 @@ namespace ezy::gc::gx {
 // - The edges of such a copy (under a page at each end) share their pages with guest data in
 //   constant use and are NOT protected: this is the one inexact part. They are written with the
 //   rest, or at the kEdgeFields-th end_field() after the copy: later than a game of 20 or more
-//   pictures a second replaces it. Until then a guest load there sees the old bytes. A byte the guest has changed since the copy is its own newer data and is kept.
+//   pictures a second replaces it. Until then a guest load there sees the old bytes. If the guest has changed any of
+//   them since the copy, they are its own newer data and all are kept.
 //   prepare_access() makes a range exact; the texture cache and the VI use it.
 // - A copy with no page of its own is protected with whatever is beside it. An access that
 //   cannot reach the copied bytes runs alone, as a single step with the page open, and leaves
@@ -180,6 +181,7 @@ private:
     void render(const Pending& p, std::span<std::uint8_t> out, std::uint32_t at);
     bool write(Pending& p);  // whether all its bytes are in MEM1: the guest had changed none
     void write_edges(Pending& p);
+    [[nodiscard]] bool reused(const Pending& p) const;
     void update_edges(Pending& p);  // from bytes_, the whole copy
     void resolve_fetched();
 
