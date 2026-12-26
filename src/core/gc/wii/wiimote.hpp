@@ -54,6 +54,9 @@ private:
     void put_acceleration(std::vector<std::uint8_t>& out) const;
     void put_infrared(std::vector<std::uint8_t>& out, unsigned bytes) const;
     void put_extension(std::vector<std::uint8_t>& out, unsigned bytes) const;
+    // What the extension gives of its bytes from `address` on, once the game has set a key.
+    void encrypt(std::span<std::uint8_t> bytes, std::uint32_t address) const;
+    void set_key();
 
     WiimoteState state_, sent_;
     std::deque<std::vector<std::uint8_t>> answers_;
@@ -61,6 +64,11 @@ private:
     std::array<std::uint8_t, 256> extension_{}, speaker_{}, camera_{};
     std::uint8_t leds_ = 0, mode_ = 0x30;
     bool rumble_ = false, continuous_ = false, infrared_ = false, speaker_on_ = false;
+    // Of the extension's data, by the low three bits of its address: subtracted, then exclusive or.
+    struct Key {
+        std::array<std::uint8_t, 8> subtract{}, mix{};
+    };
+    std::optional<Key> key_;
     bool nunchuk_ = false;  // the one the game knows of
 };
 

@@ -70,8 +70,9 @@ public:
     void set_mem1_writes(Mem1Writes writes) { guest_.set_writes(writes); }
     void set_omissions(Omissions* omissions) { omissions_ = omissions; }
     // Where the console's flash memory is kept, as a folder with its files. What a console brings
-    // is made there if it is missing. Without one no file can be opened.
-    void set_folder(const std::filesystem::path& folder);
+    // is made there if it is missing. Without one no file can be opened. `wide`: the console is set
+    // for a 16:9 screen. Before the game runs.
+    void set_folder(const std::filesystem::path& folder, bool wide = false);
 
     // Handles EventType::Ios.
     void on_event();

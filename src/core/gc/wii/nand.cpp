@@ -349,6 +349,17 @@ Nand::Nand(Ios& ios, fs::path folder) : ios_(ios), folder_(std::move(folder)), c
     put_file(folder_ / "title/00000001/00000002/data/setting.txt", console_settings());
 }
 
+void Nand::set_wide(bool wide) const {
+    std::fstream file(folder_ / "shared2/sys/SYSCONF", std::ios::binary | std::ios::in | std::ios::out);
+    std::string bytes(0x4000, 0);
+    constexpr std::string_view kName = "IPL.AR";
+    if (!file.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) return;
+    const auto at = bytes.find(kName);
+    if (at == std::string::npos) return;
+    file.seekp(static_cast<std::streamoff>(at + kName.size()));
+    file.put(wide ? 1 : 0);
+}
+
 fs::path Nand::host(const std::string& path) const {
     if (path.size() < 2 || path[0] != '/') return path == "/" ? folder_ : fs::path{};
     // No way out of the folder, and no name that the PC would take for something else.

@@ -35,12 +35,15 @@ std::string_view function_name(Console console, PadButton target) {
     static constexpr Names kGameBoy = {"A", "B", "B (otro)", "", "", "", "Select", "Start"};
     static constexpr Names kGba = {"A", "B", "B (otro)", "", "L", "R", "Select", "Start"};
     static constexpr Names kN64 = {"A", "C abajo", "B", "C izquierda", "L", "R", "", "Start"};
+    // Held sideways, or with a Nunchuk: see WiiInput.
+    static constexpr Names kWii = {"A (o 2)", "B (o agitar)", "Agitar (o 1)", "C (o A)", "C (o A)", "Agitar", "\xE2\x88\x92", "+"};
     static constexpr Names kGameCube = {"A", "B", "X", "Y", "", "Z", "", "Start"};
     const auto i = static_cast<std::size_t>(target);
     switch (console) {
         case Console::GameBoy: return kGameBoy[i];
         case Console::Gba: return kGba[i];
         case Console::N64: return kN64[i];
+        case Console::Wii: return kWii[i];
         default: return kGameCube[i];
     }
 }
@@ -85,13 +88,13 @@ void App::open_settings(std::optional<Game> game) {
 void App::image_rows(std::vector<Row>& out, ImageSettings image, std::optional<Console> only,
                      const std::function<void(const ImageSettings&)>& set) {
     const auto toggle = [&](Console console, const char* label, const char* help, bool ImageSettings::* field) {
-        if (only && *only != console) return;
+        if (only && *only != console && !(console == Console::GameCube && plays_discs(*only))) return;
         out.push_back({.label = label, .help = help, .kind = Row::Kind::Switch,
                        .change = [image, field, set](int) mutable { image.*field = !(image.*field); set(image); },
                        .on = image.*field});
     };
-    if (!only || *only == Console::GameCube) {
-        out.push_back({.label = "Nitidez de GameCube", .help = "M\xC3\xA1s n\xC3\xADtido pide m\xC3\xA1s a la tarjeta gr\xC3\xA1" "fica",
+    if (!only || plays_discs(*only)) {
+        out.push_back({.label = "Nitidez de GameCube y Wii", .help = "M\xC3\xA1s n\xC3\xADtido pide m\xC3\xA1s a la tarjeta gr\xC3\xA1" "fica",
                        .kind = Row::Kind::Choice,
                        .change = [image, set](int by) mutable {
                            image.gc_scale = by == 0 ? image.gc_scale % 4 + 1 : std::clamp(image.gc_scale + by, 1, 4);
@@ -99,8 +102,17 @@ void App::image_rows(std::vector<Row>& out, ImageSettings image, std::optional<C
                        },
                        .choice = image.gc_scale - 1, .choices = {"1x", "2x", "3x", "4x"}});
     }
-    toggle(Console::GameCube, "Texturas m\xC3\xA1s n\xC3\xADtidas", "GameCube: suelos y paredes claros a lo lejos", &ImageSettings::gc_anisotropic);
-    toggle(Console::GameCube, "Texturas HD", "GameCube: usa los paquetes de su carpeta, si hay para el juego", &ImageSettings::gc_textures);
+    toggle(Console::GameCube, "Texturas m\xC3\xA1s n\xC3\xADtidas", "GameCube y Wii: suelos y paredes claros a lo lejos", &ImageSettings::gc_anisotropic);
+    toggle(Console::GameCube, "Texturas HD", "GameCube y Wii: usa los paquetes de su carpeta, si hay para el juego", &ImageSettings::gc_textures);
+    if (!only || *only == Console::Wii) {
+        out.push_back({.label = "Mando de Wii", .help = "C\xC3\xB3mo hace tu mando de mando de Wii", .kind = Row::Kind::Choice,
+                       .change = [image, set](int by) mutable {
+                           image.wii_pad = by == 0 ? (image.wii_pad + 1) % 4 : std::clamp(image.wii_pad + by, 0, 3);
+                           set(image);
+                       },
+                       .choice = image.wii_pad, .choices = {"Autom\xC3\xA1tico", "De lado", "Con Nunchuk", "De GameCube"}});
+    }
+    toggle(Console::Wii, "Pantalla ancha de Wii", "Los juegos llenan el televisor, si lo permiten", &ImageSettings::wii_wide);
     toggle(Console::N64, "Filtro suave de N64", "Suaviza los bordes, como la consola real", &ImageSettings::n64_filter);
     toggle(Console::N64, "Modo r\xC3\xA1pido de N64", "En pruebas: acelera algunos juegos, como Mario Kart 64", &ImageSettings::n64_fast);
     toggle(Console::GameBoy, "Colores reales de GB y GBC", "Los tonos suaves de la pantalla original", &ImageSettings::gb_colors);
@@ -156,7 +168,7 @@ std::vector<App::Row> App::rows() {
             save();
         });
         for (std::size_t i = first; i < out.size(); ++i) out[i].enabled = entry.image.has_value();
-        if (game.console == Console::GameCube && !folder_.empty()) out.push_back(textures_row(game));
+        if (plays_discs(game.console) && !folder_.empty()) out.push_back(textures_row(game));
         return out;
     }
     const auto percent = [&](const char* label, const char* help, int Settings::* field, int max) {
@@ -216,9 +228,9 @@ std::vector<App::Row> App::rows() {
             const auto console = static_cast<Console>(pad_console_);
             out.push_back({.label = "Consola", .help = "Izquierda: su bot\xC3\xB3n. Derecha: el de tu mando", .kind = Kind::Choice,
                            .change = [this](int by) {
-                               pad_console_ = by == 0 ? (pad_console_ + 1) % 4 : std::clamp(pad_console_ + by, 0, 3);
+                               pad_console_ = by == 0 ? (pad_console_ + 1) % kConsoles : std::clamp(pad_console_ + by, 0, kConsoles - 1);
                            },
-                           .choice = pad_console_, .choices = {"GB / GBC", "GBA", "N64", "GameCube"}});
+                           .choice = pad_console_, .choices = {"GB / GBC", "GBA", "N64", "GameCube", "Wii"}});
             const ButtonMap& map = settings_.buttons[static_cast<std::size_t>(pad_console_)];
             for (std::size_t target = 0; target < kAssignable; ++target) {
                 const auto function = static_cast<PadButton>(target);

@@ -19,6 +19,8 @@ public:
     // Makes in `folder` what a console of the USA has and the game may read: its settings
     // (SYSCONF, setting.txt) and the folder of the game's saves.
     Nand(Ios& ios, std::filesystem::path folder);
+    // The shape of the screen in the console's settings.
+    void set_wide(bool wide) const;
     [[nodiscard]] std::shared_ptr<Device> control() const { return control_; }
     [[nodiscard]] std::shared_ptr<Device> open(const std::string& path, std::uint32_t mode, std::int32_t& error);
     // The file or folder of the PC for a path of the console; empty if it is not a good one.

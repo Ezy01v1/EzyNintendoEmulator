@@ -31,12 +31,12 @@ double seconds_since(std::uint64_t counter) {
 
 std::unique_ptr<System> create_system(const Game& game, const ImageSettings& image, const std::filesystem::path& folder,
                                       bool rumble) {
-    if (game.console == Console::Wii) return nullptr;
-    if (game.console == Console::GameCube) {  // read from the disc on demand, never loaded whole
+    if (plays_discs(game.console)) {  // read from the disc on demand, never loaded whole
         raise_process_priority();
         return GameCubeSystem::create(game.path, true, true, true, image.gc_anisotropic, true,
                                       folder.empty() ? std::filesystem::path{} : folder / "gc-shaders.bin", image.gc_scale,
-                                      gc::CardFile::beside(game.path), image.gc_textures);
+                                      game.console == Console::Wii ? std::filesystem::path{} : gc::CardFile::beside(game.path), image.gc_textures,
+                                      {static_cast<WiiPad>(image.wii_pad), image.wii_wide});
     }
     std::ifstream file(game.path, std::ios::binary);
     if (!file) return nullptr;
@@ -76,7 +76,7 @@ std::unique_ptr<GameSession> GameSession::open(const Game& game, const ImageSett
         std::cerr << "Could not open " << to_utf8(game.path) << ": " << e.what() << '\n';
     }
     if (!system) return nullptr;
-    const bool smooth = game.console == Console::GameCube && image.gc_anisotropic;
+    const bool smooth = plays_discs(game.console) && image.gc_anisotropic;
     return std::unique_ptr<GameSession>(new GameSession(game, std::move(system), renderer, smooth));
 }
 
@@ -117,7 +117,7 @@ bool GameSession::run() {
     // As in main.cpp: when the emulator is slower than real time the game slows down instead of
     // showing one frame out of many, and every GameCube field is shown.
     const double frame = system_->frame_seconds();
-    const int max_frames = game_.console == Console::GameCube ? 1 : 2;
+    const int max_frames = plays_discs(game_.console) ? 1 : 2;
     bool advanced = false;
     try {
         for (int i = 0; accumulator_ >= frame && i < max_frames; ++i) {
@@ -231,6 +231,8 @@ void GameSession::pad_button(PadButton button, bool down) {
     system_->handle_gamepad_button(kSdl[static_cast<std::size_t>(mapped(buttons_, button))], down);
 }
 
+void GameSession::pointer(float x, float y) { system_->handle_pointer(x, y); }
+
 void GameSession::pad_axis(SDL_GamepadAxis axis, std::int16_t value) {
     const bool trigger = axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
     system_->handle_gamepad_axis(axis, trigger ? value : apply_dead_zone(value, dead_zone_));
@@ -267,7 +269,7 @@ void GameSession::unlock() {
 }
 
 float GameSession::aspect() const {
-    return static_cast<float>(system_->screen_width()) / static_cast<float>(system_->screen_height());
+    return system_->aspect();
 }
 
 }  // namespace ezy::frontend

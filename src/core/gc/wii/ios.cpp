@@ -298,7 +298,10 @@ Ios::Ios(Scheduler& scheduler, Hollywood& hollywood, std::span<std::uint8_t> ram
 
 Ios::~Ios() = default;
 
-void Ios::set_folder(const std::filesystem::path& folder) { nand_ = std::make_unique<Nand>(*this, folder); }
+void Ios::set_folder(const std::filesystem::path& folder, bool wide) {
+    nand_ = std::make_unique<Nand>(*this, folder);
+    nand_->set_wide(wide);
+}
 
 void Ios::note(const std::string& what) {
     if (omissions_) omissions_->add("IOS: " + what);

@@ -1,8 +1,10 @@
 #include "gc/wii/wiimote.hpp"
 
+#include "gc/wii/extension_tables.hpp"
+
 #include <algorithm>
+#include <bit>
 #include <cmath>
-#include <iostream>
 
 namespace ezy::gc::wii {
 
@@ -49,6 +51,7 @@ void Wiimote::reset() {
     answers_.clear();
     leds_ = 0;
     mode_ = 0x30;
+    key_.reset();
     rumble_ = continuous_ = infrared_ = speaker_on_ = false;
     nunchuk_ = state_.nunchuk;
 }
@@ -114,6 +117,7 @@ void Wiimote::put_extension(std::vector<std::uint8_t>& out, unsigned bytes) cons
         out.push_back(static_cast<std::uint8_t>((a[2] & 3) << 6 | (a[1] & 3) << 4 | (a[0] & 3) << 2 | (~state_.nunchuk_buttons & 3)));
     }
     out.resize(from + bytes);
+    if (nunchuk_) encrypt(std::span(out).subspan(from), 0);
 }
 
 void Wiimote::status() {
@@ -161,6 +165,7 @@ void Wiimote::read_memory(std::span<const std::uint8_t> what) {
         out.push_back(static_cast<std::uint8_t>(address));
         out.resize(22);
         if (data) std::copy_n(data, part, out.begin() + 6);
+        if (data && registers && (address >> 16 & 0xFE) == 0xA4) encrypt(std::span(out).subspan(6, part), address & 0xFF);
         answers_.push_back(std::move(out));
         if (!data) return;
         address += part;
@@ -173,9 +178,61 @@ void Wiimote::write_memory(std::span<const std::uint8_t> what) {
     const auto size = std::min<std::uint32_t>(what[4], 16);
     auto* const to = memory((what[0] & 4) != 0, address, size);
     if (to) std::copy_n(what.begin() + 5, size, to);
-    if (to && (address >> 16 & 0xFE) == 0xA4 && (address & 0xFF) == 0xF0 && what[5] == 0xAA)
-        std::cerr << "Wii: the game asks for the extension's data encrypted, which is not modeled\n";
+    if (to && (address >> 16 & 0xFE) == 0xA4) {
+        const auto low = address & 0xFF;
+        if (low == 0xF0 && what[5] == 0x55) key_.reset();  // in the clear, as it starts
+        if (low < 0x50 && low + size > 0x4F) set_key();    // the last of the key's 16 bytes
+    }
     acknowledge(0x16, to ? 0 : 7);
+}
+
+// The game sends ten random bytes and six made from them and from one of seven rows of constants, but
+// not which one: that says which two tables make the key (as Dolphin's WiimoteEmu/Encryption.cpp,
+// read on 2026-12-26).
+void Wiimote::set_key() {
+    static constexpr std::array<std::array<std::uint8_t, 6>, 7> kRows{{{0xA8, 0x77, 0xA6, 0xE0, 0xF7, 0x43},
+                                                                       {0x5A, 0x35, 0x85, 0xE2, 0x72, 0x97},
+                                                                       {0x8F, 0xB7, 0x1A, 0x62, 0x87, 0x38},
+                                                                       {0x0D, 0x67, 0xC7, 0xBE, 0x4F, 0x3E},
+                                                                       {0x20, 0x76, 0x37, 0x8F, 0x68, 0xB7},
+                                                                       {0xA9, 0x26, 0x3F, 0x2B, 0x10, 0xE3},
+                                                                       {0x30, 0x7E, 0x90, 0x0E, 0x85, 0x0A}}};
+    // The bytes of the random part that make each byte of the other one: exclusive or, turn, subtract, exclusive or.
+    static constexpr std::array<std::array<std::uint8_t, 4>, 6> kSteps{{{5, 2, 9, 4}, {1, 0, 5, 7}, {6, 8, 2, 0}, {4, 7, 3, 2}, {1, 6, 3, 4}, {7, 8, 5, 9}}};
+    std::array<std::uint8_t, 10> random, mixed;
+    std::array<std::uint8_t, 6> made;
+    for (std::size_t i = 0; i < random.size(); ++i) random[i] = extension_[0x49 - i];
+    for (std::size_t i = 0; i < made.size(); ++i) made[i] = extension_[0x4F - i];
+    for (std::size_t i = 0; i < random.size(); ++i) mixed[i] = kKeyTable[random[i]];
+    key_.reset();
+    for (std::size_t row = 0; row < kRows.size(); ++row) {
+        const auto matches = [&](std::size_t i) {
+            const auto& s = kSteps[i];
+            const auto turned = std::rotr(static_cast<std::uint8_t>(kRows[row][i] ^ mixed[s[0]]), mixed[s[1]] & 7);
+            return static_cast<std::uint8_t>(static_cast<std::uint8_t>(turned - mixed[s[2]]) ^ mixed[s[3]]) == made[i];
+        };
+        bool all = true;
+        for (std::size_t i = 0; i < made.size(); ++i) all = all && matches(i);
+        if (!all) continue;
+        const auto &a = kDataTables[row], &b = kDataTables[row + 1];
+        key_ = Key{{static_cast<std::uint8_t>(a[made[4]] ^ b[random[3]]), static_cast<std::uint8_t>(a[made[2]] ^ b[random[5]]),
+                    static_cast<std::uint8_t>(a[made[5]] ^ b[random[7]]), static_cast<std::uint8_t>(a[made[0]] ^ b[random[2]]),
+                    static_cast<std::uint8_t>(a[made[1]] ^ b[random[4]]), static_cast<std::uint8_t>(a[made[3]] ^ b[random[9]]),
+                    static_cast<std::uint8_t>(a[random[0]] ^ b[random[6]]), static_cast<std::uint8_t>(a[random[1]] ^ b[random[8]])},
+                   {static_cast<std::uint8_t>(a[made[0]] ^ b[random[1]]), static_cast<std::uint8_t>(a[made[5]] ^ b[random[4]]),
+                    static_cast<std::uint8_t>(a[made[3]] ^ b[random[0]]), static_cast<std::uint8_t>(a[made[2]] ^ b[random[9]]),
+                    static_cast<std::uint8_t>(a[made[4]] ^ b[random[7]]), static_cast<std::uint8_t>(a[made[1]] ^ b[random[8]]),
+                    static_cast<std::uint8_t>(a[random[3]] ^ b[random[5]]), static_cast<std::uint8_t>(a[random[2]] ^ b[random[6]])}};
+        return;
+    }
+}
+
+void Wiimote::encrypt(std::span<std::uint8_t> bytes, std::uint32_t address) const {
+    if (!key_) return;
+    for (auto& byte : bytes) {
+        const auto i = address++ & 7;
+        byte = static_cast<std::uint8_t>(static_cast<std::uint8_t>(byte - key_->subtract[i]) ^ key_->mix[i]);
+    }
 }
 
 void Wiimote::receive(std::span<const std::uint8_t> report) {
