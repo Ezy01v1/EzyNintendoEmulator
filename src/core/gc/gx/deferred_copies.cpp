@@ -449,9 +449,9 @@ std::size_t DeferredCopies::defer_texture(const TextureCopy& copy, Rect src, std
     p.width = size.padded_width;
     p.height = size.padded_height;
     if (p.stride < p.row_bytes || p.dest + p.bytes() > mem1_.size() || !guardable(p)) return 0;
-    // Nobody will see what it covers. It can lie on part of an older copy; both wait then.
+    // Nobody will see what it covers. It can lie on part of older copies; all wait then.
     discard([&](const Pending& o) { return !o.same_place(p) && p.covers(o); });
-    resolve([&](const Pending& o) { return !o.same_place(p) && o.overlaps(p) && !(!o.xfb && o.covers(p)); });
+    resolve([&](const Pending& o) { return o.xfb && !o.same_place(p) && o.overlaps(p); });
     if (pending_.size() >= kMaxPending) return 0;
     p.ticket = backend_.begin_texture_copy(copy, src);
     if (!p.ticket) return 0;
@@ -500,11 +500,14 @@ TextureHandle DeferredCopies::texture(std::uint32_t address, TextureFormat forma
     std::lock_guard lock(mutex_);
     if (levels != 1) return compose(address, format, width, height, levels);
     const auto here = [&](const Pending& p) { return !p.xfb && p.dest == address; };
+    Pending* newest = nullptr;
+    for (auto& p : pending_)
+        if (here(p) && (!newest || p.serial > newest->serial)) newest = &p;
     Pending* found = nullptr;
-    if (const auto it = std::ranges::find_if(pending_, here); it != pending_.end()) {
+    if (newest) {
         // Not with another on it.
-        if (untouched(*it) && std::ranges::none_of(pending_, [&](const Pending& o) { return o.serial != it->serial && o.overlaps(*it); }))
-            found = &*it;
+        if (untouched(*newest) && std::ranges::none_of(pending_, [&](const Pending& o) { return o.serial > newest->serial && o.overlaps(*newest); }))
+            found = newest;
     } else if (const auto old = std::ranges::find_if(kept_, [&](const Kept& k) { return here(k.copy); });
                old != kept_.end() && still_there(*old)) {
         found = &old->copy;
