@@ -97,7 +97,21 @@ public:
     [[nodiscard]] const RdpHiddenBits& hidden_bits() const { return rdp_.hidden_bits(); }
     // The filtered 640-wide screen (Vi::output), after the RDP finishes its packets.
     [[nodiscard]] Vi::Image output() const { drain_rdp(); return vi_.output(rdram_, &hidden_bits()); }
-    void output(Vi::Image& img) const { drain_rdp(); vi_.output(rdram_, &hidden_bits(), img); }
+    // Without waiting for the RDP to draw the next picture. A game that draws one and shows another
+    // had this one done when it began to show it; what it might still draw there can be missing. Of
+    // one that keeps showing the same memory, everything drawn there so far.
+    void output(Vi::Image& img) const {
+        constexpr int kSwapping = 8;  // fields that a picture lasts at most in the first kind of game
+        if (shown_outputs_ < kSwapping) {
+            ++shown_outputs_;
+            rdp_.wait_for(shown_work_);
+        } else {
+            const auto [begin, end] = vi_.output_range();
+            prepare_range(begin, end - begin, false);
+        }
+        vi_.output(rdram_, &rdp_.current_hidden_bits(), img);
+    }
+    void set_output_pool(RowPool* pool) { vi_.set_output_pool(pool); }
 
     // Audio tasks of a known microcode run at a high level instead of on the RSP.
     void set_audio_hle(bool enabled) { audio_hle_ = enabled; }
@@ -161,6 +175,11 @@ public:
     }
 
 private:
+    static constexpr std::uint32_t kViOrigin = 4;
+    // The RDP's packets before the VI got the picture it shows, and how often output() has given it.
+    std::uint64_t shown_work_ = 0;
+    mutable int shown_outputs_ = 1000;
+
     // A write by an engine whose RDRAM address wraps at 16 MB (PI, SP DMA, audio HLE): the
     // code watch gets the parts inside RDRAM, the wrapped one included.
     void note_dram_write(std::uint32_t address, std::uint64_t bytes) const {

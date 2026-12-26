@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "n64/cartridge.hpp"
@@ -11,6 +12,8 @@
 #include "n64/scheduler.hpp"
 
 namespace ezy::n64 {
+
+class RowPool;
 
 // Video Interface (registers at 0x04400000, n64brew "Video Interface").
 //
@@ -54,6 +57,10 @@ public:
     // The same into `img`, reusing its pixel buffer (a frame loop avoids a new 1.2 MB
     // allocation, and its page faults, per frame).
     void output(std::span<const std::uint8_t> rdram, const RdpHiddenBits* hidden, Image& img) const;
+    // The bytes of RDRAM that output() reads now, which may go past its end; {0, 0}: none.
+    [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> output_range() const;
+    // Has output() done by the pool's threads too (not owned; nullptr, the default: alone).
+    void set_output_pool(RowPool* pool) { pool_ = pool; }
 
     template <class Ar>
     void serialize(Ar& ar) {
@@ -66,6 +73,13 @@ public:
 
 private:
     [[nodiscard]] double cycles_per_line() const;
+    // Where the picture is on the screen and which part of the framebuffer it shows.
+    struct Window {
+        int hres = 0, vres = 0, column = 0, line = 0;  // screen pixels; lines of a field
+        std::uint32_t x_start = 0, y_start = 0, x_add = 0, y_add = 0;
+        bool visible = false;
+    };
+    [[nodiscard]] Window window() const;
 
     std::array<std::uint32_t, 14> regs_{};
     std::uint32_t v_current_ = 0;
@@ -79,6 +93,10 @@ private:
     // when the last output was progressive or of another size or pixel type.
     mutable std::vector<std::uint32_t> weave_;
     mutable std::uint32_t weave_key_ = 0;
+    RowPool* pool_ = nullptr;
+    // The gamma dither's noise at the start of each line of `noise_width_` pixels.
+    mutable std::vector<std::uint32_t> noise_;
+    mutable int noise_width_ = 0;
 };
 
 }  // namespace ezy::n64

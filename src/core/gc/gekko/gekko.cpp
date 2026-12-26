@@ -574,6 +574,18 @@ void Gekko::locked_cache_dma() {
                        cache);
     const bool to_cache = (s_.dmal & 0x10) != 0;
     const std::uint32_t from = to_cache ? memory : cache, to = to_cache ? cache : memory;
+    if (auto* const scratch = bus_.locked_cache(); scratch && std::uint64_t{memory} + bytes <= data_ram_.size()) {
+        auto* const ram = data_ram_.data() + memory;
+        auto* const kept = scratch + (cache - kCacheBase);
+        if (to_cache) {
+            std::memcpy(kept, ram, bytes);
+        } else {
+            bus_.mem1_writes().note(memory, bytes);
+            std::memcpy(ram, kept, bytes);
+        }
+        s_.dmal &= ~2u;
+        return;
+    }
     std::array<std::uint64_t, 128 * 32 / 8> buffer{};
     for (std::uint32_t i = 0; i < bytes / 8; ++i) buffer[i] = bus_.read64(from + i * 8);
     for (std::uint32_t i = 0; i < bytes / 8; ++i) bus_.write64(to + i * 8, buffer[i]);

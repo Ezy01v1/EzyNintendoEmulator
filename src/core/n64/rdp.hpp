@@ -45,9 +45,14 @@ public:
     [[nodiscard]] bool threaded() const { return worker_ != nullptr; }
     [[nodiscard]] RdpWorker::Stats stats() const { return worker_ ? worker_->stats() : RdpWorker::Stats{}; }
     void drain() const { if (worker_) worker_->drain(); }
+    // Packets given to the worker so far, and until it has done that many.
+    [[nodiscard]] std::uint64_t submitted() const { return worker_ ? worker_->stats().submitted : 0; }
+    void wait_for(std::uint64_t packets) const { if (worker_) worker_->wait_for(packets); }
     // RDRAM's hidden bits (two per halfword): depth DZ low bits and 16-bit color coverage.
     // Drains the worker first, so they match the pixels drawn so far.
     [[nodiscard]] const RdpHiddenBits& hidden_bits() const { drain(); return *hidden_; }
+    // The same without waiting: for a range prepare_memory() was called for.
+    [[nodiscard]] const RdpHiddenBits& current_hidden_bits() const { return *hidden_; }
     // The worker's barrier view (RdpWorker::barrier_view); none without a worker.
     [[nodiscard]] std::optional<jit::PageBarrierView> barrier_view() const {
         if (!worker_) return std::nullopt;

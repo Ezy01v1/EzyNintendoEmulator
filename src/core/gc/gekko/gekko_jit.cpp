@@ -114,14 +114,6 @@ std::uint64_t leading_zeros(jit::Context*, std::uint64_t value, std::uint64_t, s
     return static_cast<unsigned>(std::countl_zero(static_cast<std::uint32_t>(value)));
 }
 
-// The instruction in the low half, how much of the RAM the block may reach directly in the high one.
-template <bool Store, bool One>
-std::uint64_t quantized_transfer(jit::Context* ctx, std::uint64_t what, std::uint64_t page, std::uint64_t ea) noexcept {
-    return !GekkoOps::try_psq<Store, One>(*static_cast<Gekko*>(ctx->user), static_cast<std::uint32_t>(what),
-                                          static_cast<std::uint32_t>(ea), {ctx->ram, static_cast<std::size_t>(what >> 32)},
-                                          static_cast<std::uint32_t>(page), ctx->scratchpad);
-}
-
 // Context::far_ram, at an offset from 0x80000000: what the pages or another BAT map.
 std::uint8_t* far_ram(jit::Context* ctx, std::uint32_t at, std::uint32_t bytes, std::uint32_t store) noexcept {
     return GekkoOps::far_ram(*static_cast<Gekko*>(ctx->user), at + 0x80000000u, bytes, store != 0, ctx->ram, ctx->ram_size);
@@ -507,8 +499,8 @@ private:
     // A paired transfer in the format its GQR has when it runs.
     void quantized(std::uint32_t word, std::uint32_t offset, Value ea, bool update, bool is_store, bool one) {
         flush_gprs();
-        const auto helper = is_store ? (one ? quantized_transfer<true, true> : quantized_transfer<true, false>)
-                                     : (one ? quantized_transfer<false, true> : quantized_transfer<false, false>);
+        const auto helper = is_store ? (one ? GekkoOps::transfer_pair<true, true> : GekkoOps::transfer_pair<true, false>)
+                                     : (one ? GekkoOps::transfer_pair<false, true> : GekkoOps::transfer_pair<false, false>);
         const auto failed = ir_.call(helper, wide(std::uint64_t{ram_size_} << 32 | word), wide(code_page_),
                                      ir_.convert(Op::Zext32, Type::I64, ea));
         ir_.exit_if(ir_.convert(Op::Trunc, Type::I32, failed), add_exit(offset, pc_delta(offset)));

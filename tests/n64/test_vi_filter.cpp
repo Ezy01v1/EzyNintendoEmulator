@@ -2,7 +2,10 @@
 #include "n64/n64.hpp"
 #include "n64/vi_filter.hpp"
 #include "n64_test_helpers.hpp"
+#include "n64/row_pool.hpp"
+#include <atomic>
 #include <memory>
+#include <random>
 #include <vector>
 
 using namespace ezy::n64;
@@ -421,6 +424,41 @@ TEST_CASE("VI output never reads outside RDRAM") {
     // black (coverage 7), its row neighbours too, and the row above (inside RDRAM, zero) does not nudge it.
     CHECK(pixel(img, 100, 2) == kBlack);
     CHECK(pixel(img, 639, 475) == kBlack);
+}
+
+TEST_CASE("VI output is the same however many threads draw it") {
+    const auto alone = make_n64(), helped = make_n64();
+    REQUIRE(alone);
+    REQUIRE(helped);
+    RowPool pool(3);
+    helped->bus().set_output_pool(&pool);
+    std::mt19937 rng(7);
+    for (std::uint32_t i = 0; i < 640 * 260 * 4; i += 4) {
+        const auto value = rng();
+        for (auto* n64 : {alone.get(), helped.get()}) n64->bus().write32(kFb + i, value);
+    }
+    // 16 and 32 bits, every gamma, divot, dither filter, AA modes and weaving, at two vertical scales.
+    for (const std::uint32_t ctrl : {0x0202u, 0x0002u, 0x10116u, 0x1011Eu, 0x000Au, 0x0106u, 0x0303u, 0x10013u, 0x005Eu, 0x005Eu, 0x0047u}) {
+        for (const std::uint32_t y_scale : {0x400u, 0x2ABu}) {
+            CAPTURE(ctrl);
+            for (auto* n64 : {alone.get(), helped.get()}) {
+                program_320x240(n64->bus(), ctrl);
+                vi_write(n64->bus(), kYScale, y_scale);
+            }
+            for (int times = 0; times < 3; ++times) REQUIRE(alone->output().argb == helped->output().argb);
+        }
+    }
+}
+
+TEST_CASE("a row pool does every part once") {
+    for (const unsigned helpers : {0u, 1u, 4u}) {
+        RowPool pool(helpers);
+        std::vector<std::atomic<int>> done(pool.parts());
+        for (int round = 1; round <= 2000; ++round) {
+            pool.run([&](unsigned part) { ++done[part]; });
+            for (const auto& d : done) REQUIRE(d == round);
+        }
+    }
 }
 
 TEST_CASE("VI output follows a mode change on the next frame") {

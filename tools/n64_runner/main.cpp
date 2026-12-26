@@ -46,6 +46,7 @@
 
 #include "n64/cpu/vr4300_jit.hpp"
 #include "n64/n64.hpp"
+#include "n64/row_pool.hpp"
 #include "../common/press.hpp"
 #include "benchmark.hpp"
 #include "frame_stats.hpp"
@@ -239,6 +240,7 @@ int run(int raw_argc, char* raw_argv[]) {
     int trace_from = 0;
     bool audio_hle = false, audio_hle_check = false, gfx_hle = false, cpu_jit = false, cpu_jit_check = false;
     bool vi_output = false;
+    unsigned long vi_helpers = 0;  // threads besides the main one that filter the picture
     const char* frame_times_path = nullptr;
     std::optional<HoldSpec> hold;
     static constexpr ezy::tools::ButtonName kButtons[] = {
@@ -259,6 +261,7 @@ int run(int raw_argc, char* raw_argv[]) {
         else if (std::strcmp(raw_argv[i], "--cpu-lead") == 0 && i + 1 < raw_argc) cpu_lead = std::strtoull(raw_argv[++i], nullptr, 10);
         else if (std::strcmp(raw_argv[i], "--gfx-hle") == 0) gfx_hle = true;
         else if (std::strcmp(raw_argv[i], "--vi-output") == 0) vi_output = true;
+        else if (std::strcmp(raw_argv[i], "--vi-helpers") == 0 && i + 1 < raw_argc) vi_helpers = std::strtoul(raw_argv[++i], nullptr, 10);
         else if (std::strcmp(raw_argv[i], "--audio-hle-check") == 0) audio_hle_check = true;
         else if (std::strcmp(raw_argv[i], "--time-from") == 0 && i + 1 < raw_argc) {
             const std::string value = raw_argv[++i];
@@ -316,11 +319,15 @@ int run(int raw_argc, char* raw_argv[]) {
                      "         --gfx-hle (F3DEX/F3DLX 0.95 graphics tasks in C++, not bit-exact),\n"
                      "         --cpu-jit (the CPU through the JIT), --cpu-jit-check (--cpu-jit, and compare\n"
                      "         every compiled block with RAM before running it),\n"
+                     "         --vi-helpers <threads> (they help --vi-output, as in ezyemu, which has 2)\n"
                      "         --cpu-lead <cycles> (with --cpu-jit: how far the CPU may run ahead of the RSP)\n";
         return 2;
     }
     const std::vector<std::uint8_t> rom = read_file(args[1]);
+    std::unique_ptr<ezy::n64::RowPool> output_pool;
+    if (vi_helpers > 0) output_pool = std::make_unique<ezy::n64::RowPool>(static_cast<unsigned>(std::min(vi_helpers, 16UL)));
     auto n64 = N64::create(rom, pif, rdp_mode, rsp_mode);
+    if (n64) n64->bus().set_output_pool(output_pool.get());
     if (!n64) {
         std::cerr << "Not an N64 ROM: " << args[1] << '\n';
         return 2;

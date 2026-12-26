@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -56,6 +57,7 @@ public:
         return {writers_.data(), readers_.data(), slot_sequence_.data(), &completed_seen_, &failed_};
     }
     void drain() const { wait(submitted_); }
+    void wait_for(std::uint64_t packets) const { wait(std::min(packets, submitted_)); }
     [[nodiscard]] bool pending() const {
         return failed_.load(std::memory_order_acquire) || submitted_ > completed();
     }

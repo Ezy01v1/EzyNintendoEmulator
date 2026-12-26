@@ -82,7 +82,12 @@ void Bus::write_io(std::uint32_t paddr, std::uint32_t value) {
     } else if (paddr >= kMi && paddr < kVi) {
         mi_.write(paddr - kMi, value);
     } else if (paddr >= kVi && paddr < kAi) {
+        const auto shown = vi_.read(kViOrigin);
         vi_.write(paddr - kVi, value, mi_);
+        if (vi_.read(kViOrigin) != shown) {
+            shown_work_ = rdp_.submitted();
+            shown_outputs_ = 0;
+        }
     } else if (paddr >= kAi && paddr < kPi) {
         if (((paddr - kAi) & 0x1F) == 4) prepare_ai_read(ai_.next_read_on_length(value));
         ai_.write(paddr - kAi, value, mi_, scheduler_, rdram_);
