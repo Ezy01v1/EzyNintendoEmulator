@@ -25,7 +25,8 @@ namespace ezy::gc::gx {
 //
 // A raw batch goes through a preparer first: any of a few threads, each with a batch of its own,
 // decodes its vertices, does XF and assembles the triangles. Guest memory is read by the
-// producer and, only for vertices and only until wait_loaded(), by the preparers.
+// producer and, only for vertices and only until wait_loaded(), by the preparers. Whoever calls
+// that prepares batches too, instead of sleeping.
 //
 // Games send thousands of tiny batches a frame with nothing changed in between. Those share one
 // copy of the state, and one that comes before a preparer has taken the previous joins it.
@@ -78,72 +79,84 @@ class DrawQueue {
     std::thread drawer_;
     std::vector<std::thread> preparers_;
 
-    void prepare() {
+    // What preparing a batch needs and can be kept for the next.
+    struct Scratch {
         std::vector<PrimitiveRange> ranges;
         std::vector<LoadedVertex> vertices;
         std::vector<ClipVertex> clip;
+    };
+
+    void prepare() {
+        Scratch scratch;
         std::unique_lock lock(mutex_);
         for (;;) {
             raw_.wait(lock, [&] { return next_raw_ != pushed_ || stopping_ || failure_; });
             if (next_raw_ == pushed_ || failure_) return;
-            auto& job = jobs_[next_raw_++ % kJobs];
-            skip_to_raw();
-            if (!spare_.empty()) {
-                job.prepared = std::move(spare_.back());
-                spare_.pop_back();
-            }
-            lock.unlock();
-            bool loaded = false;
-            try {
-                ranges.clear();
-                vertices.clear();
-                {
-                    ScopedTimer timer(backend_.profile, &Profile::load_vertices);
-                    for (const auto& batch : job.raw) {
-                        const auto first_range = ranges.size(), first_vertex = vertices.size();
-                        try {
-                            load_batch(batch, *job.xf, mem1_, ranges, vertices);
-                        } catch (const GxError& e) {  // the others do not depend on it
-                            if (!omissions_ || !omissions_->add(e.detail)) throw;
-                            ranges.resize(first_range);
-                            vertices.resize(first_vertex);
-                        }
+            if (!prepare_next(lock, scratch)) return;
+        }
+    }
+
+    // Prepares the next raw batch, which there is. Locked before and after. False if it failed.
+    bool prepare_next(std::unique_lock<std::mutex>& lock, Scratch& scratch) {
+        auto& [ranges, vertices, clip] = scratch;
+        auto& job = jobs_[next_raw_++ % kJobs];
+        skip_to_raw();
+        if (!spare_.empty()) {
+            job.prepared = std::move(spare_.back());
+            spare_.pop_back();
+        }
+        lock.unlock();
+        bool loaded = false;
+        try {
+            ranges.clear();
+            vertices.clear();
+            {
+                ScopedTimer timer(backend_.profile, &Profile::load_vertices);
+                for (const auto& batch : job.raw) {
+                    const auto first_range = ranges.size(), first_vertex = vertices.size();
+                    try {
+                        load_batch(batch, *job.xf, mem1_, ranges, vertices);
+                    } catch (const GxError& e) {  // the others do not depend on it
+                        if (!omissions_ || !omissions_->add(e.detail)) throw;
+                        ranges.resize(first_range);
+                        vertices.resize(first_vertex);
                     }
                 }
-                lock.lock();
-                if (!--unloaded_) loaded_.notify_all();
-                loaded = true;
-                lock.unlock();
-                {
-                    ScopedTimer timer(backend_.profile, &Profile::transform);
-                    clip = transform(*job.xf, vertices, std::move(clip));
-                    stretch_depth(*job.draw, clip);
-                }
-                ScopedTimer timer(backend_.profile, &Profile::assemble);
-                const auto cull = widen(job.draw->lines, ranges, clip) ? CullMode::None : job.cull;
-                job.prepared.indices = assemble_indices(ranges, clip, cull, std::move(job.prepared.indices));
-                if (!job.prepared.indices.empty()) pack_vertices(clip, job.draw->pixel.texgens, job.prepared.vertices);
-            } catch (const GxError& e) {
-                if (!omissions_ || !omissions_->add(e.detail)) {
-                    lock.lock();
-                    fail();
-                    return;
-                }
-                job.prepared.indices.clear();
-                if (!loaded) {
-                    lock.lock();
-                    if (!--unloaded_) loaded_.notify_all();
-                    lock.unlock();
-                }
-            } catch (...) {
-                if (!lock.owns_lock()) lock.lock();
-                fail();
-                return;
             }
             lock.lock();
-            job.ready = true;
-            if (&job == &jobs_[head_]) work_.notify_one();
+            if (!--unloaded_) loaded_.notify_all();
+            loaded = true;
+            lock.unlock();
+            {
+                ScopedTimer timer(backend_.profile, &Profile::transform);
+                clip = transform(*job.xf, vertices, std::move(clip));
+                stretch_depth(*job.draw, clip);
+            }
+            ScopedTimer timer(backend_.profile, &Profile::assemble);
+            const auto cull = widen(job.draw->lines, ranges, clip) ? CullMode::None : job.cull;
+            job.prepared.indices = assemble_indices(ranges, clip, cull, std::move(job.prepared.indices));
+            if (!job.prepared.indices.empty()) pack_vertices(clip, job.draw->pixel.texgens, job.prepared.vertices);
+        } catch (const GxError& e) {
+            if (!omissions_ || !omissions_->add(e.detail)) {
+                lock.lock();
+                fail();
+                return false;
+            }
+            job.prepared.indices.clear();
+            if (!loaded) {
+                lock.lock();
+                if (!--unloaded_) loaded_.notify_all();
+                lock.unlock();
+            }
+        } catch (...) {
+            if (!lock.owns_lock()) lock.lock();
+            fail();
+            return false;
         }
+        lock.lock();
+        job.ready = true;
+        if (&job == &jobs_[head_]) work_.notify_one();
+        return true;
     }
 
     // On a consumer, locked, in a handler.
@@ -288,6 +301,10 @@ public:
     void wait_loaded() {
         ScopedTimer timer(backend_.profile, &Profile::drain);
         std::unique_lock lock(mutex_);
+        // Games send most of a frame at its end, and then this is all that goes on: help. Another
+        // thread for it would only be in the way of the Gekko's the rest of the time.
+        static thread_local Scratch scratch;
+        while (unloaded_ && next_raw_ != pushed_ && !failure_) prepare_next(lock, scratch);
         loaded_.wait(lock, [&] { return !unloaded_ || failure_; });
         if (failure_) std::rethrow_exception(failure_);
     }
