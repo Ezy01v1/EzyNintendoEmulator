@@ -15,6 +15,7 @@
 #include "gc/gx/primitives.hpp"
 #include "gc/gx/transform.hpp"
 #include "gc/hle_boot.hpp"
+#include "gc/wii/wii_boot.hpp"
 
 namespace ezy::gc {
 
@@ -37,6 +38,7 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
     : backend_(std::move(backend)),
       texture_cache_(*backend_),
       disc_(std::move(disc)),
+      memory_(disc_->wii()),
       cpu_(memory_, memory_.mem1()),
       vi_(scheduler_, pi_),
       di_(scheduler_, pi_, memory_.mem1(), *disc_),
@@ -92,7 +94,15 @@ GameCube::GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> back
     gx_.set_clock([this] { return scheduler_.now(); });
     pi_.set_fifo_reset_sink([this] { gx_.reset_pipe(); });
 
-    hle_boot(cpu_, memory_, *disc_);
+    if (disc_->wii()) {
+        hollywood_ = std::make_unique<wii::Hollywood>(pi_);
+        ios_ = std::make_unique<wii::Ios>(scheduler_, *hollywood_, memory_.mem1(), *disc_);
+        memory_.map_mmio(MmioBlock::Ipc, hollywood_.get());
+        pi_.set_wii();
+        wii::wii_boot(cpu_, memory_, *disc_, {.seconds_since_2000 = Exi::host_rtc()});
+    } else {
+        hle_boot(cpu_, memory_, *disc_);
+    }
     hle_boot_gx(gx_.state());
 }
 
@@ -177,6 +187,7 @@ void GameCube::set_tolerant(bool enabled) {
     omissions_ = enabled ? std::make_unique<Omissions>() : nullptr;
     memory_.set_omissions(omissions_.get());
     gx_.set_omissions(omissions_.get());
+    if (ios_) ios_->set_omissions(omissions_.get());
     set_threaded_gx(threaded);
 }
 
@@ -224,16 +235,25 @@ bool GameCube::set_deferred_copies(bool enabled) {
     if (enabled && !gx::DeferredCopies::available()) return false;
     if (enabled && !deferred_) {
         deferred_ = std::make_unique<gx::DeferredCopies>(*backend_, memory_.mem1(), memory_.mem1_alias());
+        deferred_->allow_late(wii());  // many of its games keep small copies among busy data
         gx_.set_deferred_copies(deferred_.get());
         texture_cache_.set_resident([this](std::uint32_t address, gx::TextureFormat format, int width, int height,
                                            unsigned levels) {
             return deferred_->texture(address, format, width, height, levels);
         });
+        texture_cache_.set_overlay({[this](std::uint32_t address, gx::TextureFormat format, int width, int height) {
+                                        return deferred_->can_overlay(address, format, width, height);
+                                    },
+                                    [this](std::uint32_t address, gx::TextureFormat format, int width, int height,
+                                           gx::TextureHandle base, std::uint64_t version) {
+                                        return deferred_->overlay(address, format, width, height, base, version);
+                                    }});
         texture_cache_.set_before_read([this](std::uint32_t at, std::size_t bytes) { deferred_->prepare_access(at, bytes); });
     } else if (!enabled && deferred_) {
         deferred_->resolve_all();
         gx_.set_deferred_copies(nullptr);
         texture_cache_.set_resident({});
+        texture_cache_.set_overlay({});
         texture_cache_.set_before_read({});
         deferred_.reset();
     }
@@ -302,7 +322,7 @@ void GameCube::execute_field(InstructionProfile* profile) {
                 const bool pending = (s.msr & Gekko::kMsrEe) && (s.external_interrupt || s.decrementer_pending);
                 const auto addr = cpu_.translate(last, true, false);
                 // Never perform an extra fetch from a device to collect a profile.
-                const bool in_ram = !pending && addr && std::uint64_t{*addr} + 4 <= memory_.mem1().size();
+                const bool in_ram = !pending && addr && is_ram(*addr, 4, memory_.mem1().size());
                 const auto word = in_ram ? memory_.read32(*addr) : 0u;
                 const auto fifo_before = gx_.counters().fifo_bytes;
                 const auto begin = Clock::now();
@@ -336,7 +356,8 @@ bool same_but_time(const GekkoState& a, const GekkoState& b) {
            a.srr0 == b.srr0 && a.srr1 == b.srr1 && a.dar == b.dar && a.dsisr == b.dsisr && a.sprg == b.sprg && a.ibat == b.ibat &&
            a.dbat == b.dbat && a.gqr == b.gqr && a.sr == b.sr && a.sdr1 == b.sdr1 && a.hid0 == b.hid0 && a.hid1 == b.hid1 &&
            a.hid2 == b.hid2 && a.hid4 == b.hid4 && a.wpar == b.wpar && a.dmau == b.dmau && a.dmal == b.dmal && a.l2cr == b.l2cr &&
-           a.perf_monitor == b.perf_monitor && a.reservation == b.reservation && a.reservation_address == b.reservation_address;
+           a.perf_monitor == b.perf_monitor && a.reservation == b.reservation && a.reservation_address == b.reservation_address &&
+           a.ibat4 == b.ibat4 && a.dbat4 == b.dbat4;
 }
 
 // Reads or writes the time, or does what a second time could do otherwise.
@@ -373,7 +394,7 @@ bool GameCube::prove_idle(std::int64_t& looks) {
         --looks;
         if (cycles_until_interrupt() <= 1) return false;
         const auto at = state.pc - 0x80000000u;
-        if (at >= Memory::kMem1Size - 4 || !(state.msr & Gekko::kMsrIr)) return false;
+        if (!is_ram(at, 4, memory_.mem1().size()) || !(state.msr & Gekko::kMsrIr)) return false;
         if (depends_on_time(memory_.read32(at))) return false;
         const auto place = at >> kWaitShift;
         if (known < places.size() && std::find(places.begin(), places.begin() + static_cast<std::ptrdiff_t>(known), place) == places.begin() + static_cast<std::ptrdiff_t>(known))
@@ -397,9 +418,9 @@ void GameCube::skip_waiting() {
         return;
     }
     const auto at = state.pc - 0x80000000u;
-    if (at >= Memory::kMem1Size) return;
+    if (!is_ram(at, 4, memory_.mem1().size())) return;
     if (!waiting_trip_) {
-        if (waits_.empty()) waits_.resize(Memory::kMem1Size >> kWaitShift);
+        if (waits_.empty()) waits_.resize(memory_.mem1().size() >> kWaitShift);
         auto& worth = waits_[at >> kWaitShift];
         // Where no loop has been found, a look now and then.
         auto& looks = worth ? looks_earned_ : looks_left_;
@@ -442,6 +463,7 @@ bool GameCube::set_cpu_jit(bool enabled) {
     di_.set_mem1_writes(writes);
     dsp_.set_mem1_writes(writes);
     exi_.set_mem1_writes(writes);
+    if (ios_) ios_->set_mem1_writes(writes);
     gx_.set_mem1_writes(writes);
     texture_cache_.set_mem1_writes(writes);
     cpu_.set_fastmem(enabled ? memory_.mem1() : std::span<std::uint8_t>{});
@@ -455,8 +477,14 @@ void GameCube::set_known_code(std::vector<KnownBlock> blocks) {
     if (cpu_jit_) cpu_jit_->set_known_code(std::move(blocks));
 }
 
+std::uint64_t GameCube::cycles_for(std::uint64_t ticks) const {
+    if (!ios_ || ticks == 0) return ticks;
+    constexpr std::uint64_t kFar = 1ull << 40;
+    return (std::min(ticks, kFar) * 3 - tick_remainder_ + 1) / 2;
+}
+
 std::uint64_t GameCube::cycles_until_interrupt() const {
-    const auto event = std::min(scheduler_.cycles_until_event(), gx_.cycles_until_owed(scheduler_.now()));
+    const auto event = cycles_for(std::min(scheduler_.cycles_until_event(), gx_.cycles_until_owed(scheduler_.now())));
     const auto& state = cpu_.state();
     if ((state.msr & Gekko::kMsrEe) != 0 && (state.external_interrupt || state.decrementer_pending)) return 0;
     // Also with interrupts off: native code can switch them on.
@@ -509,12 +537,12 @@ void GameCube::skip_idle_loop() {
     const auto ram_size = memory_.mem1().size();
     // The three instruction fetches must share one BAT mapping and live in ordinary RAM.
     if (!code || (*code & 3u) != 0 || (*code & 0xFFFu) > 0xFF4u ||
-        std::uint64_t{*code} + 12u > ram_size) return;
+        !is_ram(*code, 12, ram_size)) return;
     const auto load = memory_.read32(*code);
-    if ((load & 0xFFE00000u) != 0x80000000u || memory_.read32(*code + 4u) != 0x28000000u ||
-        memory_.read32(*code + 8u) != 0x4182FFF8u) return;  // lwz r0,d(rA); cmplwi r0,0; beq -8
+    if ((load & 0xFFE00000u) != 0x80000000u || (memory_.read32(*code + 4u) & ~0x04000000u) != 0x28000000u ||
+        memory_.read32(*code + 8u) != 0x4182FFF8u) return;  // lwz r0,d(rA); cmplwi (cmpwi) r0,0; beq -8
     const auto poll = cpu_.translate(ea_d(cpu_, load), false, false);
-    if (!poll || (*poll & 3u) != 0 || std::uint64_t{*poll} + 4u > ram_size ||
+    if (!poll || (*poll & 3u) != 0 || !is_ram(*poll, 4, ram_size) ||
         memory_.read32(*poll) != 0) return;
 
     gx_.finish_reading();  // the interrupt it brings may be the one waited for
@@ -541,7 +569,13 @@ void GameCube::record_pc(std::uint32_t pc) {
 }
 
 void GameCube::retire(std::uint32_t cycles) {
-    scheduler_.advance(cycles);
+    if (ios_) {  // 729 MHz against 486
+        const auto thirds = std::uint64_t{cycles} * 2 + tick_remainder_;
+        scheduler_.advance(thirds / 3);
+        tick_remainder_ = static_cast<std::uint32_t>(thirds % 3);
+    } else {
+        scheduler_.advance(cycles);
+    }
     // The time base ticks once per 12 CPU cycles; the decrementer follows it.
     cycle_remainder_ += cycles;
     if (cycle_remainder_ >= 12) {
@@ -583,6 +617,7 @@ void GameCube::dispatch_events() {
             case EventType::DspMail: dsp_.on_mail_due(); break;
             case EventType::CardDone: exi_.on_card_done(); break;
             case EventType::CardDma: exi_.on_card_dma_done(); break;
+            case EventType::Ios: ios_->on_event(); break;
             case EventType::Count: break;
         }
     }
@@ -626,7 +661,7 @@ Stats GameCube::stats() const {
     Stats s;
     s.instructions = instructions_;
     for (unsigned bit = 0; bit < Pi::kCauseCount; ++bit) s.interrupts[bit] = pi_.interrupts(bit);
-    s.di_reads = di_.reads();
+    s.di_reads = ios_ ? ios_->reads() : di_.reads();
     s.dsp_mails = dsp_.mails_received();
     const GxCounters& gx = gx_.last_field();
     s.fifo_bytes_last_field = gx.fifo_bytes;

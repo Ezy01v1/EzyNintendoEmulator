@@ -20,6 +20,8 @@ public:
     [[nodiscard]] virtual std::string_view name() const = 0;
     [[nodiscard]] virtual int screen_width() const = 0;
     [[nodiscard]] virtual int screen_height() const = 0;
+    // Of the picture on the television, width by height.
+    [[nodiscard]] virtual float aspect() const { return static_cast<float>(screen_width()) / static_cast<float>(screen_height()); }
     [[nodiscard]] virtual double frame_seconds() const = 0;  // real duration of one emulated frame
 
     // Why emulation stopped (an unimplemented feature), or empty while it runs. The shell shows
@@ -37,6 +39,8 @@ public:
     // Game controllers (SDL gamepad layout). Systems without gamepad support ignore them.
     virtual void handle_gamepad_button(SDL_GamepadButton /*button*/, bool /*pressed*/) {}
     virtual void handle_gamepad_axis(SDL_GamepadAxis /*axis*/, std::int16_t /*value*/) {}
+    // The mouse is there in the picture: 0 to 1 from the top left corner.
+    virtual void handle_pointer(float /*x*/, float /*y*/) {}
     // The game has the pad's motor on now.
     [[nodiscard]] virtual bool rumble() const { return false; }
     // Lets go of everything held on the keyboard and the pad (a menu takes the input).

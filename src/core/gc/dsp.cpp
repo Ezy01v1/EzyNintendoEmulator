@@ -6,6 +6,7 @@
 
 #include "gc/ai.hpp"
 #include "gc/gekko/gekko.hpp"
+#include "gc/gekko/gekko_ops.hpp"
 #include "gc/memory.hpp"
 #include "gc/pi.hpp"
 #include "gc/scheduler.hpp"
@@ -24,11 +25,10 @@ constexpr std::uint64_t kInitCodeCycles = 130 * 12;  // 130 time-base ticks (Dol
 
 // Address registers: the high half keeps 10 bits, the low half drops the low 5 (Dolphin's
 // WMASK_* for AR_DMA_MMADDR/ARADDR and AUDIO_DMA_START).
-constexpr std::uint16_t kHighMask = 0x03FF, kLowMask = 0xFFE0;
+constexpr std::uint16_t kLowMask = 0xFFE0;
 // The other write masks (Dolphin's WMASK_AR_INFO, WMASK_AR_REFRESH, and WMASK_AR_HI_RESTRICT |
 // WMASK_AR_CNT_DIR_BIT for the count's high half). AR_MODE has WMASK_NONE: writes keep it.
 constexpr std::uint16_t kArInfoMask = 0x007F, kArRefreshMask = 0x07FF, kCountHighMask = 0x83FF;
-constexpr std::uint32_t kAddressMask = 0x03FFFFE0;
 constexpr std::uint32_t kToMainMemory = 0x80000000;
 constexpr std::uint16_t kAiEnable = 0x8000, kAiBlocks = 0x7FFF;
 
@@ -58,16 +58,25 @@ Dsp::Dsp(Scheduler& scheduler, Pi& pi, std::span<std::uint8_t> mem1, const Ai& a
       pi_(pi),
       mem1_(mem1),
       ai_(ai),
-      aram_(kAramSize, 0),
+      aram_storage_(mem1.size() > Memory::kMem1Size ? 0 : kAramSize),
+      aram_(aram_storage_.empty() ? mem1.subspan(kMem2Base) : std::span(aram_storage_)),
+      high_mask_(aram_storage_.empty() ? 0x1FFF : 0x03FF),
       control_(kHalt | kInit),
-      zelda_(mem1, aram_, [this](std::uint32_t mail, bool interrupt) { push_mail(mail, interrupt); }, [this] { raise_dsp_interrupt(); }),
+      zelda_(mem1, aram_storage_.empty() ? std::span<const std::uint8_t>(mem1) : aram_, [this](std::uint32_t mail, bool interrupt) { push_mail(mail, interrupt); }, [this] { raise_dsp_interrupt(); }),
       ax_(mem1, aram_,
           [this](std::uint32_t mail, std::uint64_t cycles) {
               if (!cycles) return push_mail(mail, true);
               mail_due_ = mail;
               sched_.schedule_in(EventType::DspMail, cycles);
           },
-          [this] { start_program(Program::Rom); }) {
+          [this] { start_program(Program::Rom); }),
+      ax_wii_(mem1,
+              [this](std::uint32_t mail, std::uint64_t cycles) {
+                  if (!cycles) return push_mail(mail, true);
+                  mail_due_ = mail;
+                  sched_.schedule_in(EventType::DspMail, cycles);
+              },
+              [this] { start_program(Program::Rom); }) {
     start_program(Program::Rom);
 }
 
@@ -117,13 +126,14 @@ void Dsp::boot_microcode() {
                        kBase + 0x02);
     }
     upload_.crc = microcode_crc(mem1_.subspan(image, upload_.iram_length));
-    runs_ax_ = AxMicrocode::known(upload_.crc);
-    if (!runs_ax_ && !ZeldaMicrocode::known(upload_.crc)) {
+    runs_ = AxMicrocode::known(upload_.crc) ? Runs::Ax : wii::AxWiiMicrocode::known(upload_.crc) ? Runs::AxWii : Runs::Zelda;
+    if (runs_ == Runs::Zelda && !ZeldaMicrocode::known(upload_.crc)) {
         throw BusError("DSP microcode with CRC " + hex32(upload_.crc) + " is not modeled", kBase + 0x02);
     }
     microcode_ = upload_;
     start_program(Program::Microcode);  // Dolphin's BootUCode
-    if (runs_ax_) ax_.start(upload_.crc);
+    if (runs_ == Runs::Ax) ax_.start(upload_.crc);
+    else if (runs_ == Runs::AxWii) ax_wii_.start(upload_.crc);
     else zelda_.start(upload_.crc);
 }
 
@@ -132,7 +142,8 @@ void Dsp::receive_mail(std::uint32_t mail) {
     mail_log_.push_back(mail);
     if (mail_log_.size() > kMailLogSize) mail_log_.pop_front();
     if (program_ == Program::Microcode) {
-        if (runs_ax_) ax_.receive(mail);
+        if (runs_ == Runs::Ax) ax_.receive(mail);
+        else if (runs_ == Runs::AxWii) ax_wii_.receive(mail);
         else zelda_.receive(mail);
         return;
     }
@@ -202,7 +213,7 @@ void Dsp::start_aram_dma() {
     const std::uint32_t count = ar_count_ & ~kToMainMemory;
     // The part below 16 MiB is ARAM; the rest is the empty expansion port. The ARAM pointer
     // is only formed when some of the range is in ARAM (never past its end).
-    const std::uint32_t in_aram = ar_ar_ < kAramSize ? std::min(count, kAramSize - ar_ar_) : 0;
+    const std::uint32_t in_aram = ar_ar_ < aram_.size() ? std::min(count, static_cast<std::uint32_t>(aram_.size()) - ar_ar_) : 0;
     std::uint8_t* const main = mem1_.data() + ar_mm_;
     if (ar_count_ & kToMainMemory) {
         writes_.note(ar_mm_, count);
@@ -211,8 +222,8 @@ void Dsp::start_aram_dma() {
     } else if (in_aram) {
         std::copy_n(main, in_aram, aram_.data() + ar_ar_);
     }
-    ar_mm_ = (ar_mm_ + count) & kAddressMask;
-    ar_ar_ = (ar_ar_ + count) & kAddressMask;
+    ar_mm_ = (ar_mm_ + count) & (std::uint32_t{high_mask_} << 16 | kLowMask);
+    ar_ar_ = (ar_ar_ + count) & (std::uint32_t{high_mask_} << 16 | kLowMask);
     ar_count_ &= kToMainMemory;
     control_ |= kDmaBusy;
     sched_.schedule_in(EventType::ArDma, std::uint64_t{count} / 32 * kAramCyclesPer32Bytes);
@@ -314,16 +325,16 @@ void Dsp::write16(std::uint32_t offset, std::uint16_t value) {
         case 0x12: ar_info_ = value & kArInfoMask; return;
         case 0x16: return;  // AR_MODE: no bit is writable (WMASK_NONE); it keeps reading 1
         case 0x1A: ar_refresh_ = value & kArRefreshMask; return;
-        case 0x20: set_high(ar_mm_, value & kHighMask); return;
+        case 0x20: set_high(ar_mm_, value & high_mask_); return;
         case 0x22: set_low(ar_mm_, value & kLowMask); return;
-        case 0x24: set_high(ar_ar_, value & kHighMask); return;
+        case 0x24: set_high(ar_ar_, value & high_mask_); return;
         case 0x26: set_low(ar_ar_, value & kLowMask); return;
         case 0x28: set_high(ar_count_, value & kCountHighMask); return;
         case 0x2A:
             set_low(ar_count_, value & kLowMask);
             start_aram_dma();
             return;
-        case 0x30: set_high(ai_start_, value & kHighMask); return;
+        case 0x30: set_high(ai_start_, value & high_mask_); return;
         case 0x32: set_low(ai_start_, value & kLowMask); return;
         case 0x36: {
             const bool was_enabled = (ai_control_ & kAiEnable) != 0;

@@ -22,15 +22,13 @@ std::string hex32(std::uint32_t value) {
     return text;
 }
 
-enum class BatResult { Hit, Miss, Protection };
-
 // Segment registers (PEM 7.5.1): T, Ks, Kp, N, and the VSID in the low 24 bits.
 constexpr std::uint32_t kSegmentDirect = 0x80000000, kSegmentSupervisorKey = 0x40000000, kSegmentUserKey = 0x20000000,
                         kSegmentNoExecute = 0x10000000;
 
 // The 4 BAT pairs of one side (PEM 7.4). BATU: BEPI (bits 0-14), BL (19-29: block size mask
 // in 128 KiB units), Vs (30), Vp (31). BATL: BRPN (0-14), WIMG (25-28), PP (30-31).
-BatResult bat_lookup(const std::array<std::uint32_t, 8>& bats, bool user, std::uint32_t ea, bool write,
+Gekko::BatResult bat_lookup(const std::array<std::uint32_t, 8>& bats, bool user, std::uint32_t ea, bool write,
                      std::uint32_t& paddr) {
     for (std::size_t i = 0; i < bats.size(); i += 2) {
         const std::uint32_t upper = bats[i], lower = bats[i + 1];
@@ -39,11 +37,37 @@ BatResult bat_lookup(const std::array<std::uint32_t, 8>& bats, bool user, std::u
         if ((ea & mask) != (upper & mask)) continue;
         // PP: 00 no access, 01 and 11 read-only, 10 read/write.
         const std::uint32_t pp = lower & 3;
-        if (pp == 0 || (write && (pp & 1) != 0)) return BatResult::Protection;
+        if (pp == 0 || (write && (pp & 1) != 0)) return Gekko::BatResult::Protection;
         paddr = (lower & mask) | (ea & ~mask);
-        return BatResult::Hit;
+        return Gekko::BatResult::Hit;
     }
-    return BatResult::Miss;
+    return Gekko::BatResult::Miss;
+}
+
+// GekkoState::code_ram and data_ram.
+std::uint32_t ram_shown(const std::array<std::uint32_t, 8>& low, const std::array<std::uint32_t, 8>& high) {
+    // The end of what is shown from `ea` on, up to `end`.
+    const auto shown = [&](std::uint32_t ea, std::uint32_t end) {
+        while (ea < end) {
+            bool found = false;
+            for (std::size_t i = 0; i < 16 && !found; i += 2) {
+                const auto upper = (i < 8 ? low : high)[i & 7], lower = (i < 8 ? low : high)[(i & 7) + 1];
+                if (!(upper & 3u)) continue;
+                const std::uint32_t block = ((upper >> 2) & 0x7FF) << 17 | 0x1FFFF, mask = ~block;
+                if ((ea & mask) != (upper & mask)) continue;
+                if ((upper & 3u) != 3u || (lower & 3u) != 2u || (lower & 0x20u) ||
+                    (lower & mask) != (ea & mask & 0x3FFFFFFFu)) return ea;
+                ea = (ea | block) + 1;
+                found = true;
+            }
+            if (!found) return ea;
+        }
+        return end;
+    };
+    constexpr std::uint32_t kBase = 0x80000000u;
+    if (shown(kBase, kBase + kFullRamSize) != kBase + kFullRamSize) return 0;
+    const auto end = shown(kBase + kMem2Base, kBase + kWiiRamEnd);
+    return end == kBase + kMem2Base ? kFullRamSize : end - kBase;
 }
 
 // The virtual page of `ea`, as the TLB keeps it.
@@ -110,7 +134,7 @@ Gekko::Gekko(CpuBus& bus, std::span<const std::uint8_t> instruction_ram)
 }
 
 void Gekko::set_fastmem(std::span<std::uint8_t> ram) {
-    data_ram_ = ram.first(std::min<std::size_t>(ram.size(), kFullRamSize));
+    data_ram_ = broadway_ ? ram : ram.first(std::min<std::size_t>(ram.size(), kFullRamSize));
 }
 
 void Gekko::reset() {
@@ -145,7 +169,9 @@ int Gekko::step() {
     if ((s_.msr & kMsrIr) != 0) {
         if (fast_ram_address(s_.ibat, s_.pc)) {
             paddr = s_.pc & 0x0FFFFFFFu;
-        } else switch (bat_lookup(s_.ibat, (s_.msr & kMsrPr) != 0, s_.pc, false, paddr)) {
+        } else if (s_.pc - 0x80000000u < s_.code_ram) {
+            paddr = s_.pc & 0x3FFFFFFFu;
+        } else switch (block_lookup(true, s_.pc, false, paddr)) {
         case BatResult::Hit:
             break;
         case BatResult::Miss: {
@@ -196,10 +222,17 @@ void Gekko::advance_timebase(std::uint64_t ticks) {
     if (before >= 0 && ticks > static_cast<std::uint64_t>(before)) s_.decrementer_pending = true;
 }
 
+Gekko::BatResult Gekko::block_lookup(bool instruction, std::uint32_t ea, bool write, std::uint32_t& paddr) const {
+    const bool user = (s_.msr & kMsrPr) != 0;
+    const auto result = bat_lookup(instruction ? s_.ibat : s_.dbat, user, ea, write, paddr);
+    if (result != BatResult::Miss || !broadway_) return result;
+    return bat_lookup(instruction ? s_.ibat4 : s_.dbat4, user, ea, write, paddr);
+}
+
 std::optional<std::uint32_t> Gekko::translate(std::uint32_t ea, bool instruction, bool write) const {
     if ((s_.msr & (instruction ? kMsrIr : kMsrDr)) == 0) return ea;
     std::uint32_t paddr = 0;
-    const BatResult block = bat_lookup(instruction ? s_.ibat : s_.dbat, (s_.msr & kMsrPr) != 0, ea, write, paddr);
+    const BatResult block = block_lookup(instruction, ea, write, paddr);
     if (block == BatResult::Hit) return paddr;
     if (block == BatResult::Protection) return std::nullopt;
     const std::uint32_t segment = s_.sr[ea >> 28];
@@ -213,7 +246,7 @@ std::optional<std::uint32_t> Gekko::translate(std::uint32_t ea, bool instruction
 std::optional<std::uint32_t> Gekko::translate_block(std::uint32_t ea, bool instruction, bool write) const {
     if ((s_.msr & (instruction ? kMsrIr : kMsrDr)) == 0) return ea;
     std::uint32_t paddr = 0;
-    if (bat_lookup(instruction ? s_.ibat : s_.dbat, (s_.msr & kMsrPr) != 0, ea, write, paddr) != BatResult::Hit)
+    if (block_lookup(instruction, ea, write, paddr) != BatResult::Hit)
         return std::nullopt;
     return paddr;
 }
@@ -282,7 +315,7 @@ void Gekko::invalidate_tlb(std::uint32_t ea) {
 std::optional<std::uint32_t> Gekko::try_data_address(std::uint32_t ea, bool write) noexcept {
     if ((s_.msr & kMsrDr) == 0) return ea;
     std::uint32_t paddr = 0;
-    const BatResult block = bat_lookup(s_.dbat, (s_.msr & kMsrPr) != 0, ea, write, paddr);
+    const BatResult block = block_lookup(false, ea, write, paddr);
     if (block == BatResult::Hit) return paddr;
     if (block == BatResult::Protection) return std::nullopt;
     try {
@@ -295,11 +328,12 @@ std::optional<std::uint32_t> Gekko::try_data_address(std::uint32_t ea, bool writ
 std::uint32_t Gekko::data_address(std::uint32_t ea, bool write) {
     if ((s_.msr & kMsrDr) == 0) return ea;
     if (fast_ram_address(s_.dbat, ea)) return ea & 0x0FFFFFFFu;
+    if (ea - 0x80000000u < s_.data_ram) return ea & 0x3FFFFFFFu;
     // DBAT0 covers cached RAM, DBAT1 the uncached SDK alias including the GX pipe.
     if ((ea >> 28) == 0xC && maps_fast_ram(s_.dbat) && s_.dbat[2] == 0xC0001FFFu && s_.dbat[3] == 0x2Au)
         return ea & 0x0FFFFFFFu;
     std::uint32_t paddr = 0;
-    const BatResult result = bat_lookup(s_.dbat, (s_.msr & kMsrPr) != 0, ea, write, paddr);
+    const BatResult result = block_lookup(false, ea, write, paddr);
     if (result == BatResult::Hit) return paddr;
     const PageResult page = result == BatResult::Miss ? page_lookup(ea, false, write, paddr) : PageResult::Protection;
     if (page == PageResult::Hit) return paddr;
@@ -414,7 +448,7 @@ void Gekko::keep_fetched_line(std::uint32_t ea) {
     if (!data || !code) return;
     KeptLine line{.at = *data & ~31u};
     if (line.at + kNearCode < (*code & ~31u) || line.at > *code + kNearCode) return;
-    if (std::uint64_t{line.at} + 32 > Memory::kMem1Size) return;
+    if (!is_ram(line.at, 32, broadway_ ? kWiiRamEnd : kFullRamSize)) return;
     for (std::uint32_t i = 0; i < line.words.size(); ++i) line.words[i] = bus_.read32(line.at + i * 4);
     // Cleared again: what was kept is still what the cache has.
     if (std::ranges::all_of(line.words, [](std::uint32_t word) { return word == 0; })) return;
@@ -454,7 +488,7 @@ bool Gekko::try_read_spr(int number, std::uint32_t& value) const {
     case spr::kTblWrite: value = static_cast<std::uint32_t>(s_.tb); return true;
     case spr::kTbu:
     case spr::kTbuWrite: value = static_cast<std::uint32_t>(s_.tb >> 32); return true;
-    case spr::kPvr: value = kPvr; return true;
+    case spr::kPvr: value = broadway_ ? kBroadwayPvr : kPvr; return true;
     case spr::kHid0: value = s_.hid0; return true;
     case spr::kHid1: value = s_.hid1; return true;
     case spr::kHid2: value = s_.hid2; return true;
@@ -468,6 +502,8 @@ bool Gekko::try_read_spr(int number, std::uint32_t& value) const {
     if (in(spr::kSprg0, 4)) value = s_.sprg[static_cast<std::size_t>(number - spr::kSprg0)];
     else if (in(spr::kIbat0u, 8)) value = s_.ibat[static_cast<std::size_t>(number - spr::kIbat0u)];
     else if (in(spr::kDbat0u, 8)) value = s_.dbat[static_cast<std::size_t>(number - spr::kDbat0u)];
+    else if (broadway_ && in(spr::kIbat4u, 8)) value = s_.ibat4[static_cast<std::size_t>(number - spr::kIbat4u)];
+    else if (broadway_ && in(spr::kDbat4u, 8)) value = s_.dbat4[static_cast<std::size_t>(number - spr::kDbat4u)];
     else if (in(spr::kGqr0, 8)) value = s_.gqr[static_cast<std::size_t>(number - spr::kGqr0)];
     else if (in(spr::kMmcr0, spr::kPerfMonitorCount))
         value = s_.perf_monitor[static_cast<std::size_t>(number - spr::kMmcr0)];
@@ -525,8 +561,19 @@ bool Gekko::try_write_spr(int number, std::uint32_t value) {
     default: break;
     }
     if (in(spr::kSprg0, 4)) s_.sprg[static_cast<std::size_t>(number - spr::kSprg0)] = value;
-    else if (in(spr::kIbat0u, 8)) s_.ibat[static_cast<std::size_t>(number - spr::kIbat0u)] = value;
-    else if (in(spr::kDbat0u, 8)) s_.dbat[static_cast<std::size_t>(number - spr::kDbat0u)] = value;
+    else if (in(spr::kIbat0u, 8)) {
+        s_.ibat[static_cast<std::size_t>(number - spr::kIbat0u)] = value;
+        if (broadway_) s_.code_ram = ram_shown(s_.ibat, s_.ibat4);
+    } else if (in(spr::kDbat0u, 8)) {
+        s_.dbat[static_cast<std::size_t>(number - spr::kDbat0u)] = value;
+        if (broadway_) s_.data_ram = ram_shown(s_.dbat, s_.dbat4);
+    } else if (broadway_ && in(spr::kIbat4u, 8)) {
+        s_.ibat4[static_cast<std::size_t>(number - spr::kIbat4u)] = value;
+        s_.code_ram = ram_shown(s_.ibat, s_.ibat4);
+    } else if (broadway_ && in(spr::kDbat4u, 8)) {
+        s_.dbat4[static_cast<std::size_t>(number - spr::kDbat4u)] = value;
+        s_.data_ram = ram_shown(s_.dbat, s_.dbat4);
+    }
     else if (in(spr::kGqr0, 8)) s_.gqr[static_cast<std::size_t>(number - spr::kGqr0)] = value;
     // The performance monitor: PMC1-4 and SIA are stored and read back. Counting is not
     // modeled (Dolphin's UpdatePerformanceMonitor counts some events and can raise the
@@ -574,7 +621,7 @@ void Gekko::locked_cache_dma() {
                        cache);
     const bool to_cache = (s_.dmal & 0x10) != 0;
     const std::uint32_t from = to_cache ? memory : cache, to = to_cache ? cache : memory;
-    if (auto* const scratch = bus_.locked_cache(); scratch && std::uint64_t{memory} + bytes <= data_ram_.size()) {
+    if (auto* const scratch = bus_.locked_cache(); scratch && is_ram(memory, bytes, data_ram_.size())) {
         auto* const ram = data_ram_.data() + memory;
         auto* const kept = scratch + (cache - kCacheBase);
         if (to_cache) {

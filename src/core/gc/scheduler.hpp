@@ -23,6 +23,7 @@ enum class EventType : std::uint8_t {
     DspMail,     // the DSP answers a command list
     CardDone,    // the memory card erased or programmed
     CardDma,     // a DMA with the memory card finishes
+    Ios,         // the Wii's IOS has something to do
     Count,
 };
 

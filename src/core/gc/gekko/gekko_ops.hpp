@@ -33,6 +33,14 @@ inline bool maps_fast_ram(const std::array<std::uint32_t, 8>& bats) {
 // The SDK splits cached MEM1 across DBAT0 (16 MiB) and DBAT2 (8 MiB).
 // DBAT1 must not shadow the second range. The IPL uses one large DBAT0.
 inline constexpr std::uint32_t kFullRamSize = 0x01800000u;
+// The Wii's MEM2, in physical addresses. A span of its whole memory starts at physical 0 and goes
+// through the hole between both, where nothing but devices is.
+inline constexpr std::uint32_t kMem2Base = 0x10000000u, kMem2Size = 0x04000000u;
+inline constexpr std::uint32_t kWiiRamEnd = kMem2Base + kMem2Size;
+// Whether `bytes` at `physical` are RAM, in a memory of `size`.
+inline constexpr bool is_ram(std::uint32_t physical, std::uint32_t bytes, std::size_t size) {
+    return std::uint64_t{physical} + bytes <= size && (physical >= kMem2Base || std::uint64_t{physical} + bytes <= kFullRamSize);
+}
 inline bool maps_upper_ram(const std::array<std::uint32_t, 8>& bats) {
     return bats[0] == 0x80001FFFu ||
            (bats[2] == 0xC0001FFFu && bats[4] == 0x810000FFu && bats[5] == 0x01000002u);
@@ -84,6 +92,11 @@ private:
     template<typename T>
     static std::uint8_t* direct(Gekko& cpu, std::uint32_t ea) {
         const auto offset = ea - 0x80000000u;
+        if (cpu.s_.data_ram) {
+            const bool inside = (cpu.s_.msr & Gekko::kMsrDr) && std::uint64_t{offset} + sizeof(T) <= cpu.s_.data_ram &&
+                                !cpu.data_ram_.empty();
+            return inside ? cpu.data_ram_.data() + offset : nullptr;
+        }
         if (std::uint64_t{offset} + sizeof(T) > cpu.data_ram_.size() ||
             !(cpu.s_.msr & Gekko::kMsrDr) || !maps_fast_ram(cpu.s_.dbat)) return nullptr;
         if (offset > kFastRamSize - sizeof(T) && !maps_upper_ram(cpu.s_.dbat)) return nullptr;
@@ -127,7 +140,7 @@ public:
                                  std::size_t size) noexcept {
         if ((ea & (std::min(bytes, 4u) - 1)) != 0 || (ea & 4095) + bytes > 4096) return nullptr;
         const auto at = cpu.try_data_address(ea, store);
-        if (!at || std::uint64_t{*at} + bytes > size) return nullptr;
+        if (!at || !is_ram(*at, bytes, size)) return nullptr;
         if (store) {
             const auto& writes = cpu.bus_.mem1_writes();
             if (writes.code_lines && (writes.code_lines[*at >> Mem1Writes::line_shift] ||

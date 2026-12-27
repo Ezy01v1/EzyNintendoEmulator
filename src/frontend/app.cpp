@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "app_state.hpp"
+#include "gc/disc.hpp"
 
 namespace ezy::frontend {
 
@@ -313,6 +314,19 @@ void App::handle(const SDL_Event& event) {
             nav_.stick(stick_x_, stick_y_, now());
             break;
         }
+        case SDL_EVENT_MOUSE_MOTION:
+            if (playing()) {
+                int w = 0, h = 0;
+                SDL_GetWindowSize(window_, &w, &h);
+                const float width = static_cast<float>(w), height = static_cast<float>(h), aspect = session_->aspect();
+                const float k = std::min(width / aspect, height);
+                if (k > 0) session_->pointer((event.motion.x - (width - k * aspect) / 2) / (k * aspect), (event.motion.y - (height - k) / 2) / k);
+            }
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (playing() && (event.button.button == SDL_BUTTON_LEFT || event.button.button == SDL_BUTTON_RIGHT))
+                session_->pad_button(event.button.button == SDL_BUTTON_LEFT ? PadButton::A : PadButton::B, event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+            break;
         default: break;
     }
 }
@@ -541,7 +555,7 @@ std::vector<const Game*> App::recent_games() const {
     for (const auto& [time, game] : played) out.push_back(game);
     if (out.empty()) {
         for (const Game& game : games_) {
-            if (game.console != Console::Wii) out.push_back(&game);
+            out.push_back(&game);
         }
     }
     if (out.size() > 4) out.resize(4);
@@ -724,12 +738,11 @@ void App::draw_library() {
 }
 
 void App::draw_tabs() {
-    constexpr std::string_view kSoon = "Pr\xC3\xB3ximamente";
     std::vector<std::pair<float, float>> places;  // x and width of each pill
     float total = 0;
     for (int i = 0; i <= kConsoles; ++i) {
         const auto name = i == 0 ? std::string_view("Todos") : console_name(static_cast<Console>(i - 1));
-        const float w = ui_.text_width(name, Type::Body) + 48 + (i == kConsoles ? ui_.text_width(kSoon, Type::Body) + 14 : 0);
+        const float w = ui_.text_width(name, Type::Body) + 48;
         places.emplace_back(total, w);
         total += w + 8;
     }
@@ -738,10 +751,9 @@ void App::draw_tabs() {
     ui_.fill({left + ui_.animate("tab-x", active.first), y, ui_.animate("tab-w", active.second), 56}, colors::kBrand, 28);
     for (int i = 0; i <= kConsoles; ++i) {
         const auto& [x, w] = places[static_cast<std::size_t>(i)];
-        const bool on = i == tab_, soon = i == kConsoles;
+        const bool on = i == tab_;
         const auto name = i == 0 ? std::string_view("Todos") : console_name(static_cast<Console>(i - 1));
-        const float used = ui_.text(left + x + 24, y + 11, name, Type::Body, on ? colors::kInk : soon ? colors::kFaint : colors::kCream);
-        if (soon) ui_.text(left + x + 24 + used + 14, y + 11, kSoon, Type::Body, on ? colors::kInk : colors::kFaint);
+        ui_.text(left + x + 24, y + 11, name, Type::Body, on ? colors::kInk : colors::kCream);
     }
     ui_.pad_button(left - 76, y + 28, "LB");
     ui_.pad_button(left + total + 12, y + 28, "RB");
@@ -831,8 +843,6 @@ void App::draw_grid() {
     const auto console = static_cast<Console>(tab_ - 1);
     const float title = ui_.text(Ui::kMargin, 146, console_name(console), Type::Title, colors::kCream);
     ui_.text(Ui::kMargin + title + 24, 162, games_text(games.size()), Type::Body, colors::kDim);
-    if (console == Console::Wii)
-        ui_.text(Ui::kMargin + title + 170, 162, "Los juegos de Wii todav\xC3\xAD" "a no funcionan.", Type::Body, colors::kDim);
 
     const int columns = grid_columns(), count = static_cast<int>(games.size()) + 1;
     const Box cell = grid_cell();
@@ -849,8 +859,7 @@ void App::draw_grid() {
         const std::string key = "grid" + std::to_string(i);
         if (i + 1 < count) {
             const Game& game = *games[static_cast<std::size_t>(i)];
-            const Box drawn = draw_tile(game, box, focused, key);
-            if (console == Console::Wii) ui_.fill(drawn, IM_COL32(12, 8, 10, 150));
+            draw_tile(game, box, focused, key);
             ui_.paragraph(box.x, box.y + box.h + 18, box.w, game.title, Type::Body, focused ? colors::kCream : colors::kDim, 2);
         } else {
             const float grow = ui_.animate(key, focused ? 1.0F : 0.0F);
@@ -892,7 +901,7 @@ void App::draw_no_games() {
     where += settings_.folders.size() == 1 ? settings_.folders.front() : std::to_string(settings_.folders.size()) + " carpetas";
     ui_.paragraph(cx - 700, 330, 1400, where + " y sus subcarpetas. Estos son los archivos que reconozco:", Type::Strong, colors::kDim, 2, Align::Center);
     constexpr std::array<std::pair<Console, std::string_view>, 4> kFormats = {
-        {{Console::GameBoy, ".gb  .gbc"}, {Console::Gba, ".gba"}, {Console::N64, ".z64  .v64  .n64"}, {Console::GameCube, ".iso  .gcm"}}};
+        {{Console::GameBoy, ".gb  .gbc"}, {Console::Gba, ".gba"}, {Console::N64, ".z64  .v64  .n64"}, {Console::GameCube, ".iso  .gcm  .wbfs"}}};
     for (std::size_t i = 0; i < kFormats.size(); ++i) {
         const Box box{cx - 440 + static_cast<float>(i % 2) * 450, 470 + static_cast<float>(i / 2) * 104, 430, 88};
         ui_.fill(box, colors::kPanel, 10);
@@ -916,11 +925,10 @@ void App::open_options(const Game& game) {
 std::vector<App::Item> App::option_items() {
     const Game game = *chosen_;
     const GameRecord now_ = record(game);
-    const bool playable = game.console != Console::Wii;
     const int slot = sample_ ? 0 : latest_slot(game);
     std::vector<Item> items;
-    items.push_back({"Jugar", [this, game] { pop(); play(game); }, playable});
-    items.push_back({"Continuar partida guardada", [this, game, slot] { pop(); play(game, slot); }, playable && slot >= 0});
+    items.push_back({"Jugar", [this, game] { pop(); play(game); }, true});
+    items.push_back({"Continuar partida guardada", [this, game, slot] { pop(); play(game, slot); }, slot >= 0});
     items.push_back({now_.favorite ? "Quitar de favoritos" : "A\xC3\xB1" "adir a favoritos", [this, game] {
                          auto& entry = edit_record(game);
                          entry.favorite = !entry.favorite;
@@ -928,7 +936,7 @@ std::vector<App::Item> App::option_items() {
                          refresh_games();
                      }});
     items.push_back({"Cambiar portada", [this, game] { open_browser(game); }});
-    items.push_back({"Ajustes de este juego", [this, game] { open_settings(game); }, playable});
+    items.push_back({"Ajustes de este juego", [this, game] { open_settings(game); }, true});
     items.push_back({"Quitar de la biblioteca", [this, game] {
                          ask({"\xC2\xBFQuitar de la biblioteca?",
                               game.title + " dejar\xC3\xA1 de aparecer. El archivo no se borra; para recuperarlo, a\xC3\xB1" "ade otra vez su carpeta.",
@@ -1094,10 +1102,6 @@ void App::draw_search() {
 // ---- Playing --------------------------------------------------------------------------------
 
 void App::play(const Game& game, int slot) {
-    if (game.console == Console::Wii) {
-        ask({"Wii todav\xC3\xAD" "a no funciona", "EzyNintendo ya reconoce sus juegos, pero a\xC3\xBAn no puede abrirlos.", {{"Entendido", {}}}});
-        return;
-    }
     loading_ = game;
     loading_slot_ = slot;
     loading_frames_ = 0;
@@ -1111,6 +1115,14 @@ void App::open_session() {
     session_ = GameSession::open(game, entry.image.value_or(settings_.image), renderer_, folder_, settings_.rumble);
     if (!session_) {
         pop();
+        auto lock = gc::Disc::Lock::None;
+        if (game.console == Console::Wii) (void)gc::Disc::open(game.path, &lock);
+        if (lock != gc::Disc::Lock::None) {
+            ask({lock == gc::Disc::Lock::NoKey ? "Falta la clave de la Wii" : "La clave de la Wii no es correcta",
+                 game.title + " est\xC3\xA1 cifrado, como en el disco. Pon la clave com\xC3\xBAn de tu consola en un archivo common-key.bin, en la misma "
+                              "carpeta del juego. Las copias en formato NKit no la necesitan.", {{"Entendido", {}}}});
+            return;
+        }
         ask({"No se pudo abrir el juego", game.title + " est\xC3\xA1 da\xC3\xB1" "ado, incompleto o ya no est\xC3\xA1 en su carpeta.", {{"Entendido", {}}}});
         return;
     }

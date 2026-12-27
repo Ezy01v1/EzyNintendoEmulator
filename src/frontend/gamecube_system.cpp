@@ -17,6 +17,7 @@
 #include "gc/disc.hpp"
 #include "gc/gx/deferred_copies.hpp"
 #include "gc/gekko/gekko_jit.hpp"
+#include "gc/wii/bluetooth.hpp"
 
 namespace ezy::frontend {
 
@@ -25,6 +26,8 @@ namespace {
 // Controller buttons, in gc::PadState's layout (the SI poll's first word).
 constexpr std::uint16_t kStart = 0x1000, kY = 0x0800, kX = 0x0400, kB = 0x0200, kA = 0x0100, kL = 0x0040,
                         kR = 0x0020, kZ = 0x0010, kUp = 0x0008, kDown = 0x0004, kRight = 0x0002, kLeft = 0x0001;
+// Of the Xbox pad, for the Wii: the GameCube's has none of these.
+constexpr std::uint16_t kLb = 0x2000, kView = 0x4000, kGameCubeButtons = 0x1F7F;
 
 struct KeyBinding {
     SDL_Scancode key;
@@ -56,13 +59,15 @@ struct PadBinding {
     SDL_GamepadButton button;
     std::uint16_t bit;
 };
-constexpr std::array<PadBinding, 10> kPadMap = {{
+constexpr std::array<PadBinding, 12> kPadMap = {{
     {SDL_GAMEPAD_BUTTON_SOUTH, kA},
     {SDL_GAMEPAD_BUTTON_EAST, kB},
     {SDL_GAMEPAD_BUTTON_WEST, kX},
     {SDL_GAMEPAD_BUTTON_NORTH, kY},
     {SDL_GAMEPAD_BUTTON_START, kStart},
     {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kZ},
+    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kLb},
+    {SDL_GAMEPAD_BUTTON_BACK, kView},
     {SDL_GAMEPAD_BUTTON_DPAD_UP, kUp},
     {SDL_GAMEPAD_BUTTON_DPAD_DOWN, kDown},
     {SDL_GAMEPAD_BUTTON_DPAD_LEFT, kLeft},
@@ -100,7 +105,7 @@ std::unique_ptr<gc::gx::Backend> make_gx_backend(bool anisotropic, const std::fi
 std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::path& disc, bool cpu_jit,
                                                        bool idle_skip, bool threaded_gx, bool anisotropic,
                                                        bool async_copies, const std::filesystem::path& shader_cache, int scale,
-                                                       const std::filesystem::path& card, bool textures) {
+                                                       const std::filesystem::path& card, bool textures, WiiOptions wii) {
     // On by default: where one is missing, the game still runs, slower.
     if (cpu_jit && !gc::GekkoJit::available()) {
         std::cerr << "Warning: the GameCube CPU JIT is unavailable in this build; interpreting.\n";
@@ -131,6 +136,8 @@ std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::pa
     std::unique_ptr<GameCubeSystem> system(new GameCubeSystem(disc, std::move(machine), cpu_jit, idle_skip, threaded_gx, anisotropic,
                                                               async_copies, shader_cache, scale, card));
     system->textures_ = textures;
+    system->wii_ = wii;
+    system->set_up_wii();
     system->load_textures();
     return system;
 }
@@ -146,7 +153,34 @@ void GameCubeSystem::guarded(F&& body) {
     }
 }
 
+void GameCubeSystem::set_up_wii() {
+    if (!gc_->wii()) return;
+    std::error_code ec;
+    const auto folder = shader_cache_.empty() ? std::filesystem::temp_directory_path(ec) / "ezyemu-wii" : shader_cache_.parent_path() / "wii";
+    gc_->ios()->set_folder(folder, wii_.wide);
+    wii_input_ = WiiInput(wii_.pad == WiiPad::Auto ? wii_pad_for(gc_->disc().game_id()) : wii_.pad);
+}
+
+bool GameCubeSystem::rumble() const { return plays_remote() ? gc_->ios()->bluetooth().rumble(0) : gc_->pad_motor(); }
+
+XboxState GameCubeSystem::xbox_state() const {
+    const auto held = static_cast<std::uint16_t>(key_buttons_ | pad_buttons_);
+    const auto on = [&](std::uint16_t bit) { return (held & bit) != 0; };
+    const auto stick = [](std::int16_t pad, bool negative, bool positive) {
+        if (std::abs(int{pad}) >= kPadDeadZone) return std::clamp(static_cast<float>(pad) / 32767.0F, -1.0F, 1.0F);
+        return (positive ? 1.0F : 0.0F) - (negative ? 1.0F : 0.0F);
+    };
+    return {.a = on(kA), .b = on(kB), .x = on(kX), .y = on(kY), .lb = on(kLb), .rb = on(kZ), .view = on(kView), .menu = on(kStart),
+            .up = on(kUp), .down = on(kDown), .left = on(kLeft), .right = on(kRight),
+            .lt = key_l_ || pad_l_ > 16000, .rt = key_r_ || pad_r_ > 16000,
+            .left_x = stick(pad_x_, (stick_keys_ & 4) != 0, (stick_keys_ & 8) != 0),
+            .left_y = -stick(pad_y_, (stick_keys_ & 1) != 0, (stick_keys_ & 2) != 0),
+            .right_x = stick(pad_cx_, (c_keys_ & 4) != 0, (c_keys_ & 8) != 0),
+            .right_y = -stick(pad_cy_, (c_keys_ & 1) != 0, (c_keys_ & 2) != 0)};
+}
+
 void GameCubeSystem::run_frame() {
+    if (plays_remote()) gc_->ios()->bluetooth().set_remote(0, wii_input_.next(xbox_state()));
     guarded([this] { gc_->run_field(); });
     if (card_ && gc_->exi().card()) card_->update(*gc_->exi().card());
     collect_audio();
@@ -230,6 +264,7 @@ void GameCubeSystem::reset() {
                 card_.emplace(card_->path());  // the new card counts its writes from 0
                 insert_card();
             }
+            set_up_wii();
             load_code();
             load_textures();
             gc_->dsp().collect_samples(true);
@@ -244,8 +279,9 @@ void GameCubeSystem::reset() {
 }
 
 void GameCubeSystem::update_pad() {
+    if (plays_remote()) return;  // run_frame() looks
     gc::PadState pad;
-    pad.buttons = static_cast<std::uint16_t>(key_buttons_ | pad_buttons_);
+    pad.buttons = static_cast<std::uint16_t>((key_buttons_ | pad_buttons_) & kGameCubeButtons);
     pad.stick_x = stick_byte(pad_x_, (stick_keys_ & 4) != 0, (stick_keys_ & 8) != 0, false);
     pad.stick_y = stick_byte(pad_y_, (stick_keys_ & 2) != 0, (stick_keys_ & 1) != 0, true);
     pad.c_x = stick_byte(pad_cx_, (c_keys_ & 4) != 0, (c_keys_ & 8) != 0, false);

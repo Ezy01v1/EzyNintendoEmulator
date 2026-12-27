@@ -11,6 +11,7 @@
 #include "gc/dsp_ax.hpp"
 #include "gc/dsp_zelda.hpp"
 #include "gc/mmio.hpp"
+#include "gc/wii/dsp_ax_wii.hpp"
 
 namespace ezy::gc {
 
@@ -82,6 +83,7 @@ public:
     void set_mem1_writes(Mem1Writes writes) {
         writes_ = writes;
         ax_.set_mem1_writes(writes);
+        ax_wii_.set_mem1_writes(writes);
         zelda_.set_mem1_writes(writes);
     }
     static constexpr std::uint32_t kAramSize = 0x01000000;
@@ -153,7 +155,10 @@ private:
     std::span<std::uint8_t> mem1_;
     Mem1Writes writes_;
     const Ai& ai_;
-    std::vector<std::uint8_t> aram_;
+    // On the Wii there is none: the same transfers go to and from MEM2.
+    std::vector<std::uint8_t> aram_storage_;
+    std::span<std::uint8_t> aram_;
+    std::uint16_t high_mask_;  // of an address in main memory
 
     std::uint16_t control_;
     std::uint64_t init_code_done_ = 0;  // when INITCODE reads 0 again
@@ -176,7 +181,8 @@ private:
     std::optional<MicrocodeUpload> microcode_;
     ZeldaMicrocode zelda_;
     AxMicrocode ax_;
-    bool runs_ax_ = false;          // which of the two is the microcode
+    wii::AxWiiMicrocode ax_wii_;
+    enum class Runs : std::uint8_t { Zelda, Ax, AxWii } runs_ = Runs::Zelda;  // which of them is the microcode
     std::uint32_t mail_due_ = 0;    // what EventType::DspMail sends
 
     // ARAM controller and DMA.

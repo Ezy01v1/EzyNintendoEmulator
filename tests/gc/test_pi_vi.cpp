@@ -420,7 +420,8 @@ TEST_CASE("MI accepts its protection registers and masks its interrupt") {
     CHECK(mi.read16(0x24) == 0xBEEF);
     CHECK_THROWS_AS(mi.read16(0x26), ezy::gc::BusError);
     CHECK_THROWS_AS(mi.read16(0x12), ezy::gc::BusError);
-    CHECK_THROWS_AS(mi.read16(0x32), ezy::gc::BusError);
+    CHECK(mi.read16(0x32) == 0);
+    CHECK_THROWS_AS(mi.read16(0x26), ezy::gc::BusError);
 }
 
 // The real game, only on a machine that has it. Since Task 7 the boot runs into the game's

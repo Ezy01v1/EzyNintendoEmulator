@@ -36,6 +36,7 @@ std::uint16_t Mi::read16(std::uint32_t offset) {
     if (offset & 1) unmodeled("misaligned read", offset);
     if (store_only(offset) || offset == 0x1C) return regs_[offset / 2];
     if (offset == 0x1E) return cause_;
+    if (offset >= 0x32 && offset <= 0x5A) return 0;  // the counters of use, which count nothing
     unmodeled("read", offset);
 }
 

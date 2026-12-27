@@ -417,6 +417,20 @@ TEST_CASE("small copies on a page that the guest never leaves alone") {
         CHECK(at(kAt + 0x7F0) == expected[kAt + 0x7F0]);
         CHECK(n.resolved == resolved + 1);
     }
+    SUBCASE("or also then, if they may come late") {
+        deferred.allow_late(true);
+        for (unsigned round = 0; round < 16; ++round) {
+            copy(round);
+            for (std::uint32_t i = 0; i < 20; ++i) (void)at(0x40000 + i);
+            (void)at(kAt + 0x40);
+        }
+        const auto faults = n.faults;
+        copy(20);
+        use_page();
+        CHECK(n.faults == faults);
+        for (int i = 0; i < gx::DeferredCopies::kEdgeFields; ++i) deferred.end_field();
+        CHECK(std::ranges::equal(ram.bytes(), expected));
+    }
     deferred.resolve_all();
     CHECK(std::ranges::equal(ram.bytes(), expected));
 }
@@ -577,6 +591,81 @@ TEST_CASE("the texture cache draws from a deferred copy without MEM1") {
     CHECK(p.n().gpu_textures == 4);
     p.deferred.resolve_all();
     CHECK((p.a == p.b));
+}
+
+TEST_CASE("of two copies at an address the texture cache draws from the newer one") {
+    if (!gx::DeferredCopies::available()) return;
+    Pair p;
+    gx::TextureCache sync(*p.sync), async(*p.async);
+    async.set_before_read([&](std::uint32_t at, std::size_t n) { p.deferred.prepare_access(at, n); });
+    async.set_resident([&](std::uint32_t at, TextureFormat f, int w, int h, unsigned levels) {
+        return p.deferred.texture(at, f, w, h, levels);
+    });
+    p.copy(0x20000, {0, 0, 256, 256}, 2048, kRgb565);
+    p.fill(50);
+    p.copy(0x20000, {0, 0, 128, 128}, 1024, kRgb565);
+    p.bp(0x88, 4u << 20 | 127u | 127u << 10);
+    p.bp(0x94, 0x20000 >> 5);
+    CHECK((show(*p.sync, sync.get(p.sa, 0), 128, 128) == show(*p.async, async.get(p.sb, 0), 128, 128)));
+    CHECK(p.n().gpu_textures == 1);
+    CHECK(p.n().resolved == 0);
+    p.fill(51);
+    p.copy(0x24000, {0, 0, 128, 128}, 1024, kRgb565);  // over the end of the second and more of the first
+    CHECK(p.n().resolved == 0);
+    p.deferred.resolve_all();
+    CHECK((p.a == p.b));
+}
+
+TEST_CASE("copies into a part of a texture are drawn over the rest of it") {
+    if (!gx::DeferredCopies::available()) return;
+    GuestRam ram(0x100000);
+    REQUIRE(!ram.alias().empty());
+    const auto sync = gx::make_d3d11_backend(true), async = gx::make_d3d11_backend(true);
+    std::vector<std::uint8_t> expected(0x100000);
+    constexpr std::uint32_t kAt = 0x20060, kStride = 2048, kRgb5a3 = 10u << 3;
+    for (std::uint32_t i = 0; i < 256 * 256 * 2; ++i) expected[kAt + i] = static_cast<std::uint8_t>(i * 7 + i / 1024);
+    std::ranges::copy(expected, ram.data());
+    gx::State sa{expected}, sb{ram.alias()};
+    gx::DeferredCopies deferred{*async, ram.bytes(), ram.alias()};
+    gx::TextureCache cache_a(*sync), cache_b(*async);
+    cache_b.set_before_read([&](std::uint32_t at, std::size_t n) { deferred.prepare_access(at, n); });
+    cache_b.set_resident([&](std::uint32_t at, TextureFormat f, int w, int h, unsigned levels) { return deferred.texture(at, f, w, h, levels); });
+    cache_b.set_overlay({[&](std::uint32_t at, TextureFormat f, int w, int h) { return deferred.can_overlay(at, f, w, h); },
+                         [&](std::uint32_t at, TextureFormat f, int w, int h, gx::TextureHandle base, std::uint64_t version) {
+                             return deferred.overlay(at, f, w, h, base, version);
+                         }});
+    const auto bp = [&](std::uint8_t reg, std::uint32_t value) {
+        for (auto* state : {&sa, &sb}) state->load_bp(std::uint32_t{reg} << 24 | value);
+    };
+    bp(0x53, 21u << 12 | 22u << 18), bp(0x54, 21), bp(0x4E, 256);
+    bp(0x88, 5u << 20 | 255u | 255u << 10);
+    bp(0x94, kAt >> 5);
+    const auto copy = [&](int x, int y, int height, std::uint32_t command) {
+        bp(0x49, static_cast<std::uint32_t>(x | y << 10));
+        bp(0x4A, static_cast<std::uint32_t>(31 | (height - 1) << 10));
+        bp(0x4B, (kAt + static_cast<std::uint32_t>(y / 4) * kStride + static_cast<std::uint32_t>(x) * 8) >> 5);
+        bp(0x4D, kStride >> 5);
+        gx::efb_copy(sa, *sync, expected, command, 0);
+        gx::efb_copy(sb, *async, ram.bytes(), command, 0, {}, &deferred);
+    };
+    const auto same = [&] { return show(*sync, cache_a.get(sa, 0), 256, 256) == show(*async, cache_b.get(sb, 0), 256, 256); };
+    for (unsigned i = 0; i < 4; ++i) {
+        fill_efb(*sync, 60 + i), fill_efb(*async, 60 + i);
+        copy(32, 64, 32, kRgb5a3), copy(64, 64, 32, kRgb5a3), copy(128, 200, 32, kRgb5a3);
+        CHECK(same());
+        CHECK(same());
+        CHECK(deferred.counters().resolved == 0);
+    }
+    // The rest of it changes.
+    expected[kAt + 0x18] ^= 0x55, ram.bytes()[kAt + 0x18] ^= 0x55;
+    CHECK(same());
+    CHECK(deferred.counters().resolved == 0);
+    // With a copy of another format there it cannot be done.
+    copy(0, 0, 8, kRgb565);
+    CHECK(same());
+    CHECK(deferred.counters().resolved == 4);
+    deferred.resolve_all();
+    CHECK(std::ranges::equal(ram.bytes(), expected));
 }
 
 // Spider-Man 2 copies the screen in four parts to one texture, and an environment map with its

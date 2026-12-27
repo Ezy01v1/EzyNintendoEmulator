@@ -22,6 +22,7 @@ enum class MmioBlock : std::uint8_t {
     Si,   // 0x0C006400 serial interface
     Exi,  // 0x0C006800 external interface
     Ai,   // 0x0C006C00 audio interface
+    Ipc,  // 0x0D000000 Hollywood's own registers (the Wii)
     Count,
 };
 

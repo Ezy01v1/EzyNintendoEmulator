@@ -23,6 +23,8 @@
 #include "gc/scheduler.hpp"
 #include "gc/si.hpp"
 #include "gc/vi.hpp"
+#include "gc/wii/hollywood.hpp"
+#include "gc/wii/ios.hpp"
 
 namespace ezy::gc {
 
@@ -58,7 +60,9 @@ struct InstructionProfile {
 };
 
 // The machine (design, "Runner y ezyemu"): the Gekko, MEM1, the scheduler and the
-// peripherals, wired as the hardware is.
+// peripherals, wired as the hardware is. With a Wii disc, that console: the same machine with a CPU
+// and a memory half as fast again, MEM2, and IOS behind Hollywood (gc/wii). The devices' time is
+// that of the GameCube's CPU in both.
 class GameCube {
 public:
     // Opens the disc, builds the machine and HLE-boots it. nullptr (reason on stderr) when
@@ -150,6 +154,9 @@ public:
     }
     gx::Backend& backend() { return *backend_; }
     Disc& disc() { return *disc_; }
+    [[nodiscard]] bool wii() const { return ios_ != nullptr; }
+    // Of a Wii; nullptr on a GameCube.
+    [[nodiscard]] wii::Ios* ios() { return ios_.get(); }
 
 private:
     GameCube(std::unique_ptr<Disc> disc, std::unique_ptr<gx::Backend> backend);
@@ -158,6 +165,8 @@ private:
     void record_pc(std::uint32_t pc);
     void dispatch_due_events();
     void retire(std::uint32_t cycles);
+    // How many of the CPU's cycles pass until the scheduler has advanced `ticks`.
+    [[nodiscard]] std::uint64_t cycles_for(std::uint64_t ticks) const;
     [[nodiscard]] std::uint64_t cycles_until_interrupt() const;
     [[nodiscard]] bool worth_native(std::uint32_t pc, std::uint32_t before);
     std::uint32_t run_jit_block(std::uint32_t& last);
@@ -187,6 +196,9 @@ private:
     Exi exi_;
     Ai ai_;
     Dsp dsp_;  // after ai_: its AI DMA plays at the AI's rate
+    std::unique_ptr<wii::Hollywood> hollywood_;
+    std::unique_ptr<wii::Ios> ios_;
+    std::uint32_t tick_remainder_ = 0;  // on the Wii, thirds of a tick of the scheduler
     std::unique_ptr<GekkoJit> cpu_jit_;
     std::uint64_t jit_instructions_ = 0;
     bool idle_skip_ = false;

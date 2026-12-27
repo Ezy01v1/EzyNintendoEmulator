@@ -35,6 +35,10 @@ const ZeldaMicrocode::Version ZeldaMicrocode::kVersions[] = {
     {.crc = kCrc, .loud = true},                            // Double Dash, Four Swords, Pikmin 2
     {.crc = 0x86840740},                                    // The Wind Waker
     {.crc = 0x6CA33A6D, .render_words = 5, .loud = true},   // Twilight Princess, Jungle Beat
+    {.crc = 0x6C3F6F94, .render_words = 5, .loud = true},   // on the Wii: Twilight Princess
+    {.crc = 0xD643001F, .render_words = 5, .loud = true},   // Super Mario Galaxy 1 and 2, Jungle Beat
+    {.crc = 0xB7EB9A9C, .render_words = 5, .loud = true},   // New Play Control! Pikmin
+    {.crc = 0xEAEB38CC, .render_words = 5, .loud = true},   // New Play Control! Pikmin 2
     {.crc = 0x56D36052, .sync_per_frame = true},            // Super Mario Sunshine
     {.crc = 0x267FD05A, .sync_per_frame = true},            // Pikmin (Europe)
     {.crc = 0x4BE6A5CB, .light = true, .words_0c = 1},      // Pikmin, Animal Crossing
@@ -166,8 +170,11 @@ void ZeldaMicrocode::run_pending_commands() {
             case 0x0B:
             case 0x0C:
             case 0x0D:
+            case 0x0F: ack(sync); break;  // no effect here (no GBA crypto)
             case 0x0E:
-            case 0x0F: ack(sync); break;  // no effect here (no GBA crypto, no Wii ARAM)
+                if (words.size() > 1) mixer_.set_sample_base(words[1]);
+                ack(sync);
+                break;
             case 0x01:
                 if (words.size() != 5) unmodeled("setup command " + hex32(cmd) + " of " + std::to_string(words.size()) + " words");
                 voices_per_frame_ = cmd & 0xFFFF;

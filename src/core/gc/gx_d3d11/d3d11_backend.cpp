@@ -376,7 +376,7 @@ public:
     TextureHandle copy_texture(std::uint32_t ticket, EfbCopyFormat copy, TextureFormat format, int w, int h) override;
     SharedPicture show_copy(std::uint32_t ticket, int height) override;
     TextureHandle compose_texture(std::span<const CopyPart> parts, EfbCopyFormat copy, TextureFormat format, int w, int h,
-                                  unsigned levels) override;
+                                  unsigned levels, TextureHandle base = {}) override;
     void release_copy(std::uint32_t ticket) noexcept override;
     TextureHandle texture(const TextureKey& key, int w, int h, std::span<const std::uint32_t> rgba8) override;
     void release_texture(TextureHandle handle) noexcept override;
@@ -1650,10 +1650,10 @@ void D3d11Backend::decode(const DecodeParams& params, const ComPtr<ID3D11ShaderR
 }
 
 TextureHandle D3d11Backend::compose_texture(std::span<const CopyPart> parts, EfbCopyFormat copy, TextureFormat format, int w,
-                                            int h, unsigned levels) {
+                                            int h, unsigned levels, TextureHandle base) {
     if (w <= 0 || h <= 0 || levels == 0) return {};
     // The levels of a mipmap keep the console's size: with other ones the GPU would pick others.
-    const bool big = levels == 1 && std::ranges::all_of(parts, [&](const CopyPart& p) { return used_slot(p.ticket).big; });
+    const bool big = levels == 1 && !base.id && std::ranges::all_of(parts, [&](const CopyPart& p) { return used_slot(p.ticket).big; });
     const int scale = big ? scale_ : 1, width = w * scale, height = h * scale;
     auto it = std::ranges::find_if(composed_, [&](const ComposedTexture& c) {
         return !c.used && c.width == width && c.height == height && c.levels == levels;
@@ -1688,6 +1688,17 @@ TextureHandle D3d11Backend::compose_texture(std::span<const CopyPart> parts, Efb
     }
     it->used = true;
     it->texture = add_view(it->view);
+    if (base.id) {
+        post([this, id = base.id, view = it->view] {
+            submit();
+            std::array<ID3D11ShaderResourceView*, 8> none{};
+            context_->PSSetShaderResources(0, 8, none.data());
+            ComPtr<ID3D11Resource> from, to;
+            textures_[id - 1]->GetResource(&from);
+            view->GetResource(&to);
+            context_->CopyResource(to.Get(), from.Get());
+        });
+    }
     for (const auto& part : parts) {
         const auto& slot = used_slot(part.ticket);
         const int level_w = std::max(1, w >> part.level) * scale, level_h = std::max(1, h >> part.level) * scale;

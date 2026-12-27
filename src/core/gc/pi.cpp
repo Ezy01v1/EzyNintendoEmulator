@@ -21,7 +21,7 @@ constexpr std::uint32_t kBase = Memory::mmio_block_base(MmioBlock::Pi);
 }  // namespace
 
 void Pi::set_cause(unsigned bit, bool level) {
-    if (bit > kHsp) throw std::invalid_argument("PI cause bit out of range");
+    if (bit > kIpc) throw std::invalid_argument("PI cause bit out of range");
     const std::uint32_t m = 1u << bit;
     if (level && !(cause_ & m)) ++counts_[bit];
     cause_ = level ? (cause_ | m) : (cause_ & ~m);
@@ -41,7 +41,7 @@ std::uint32_t Pi::read32(std::uint32_t offset) {
         case 0x04: return mask_;
         case 0x0C: return fifo_base_;
         case 0x10: return fifo_end_;
-        case 0x14: return fifo_wptr_ | (fifo_wrapped_ ? 1u << 26 : 0u);
+        case 0x14: return fifo_wptr_ | (fifo_wrapped_ ? wrap_bit_ : 0u);
         case 0x18: return 0;  // the FIFO reset register reads 0
         case 0x24: return reset_code_;
         case 0x2C: return kRevision;
@@ -56,7 +56,7 @@ void Pi::write32(std::uint32_t offset, std::uint32_t value) {
             update_line();
             return;
         case 0x04:
-            mask_ = value & kMaskableBits;
+            mask_ = value & maskable_;
             update_line();
             return;
         case 0x0C: fifo_base_ = value & kFifoMask; return;

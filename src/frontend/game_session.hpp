@@ -52,6 +52,8 @@ public:
     void set_controls(const ButtonMap& buttons, int dead_zone);
     void key(SDL_Scancode scancode, bool down);
     void pad_button(PadButton button, bool down);
+    // The mouse, in the picture: 0 to 1.
+    void pointer(float x, float y);
     void pad_axis(SDL_GamepadAxis axis, std::int16_t value);
 
     // The game has the pad's motor on (never in a pause).

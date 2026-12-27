@@ -166,7 +166,7 @@ std::string lower_extension(const char* path) {
 }
 
 // GameCube discs (1.4 GB) are opened by path and read on demand, never loaded into memory.
-bool is_disc_image(const std::string& ext) { return ext == ".iso" || ext == ".gcm"; }
+bool is_disc_image(const std::string& ext) { return ext == ".iso" || ext == ".gcm" || ext == ".wbfs"; }
 
 // Picks the console from the file extension (cartridge ROMs, read whole into `rom`).
 std::unique_ptr<System> create_system(const char* path, std::span<const std::uint8_t> rom, Options options) {

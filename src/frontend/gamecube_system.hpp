@@ -12,6 +12,7 @@
 #include "gc/card_file.hpp"
 #include "gc/gamecube.hpp"
 #include "system.hpp"
+#include "wii_input.hpp"
 
 namespace ezy::frontend {
 
@@ -24,6 +25,10 @@ public:
     static constexpr int kScreenHeight = 480;
     static constexpr int kAudioRate = 48000;
 
+    struct WiiOptions {
+        WiiPad pad = WiiPad::Auto;
+        bool wide = false;
+    };
     // nullptr (reason on stderr) when the disc cannot be opened or booted.
     [[nodiscard]] static std::unique_ptr<GameCubeSystem> create(const std::filesystem::path& disc,
                                                                bool cpu_jit = false, bool idle_skip = false,
@@ -32,10 +37,11 @@ public:
                                                                const std::filesystem::path& shader_cache = {},
                                                                int scale = 1,
                                                                const std::filesystem::path& card = {},
-                                                               bool textures = true);
+                                                               bool textures = true, WiiOptions wii = {});
     ~GameCubeSystem() override;
 
-    [[nodiscard]] std::string_view name() const override { return "GameCube"; }
+    [[nodiscard]] std::string_view name() const override { return gc_->wii() ? "Wii" : "GameCube"; }
+    [[nodiscard]] float aspect() const override { return gc_->wii() && wii_.wide ? 16.0F / 9.0F : 4.0F / 3.0F; }
     [[nodiscard]] int screen_width() const override { return kScreenWidth; }
     [[nodiscard]] int screen_height() const override { return kScreenHeight; }
     [[nodiscard]] double frame_seconds() const override { return 1.001 / 60.0; }  // one NTSC field
@@ -52,7 +58,8 @@ public:
     void handle_key(SDL_Scancode scancode, bool pressed) override;
     void handle_gamepad_button(SDL_GamepadButton button, bool pressed) override;
     void handle_gamepad_axis(SDL_GamepadAxis axis, std::int16_t value) override;
-    [[nodiscard]] bool rumble() const override { return gc_->pad_motor(); }
+    void handle_pointer(float x, float y) override { wii_input_.point(x, y); }
+    [[nodiscard]] bool rumble() const override;
     void release_input() override;
     void render(std::span<std::uint32_t> argb_pixels) const override;
     [[nodiscard]] gc::Image native_image() const { return gc_->xfb(); }
@@ -79,6 +86,10 @@ private:
     template <typename F>
     void guarded(F&& body);
     void update_pad();
+    // The Wii's flash memory, in a folder beside the shaders, and how its remote is held.
+    void set_up_wii();
+    [[nodiscard]] bool plays_remote() const { return gc_->wii() && wii_input_.style() != WiiPad::GameCube; }
+    [[nodiscard]] XboxState xbox_state() const;
     // Puts the card in its file into the machine, before it runs.
     void insert_card();
     // Draws with the game's texture pack, if the user has one in the "textures" folder there.
@@ -102,6 +113,8 @@ private:
     std::optional<gc::CardFile> card_;  // of slot A
     std::size_t code_blocks_ = 0;  // in the file
     bool textures_ = true;
+    WiiOptions wii_;
+    WiiInput wii_input_;
     std::string stop_reason_;  // empty while running
     std::vector<float> audio_;
     double audio_phase_ = 0;              // between last_sample_ and the next one

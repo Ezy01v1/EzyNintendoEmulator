@@ -29,6 +29,9 @@
 //       late the fields were. --no-prepare: only wait.
 //   --general-shaders: always draw with it.
 //   --show: have each picture made for a window, as ezyemu does, without one.
+//   --remote field:what[+what...][:fields]: as --press, with a Wii Remote: a b one two plus minus home up
+//       down left right shake, c z and su sd sl sr of a Nunchuk, x<0-100> y<0-100> where it points.
+//   --console: print what the game does for its developers. --nunchuk: there is one. --nand folder: the Wii's flash memory (by default one that starts empty).
 //   --cpu-jit: run supported blocks through the experimental Gekko JIT.
 //   --gc-async-copies: keep EFB copies on the GPU until something reads them (experimental).
 //   --gc-idle-skip: skip validated polling loops (experimental).
@@ -60,6 +63,8 @@
 #include "gc/gx/deferred_copies.hpp"
 #include "gc/gx_d3d11/d3d11_backend.hpp"
 #include "gc/gx_d3d11/png_file.hpp"
+#include "gc/wii/bluetooth.hpp"
+#include "gc/wii/ios.hpp"
 #include "gc_run.hpp"
 
 namespace {
@@ -159,6 +164,48 @@ std::optional<Press> parse_press(const std::string& text) {
     return press;
 }
 
+// --remote.
+struct RemotePress {
+    int from = 0, fields = 6;
+    bool shake = false;
+    ezy::gc::wii::WiimoteState state;
+};
+std::optional<RemotePress> parse_remote(const std::string& text) {
+    using ezy::gc::wii::WiimoteState;
+    RemotePress press;
+    const auto colon = text.find(':');
+    if (colon == std::string::npos || !parse_int(text.substr(0, colon).c_str(), press.from)) return std::nullopt;
+    std::string names = text.substr(colon + 1);
+    if (const auto more = names.find(':'); more != std::string::npos) {
+        if (!parse_int(names.substr(more + 1).c_str(), press.fields)) return std::nullopt;
+        names.resize(more);
+    }
+    static const std::map<std::string, std::uint16_t> kButtons = {
+        {"left", WiimoteState::kLeft}, {"right", WiimoteState::kRight}, {"down", WiimoteState::kDown}, {"up", WiimoteState::kUp},
+        {"plus", WiimoteState::kPlus}, {"two", WiimoteState::kTwo},     {"one", WiimoteState::kOne},   {"b", WiimoteState::kB},
+        {"a", WiimoteState::kA},       {"minus", WiimoteState::kMinus}, {"home", WiimoteState::kHome}};
+    auto& s = press.state;
+    for (std::size_t at = 0; at <= names.size();) {
+        const auto end = std::min(names.find('+', at), names.size());
+        const auto name = names.substr(at, end - at);
+        int where = 0;
+        if (const auto button = kButtons.find(name); button != kButtons.end()) s.buttons = static_cast<std::uint16_t>(s.buttons | button->second);
+        else if (name == "shake") press.shake = true;
+        else if (name == "c") s.nunchuk_buttons |= WiimoteState::kC;
+        else if (name == "z") s.nunchuk_buttons |= WiimoteState::kZ;
+        else if (name == "su") s.stick_y = 1;
+        else if (name == "sd") s.stick_y = -1;
+        else if (name == "sl") s.stick_x = -1;
+        else if (name == "sr") s.stick_x = 1;
+        else if ((name[0] == 'x' || name[0] == 'y') && parse_int(name.c_str() + 1, where)) {
+            s.pointing = true;
+            (name[0] == 'x' ? s.point_x : s.point_y) = static_cast<float>(where) / 100;
+        } else return std::nullopt;
+        at = end + 1;
+    }
+    return press;
+}
+
 // --dump-end.
 void print_jit_stats(const ezy::gc::GameCube& gc) {
     if (const auto* jit = gc.cpu_jit()) {
@@ -223,6 +270,7 @@ int usage() {
               << "       [--background-shaders | --general-shaders] [--code-cache file] [--texture-pack folder] [--dump-textures folder] [--pace [--no-prepare]]\n"
               << "       [--trace N] [--dump-end] [--gx-warp] [--cpu-jit] [--gc-idle-skip] [--gc-dual-core] [--gc-async-copies] [--gc-anisotropic] [--gc-scale 1-4]\n"
               << "       [--wav out.wav] [--card card.raw] [--tolerant] [--press field:button[+button...][:fields]]...\n"
+              << "       [--remote field:what[+what...][:fields]]... [--nunchuk] [--nand folder]\n"
               << "       buttons: a b x y z l r start up down left right, su sd sl sr (the stick), cu cd cl cr\n";
     return 2;
 }
@@ -233,8 +281,10 @@ int main(int argc, char* argv[]) {
     if (argc < 2) return usage();
     int fields = 600, trace = 64, stats_every = 60, screenshot_every = 0, screenshot_from = 0;
     int profile_from = 0, gx_profile_from = 0, sample_from = 1, speed_every = 0;
-    std::string screenshot, profile_path, sample_path, shader_cache, wav, card, field_log_path, code_cache, texture_pack, texture_dump;
+    std::string screenshot, profile_path, sample_path, shader_cache, wav, card, field_log_path, code_cache, texture_pack, texture_dump, nand;
     std::vector<Press> presses;
+    std::vector<RemotePress> remote_presses;
+    bool nunchuk = false, console = false;
     bool tolerant = false, show = false, pace = false, prepare = true, sample_guest = false;
     int scale = 1;
     auto shaders = ezy::gc::gx::PixelShaders::Own;
@@ -308,6 +358,16 @@ int main(int argc, char* argv[]) {
             const auto press = parse_press(argv[++i]);
             if (!press) return usage();
             presses.push_back(*press);
+        } else if (arg == "--remote" && i + 1 < argc) {
+            const auto press = parse_remote(argv[++i]);
+            if (!press) return usage();
+            remote_presses.push_back(*press);
+        } else if (arg == "--nunchuk") {
+            nunchuk = true;
+        } else if (arg == "--console") {
+            console = true;
+        } else if (arg == "--nand" && i + 1 < argc) {
+            nand = argv[++i];
         } else if (arg == "--card" && i + 1 < argc) {
             card = argv[++i];
         } else if (arg == "--wav" && i + 1 < argc) {
@@ -339,6 +399,15 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     if (!gc) return 1;  // Disc::open printed why
+    if (gc->wii()) {
+        if (nand.empty()) {
+            nand = (std::filesystem::temp_directory_path() / "ezy_gc_runner_nand").string();
+            std::error_code ec;
+            std::filesystem::remove_all(nand, ec);
+        }
+        gc->ios()->set_folder(nand);
+        if (console) gc->exi().set_console([](char c) { std::cerr << (c == '\r' ? '\n' : c); });
+    }
     if (cpu_jit && !gc->set_cpu_jit(true)) {
         std::cerr << "The experimental GameCube CPU JIT is unavailable in this build.\n";
         return 2;
@@ -423,7 +492,7 @@ int main(int argc, char* argv[]) {
     constexpr auto kField = std::chrono::nanoseconds(16'683'350);
     auto due = std::chrono::steady_clock::now() + kField;
     std::vector<double> late;
-    if (screenshot_every > 0 || pace || gx_profile_from > 1 || !presses.empty() || !sample_path.empty() || speed_every > 0 || show ||
+    if (screenshot_every > 0 || pace || gx_profile_from > 1 || !presses.empty() || gc->wii() || !sample_path.empty() || speed_every > 0 || show ||
         field_log.is_open()) {
         on_field = [&](int field) {
             if (!sample_path.empty() && field == sample_from) sampler_failed = !sampler.start(true);
@@ -459,6 +528,20 @@ int main(int argc, char* argv[]) {
             for (const auto& press : presses) {
                 if (field == press.from) gc->set_pad(press.pad);
                 if (field == press.from + press.fields) gc->set_pad({});
+            }
+            if (gc->wii()) {
+                ezy::gc::wii::WiimoteState state;
+                for (const auto& press : remote_presses) {
+                    if (field < press.from || field >= press.from + press.fields) continue;
+                    const auto buttons = static_cast<std::uint16_t>(state.buttons | press.state.buttons);
+                    const auto extra = static_cast<std::uint8_t>(state.nunchuk_buttons | press.state.nunchuk_buttons);
+                    if (press.state.pointing || press.state.stick_x != 0 || press.state.stick_y != 0) state = press.state;
+                    state.buttons = buttons;
+                    state.nunchuk_buttons = extra;
+                    if (press.shake) state.acceleration = {(field & 2) ? 2.5F : -2.5F, 0, (field & 2) ? 3.0F : -1.0F};
+                }
+                state.nunchuk = nunchuk;
+                gc->ios()->bluetooth().set_remote(0, state);
             }
             if (field == gx_profile_from - 1) timings.enabled = true;
             if (screenshot_every > 0 && field >= screenshot_from && field % screenshot_every == 0) {

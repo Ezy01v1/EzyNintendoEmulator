@@ -31,7 +31,9 @@ namespace ezy::gc::gx {
 // - If that happens again and again on a page where the guest has not once touched the copied bytes
 //   themselves, such copies on it are "loose" from then on: not protected, as if they were all
 //   edge. (Only with an alias.) The GPU's image serves the draws, and the bytes are written when
-//   they have come, or as the edges are.
+//   they have come, or as the edges are. Where the guest does touch them they stay protected, unless
+//   allow_late(): then it takes longer to give up, and the guest may see the bytes of the copy before
+//   for a moment, in exchange for thousands of faults.
 // - With `alias`, a second view of MEM1 without the protection, two threads can use this: the
 //   Gekko, whose accesses fault, and the CP, which reads the alias and calls prepare_access()
 //   for what a copy may have written. Copies are only made while the Gekko waits. Without it
@@ -68,6 +70,8 @@ public:
 
     [[nodiscard]] static bool available();
 
+    void allow_late(bool on) { late_ = on; }
+
     // Call as an EFB copy starts: frees the copies that draws up to here could still sample.
     void begin_copy();
     // False or 0: nothing was done, and the caller must copy synchronously, after prepare_write()
@@ -85,6 +89,13 @@ public:
     // (the parts of a picture, the levels of a mipmap); id 0 otherwise. The handle stays valid
     // until the next begin_copy().
     TextureHandle texture(std::uint32_t address, TextureFormat format, int width, int height, unsigned levels = 1);
+
+    // For a texture that pending copies cover only in part (New Super Mario Bros. Wii draws its moving
+    // blocks into a big one): whether they can be drawn over the texture its bytes in MEM1 make, as
+    // they are without the copies, instead of being written there. Then overlay() does, given that
+    // one and a number that no other content of it has had. The handle is as texture()'s.
+    [[nodiscard]] bool can_overlay(std::uint32_t address, TextureFormat format, int width, int height);
+    TextureHandle overlay(std::uint32_t address, TextureFormat format, int width, int height, TextureHandle base, std::uint64_t version);
 
     // The picture of `height` rows of `width` pixels at `address`, if it is exactly the start of
     // a pending XFB copy whose bytes nobody has changed; an empty one otherwise.
@@ -142,6 +153,7 @@ private:
         unsigned levels = 0;
         std::vector<std::uint64_t> serials;
         TextureHandle texture{};
+        std::uint64_t base = 0;  // overlay()'s version
     };
     // Written to MEM1, where these bytes were.
     struct Kept {
@@ -156,6 +168,16 @@ private:
     // Runs `write`, which writes `p`, and has the edges of the copies on it follow.
     template <typename Write> void write_under(const Pending& p, std::span<Pending> others, Write write);
     TextureHandle compose(std::uint32_t address, TextureFormat format, int width, int height, unsigned levels);
+    // The copies in a texture and where each goes, the oldest first. False if one does not fit.
+    struct Gathered {
+        std::vector<Backend::CopyPart> parts;
+        std::vector<std::uint64_t> serials;
+        EfbCopyFormat copied{};
+        std::size_t covered = 0, size = 0;
+    };
+    bool gather(std::uint32_t address, TextureFormat format, int width, int height, unsigned levels, bool with_kept, Gathered& out) const;
+    TextureHandle composed(const Gathered& g, std::uint32_t address, TextureFormat format, int width, int height, unsigned levels,
+                           TextureHandle base, std::uint64_t version);
     struct Pages {
         std::size_t first, last;  // inclusive, from base_
     };
@@ -167,6 +189,7 @@ private:
     [[nodiscard]] Pages guarded(const Pending& p) const;
     [[nodiscard]] bool has_own_page(const Pending& p) const;
     [[nodiscard]] bool on_busy_page(const Pending& p);
+    void note_busy(std::size_t page);
     // Stops protecting the small copies on the page.
     void loosen(std::size_t page);
     // The guest has written nothing over a loose copy.
@@ -193,13 +216,15 @@ private:
     std::uintptr_t base_ = 0;             // mem1_'s first host page
     std::vector<std::uint8_t> page_refs_;  // pending copies per host page
     std::vector<std::uint8_t> page_steps_;  // steps since a copy last covered the page
-    // How often a page has been resolved because of the data beside its copies; kTouched if the
-    // guest has used the copied bytes. It is learnt again after a while without copies there.
+    // How many copies have had many accesses beside them on a page, and whether the guest has used
+    // the copied bytes. It is learnt again after a while without copies there.
     struct Busy {
         std::uint8_t times = 0;
+        bool touched = false;
         std::uint32_t field = 0;
     };
     std::vector<Busy> page_busy_;
+    bool late_ = false;
     std::uint32_t field_ = 0;
     std::vector<std::size_t> open_pages_;   // during a step
     std::vector<Pending> pending_;

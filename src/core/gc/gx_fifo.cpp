@@ -31,8 +31,7 @@ constexpr std::uint16_t kStOverflow = 1u << 0, kStUnderflow = 1u << 1, kStReadId
                         kStCommandIdle = 1u << 3, kStBreakpoint = 1u << 4;
 // The FIFO registers' halves: LO 32-byte aligned, HI the GameCube's 26-bit physical range
 // (Dolphin's WMASK_LO_ALIGN_32BIT and WMASK_HI_RESTRICT).
-constexpr std::uint16_t kLoMask = 0xFFE0, kHiMask = 0x03FF;
-constexpr std::uint32_t kAddressMask = 0x03FFFFE0;
+constexpr std::uint16_t kLoMask = 0xFFE0;
 constexpr std::uint32_t kCpStatus = 0x00, kCpCtrl = 0x02, kCpClear = 0x04, kCpPerfSelect = 0x06,
                         kCpFifoFirst = 0x20, kCpFifoLast = 0x3E, kCpDistance = 0x30, kCpDistanceHi = 0x32,
                         kCpRptr = 0x38;
@@ -81,7 +80,7 @@ std::uint32_t be32(const std::uint8_t* p) { return be16(p) << 16 | be16(p + 2); 
 
 // The next 32-byte block of a FIFO whose `end` is the address of its last block.
 std::uint32_t next_block(std::uint32_t at, std::uint32_t base, std::uint32_t end) {
-    return at == end ? base : (at + GxFifo::kBurst) & kAddressMask;
+    return at == end ? base : at + GxFifo::kBurst;
 }
 }  // namespace
 
@@ -673,7 +672,7 @@ void GxFifo::call_display_list(std::uint32_t pointer, std::uint32_t raw_size) {
 
 void GxFifo::load_bp_reg(std::uint8_t reg, std::uint32_t value, std::uint32_t at) {
     if (deferred_ && reg == 0x65)  // a palette
-        deferred_->prepare_access(state_.bp(0x64) << 5 & 0x01FFFFFF, std::size_t{value >> 10 & 0x7FF} * 32);
+        deferred_->prepare_access(state_.bp(0x64) << 5 & state_.texture_mask(), std::size_t{value >> 10 & 0x7FF} * 32);
     // The state applies the BP mask (Dolphin's LoadBPReg) and stops on an unknown register.
     with_address(omissions_, at, [&] { state_.load_bp(std::uint32_t{reg} << 24 | value); });
     const std::uint32_t stored = state_.bp(reg);
@@ -825,7 +824,7 @@ void GxFifo::cp_write16(std::uint32_t offset, std::uint16_t value) {
     }
     if (offset >= kCpFifoFirst && offset <= kCpFifoLast && !(offset & 1)) {
         std::uint32_t& reg = fifo_register(offset);
-        if (offset & 2) reg = (reg & 0xFFFFu) | std::uint32_t{static_cast<std::uint16_t>(value & kHiMask)} << 16;
+        if (offset & 2) reg = (reg & 0xFFFFu) | std::uint32_t{static_cast<std::uint16_t>(value & (gx::State::address_mask(mem1_.size()) >> 16))} << 16;
         else reg = (reg & 0xFFFF0000u) | (value & kLoMask);
         if (offset == kCpDistanceHi) run_cp();  // Dolphin runs the GPU here
         else update_cp_irq();

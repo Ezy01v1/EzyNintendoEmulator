@@ -26,6 +26,8 @@ struct Game {
 [[nodiscard]] std::filesystem::path from_utf8(std::string_view text);
 
 [[nodiscard]] std::string_view console_name(Console console);
+// Both are the same machine to the emulator.
+[[nodiscard]] constexpr bool plays_discs(Console console) { return console == Console::GameCube || console == Console::Wii; }
 
 // The console a file is for, from its extension and, for discs, their magic number (the .iso
 // of a GameCube and of a Wii look the same from outside). Empty if it is not a game.

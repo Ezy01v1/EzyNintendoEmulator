@@ -863,7 +863,7 @@ constexpr std::size_t rounded(std::size_t bytes) { return (bytes + kPageSize - 1
 }  // namespace
 
 GekkoJit::GekkoJit(std::span<std::uint8_t> ram, std::uint32_t min_words, bool track_writes)
-    : ram_(ram), min_words_(std::max(1u, min_words)), cache_(static_cast<std::uint32_t>(ram.size()), kCodeBudget) {
+    : ram_(ram), code_limit_(kFastRamSize), data_limit_(kFullRamSize), min_words_(std::max(1u, min_words)), cache_(static_cast<std::uint32_t>(ram.size()), kCodeBudget) {
     const auto generations = rounded(sizeof(Chain));
     const auto lines = generations + rounded(((ram.size() + kPageBytes - 1) >> Mem1Writes::shift) * sizeof(std::uint64_t));
     const auto numbers = lines + rounded((ram.size() >> Mem1Writes::line_shift) + 1);
@@ -1012,7 +1012,7 @@ void GekkoJit::prepare_block(std::uint32_t physical, bool split) {
 bool GekkoJit::prepare(std::chrono::steady_clock::time_point until) {
     if (!dispatcher_.enter || !linking_) return false;
     const auto in_time = [&] { return std::chrono::steady_clock::now() < until; };
-    const auto limit = std::min(kFastRamSize, static_cast<std::uint32_t>(ram_.size()));
+    const auto limit = std::min(code_limit_, static_cast<std::uint32_t>(ram_.size()));
     // Code is loaded over other code in many games: look at all of them again now and then.
     if (rest_ > 0) {
         --rest_;
@@ -1061,7 +1061,7 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key, s
     std::memcpy(words.data(), ram_.data() + physical, count * sizeof(words[0]));
 
     const bool linked = !(key & kUnlinked);
-    const auto block_ram = std::min((key & kFullRam) ? kFullRamSize : kFastRamSize, static_cast<std::uint32_t>(ram_.size()));
+    const auto block_ram = std::min((key & kFullRam) ? data_limit_ : kFastRamSize, static_cast<std::uint32_t>(ram_.size()));
     GekkoBlock builder(block_ram, physical, !linked, system_call, time_base);
     std::uint32_t compiled = 0, before_units = 0;  // the instructions that need no unit
     while (compiled < count && builder.emit(instruction_word(words[compiled]), compiled * 4u)) {
@@ -1087,7 +1087,7 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key, s
             abi.table = {.targets = offset(targets_), .index = offset(numbers_), .left = offsetof(Chain, left),
                          .blocked = offsetof(Chain, blocked), .last = offsetof(Chain, last), .current = offsetof(Chain, current),
                          .guest_pc = offsetof(GekkoState, pc), .base = 0x80000000u,
-                         .limit = std::min(kFastRamSize, static_cast<std::uint32_t>(ram_.size())), .miss = dispatcher_.miss};
+                         .limit = std::min(code_limit_, static_cast<std::uint32_t>(ram_.size())), .miss = dispatcher_.miss};
             abi.number = number;
             abi.pc = 0x80000000u + physical;
             abi.words = compiled;
@@ -1106,7 +1106,7 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key, s
                 // run_chain() has to see polling loops come round.
                 const bool polls = 0x80000000u + dest == to.last - 8 &&
                                    instruction_word(words[to.count - 1]) == kPollingBranch;
-                if (dest >= kFastRamSize || dest >= ram_.size() || polls) continue;
+                if (dest >= code_limit_ || dest >= ram_.size() || polls) continue;
                 to.kind = jit::ExitLink::Kind::Static;
                 to.target = number_of(dest);
                 to.pc = 0x80000000u + dest;
@@ -1215,10 +1215,17 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
 
     // Native blocks cannot change translation, GQR0, the rounding mode or device state.
     // Keep these guards for the entire chain.
-    const bool cached_code = (state.msr & Gekko::kMsrIr) && maps_fast_ram(state.ibat);
-    const auto full_ram = maps_upper_ram(state.dbat) ? kFullRam : 0u;
+    const bool cached_code = (state.msr & Gekko::kMsrIr) && (state.code_ram || maps_fast_ram(state.ibat));
+    const auto full_ram = state.data_ram || maps_upper_ram(state.dbat) ? kFullRam : 0u;
+    const auto code_limit = state.code_ram ? state.code_ram : kFastRamSize;
+    const auto data_limit = state.data_ram ? state.data_ram : kFullRamSize;
+    if (code_limit != code_limit_ || data_limit != data_limit_) {  // the Wii's BATs, at the start
+        flush();
+        code_limit_ = code_limit;
+        data_limit_ = data_limit;
+    }
     std::uint32_t unavailable = 0;
-    if (!(state.msr & Gekko::kMsrDr) || !maps_fast_ram(state.dbat)) unavailable |= kNeedsRam;
+    if (!(state.msr & Gekko::kMsrDr) || !(state.data_ram || maps_fast_ram(state.dbat))) unavailable |= kNeedsRam;
     if (!(state.msr & Gekko::kMsrFp)) unavailable |= kNeedsFp;
     if (!(state.hid2 & Gekko::kHid2Lsqe)) unavailable |= kNeedsLsqe;
     if (state.msr & Gekko::kMsrPr) unavailable |= kSupervisor;
@@ -1231,7 +1238,7 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
     chain.context.user = &cpu;
     chain.blocked = unavailable;
     // DBAT1 as the SDK sets it, not shadowed by the two mappings of cached RAM DBAT0 can have.
-    const bool pipe = (state.msr & Gekko::kMsrDr) && maps_fast_ram(state.dbat) && state.dbat[2] == 0xC0001FFFu &&
+    const bool pipe = (state.msr & Gekko::kMsrDr) && (state.data_ram || maps_fast_ram(state.dbat)) && state.dbat[2] == 0xC0001FFFu &&
                       state.dbat[3] == 0x2Au;
     chain.context.gather = pipe ? cpu.bus().gather_buffer() : nullptr;
     chain.context.gather_full = 0;
@@ -1249,14 +1256,14 @@ std::uint32_t GekkoJit::execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint
     while (limit - total >= min_words_) {
         const auto start = state.pc;
         auto physical = start - 0x80000000u;
-        const bool fast = cached_code && physical < kFastRamSize;
+        const bool fast = cached_code && physical < code_limit_;
         if (!fast) {
             // Code in pages runs in the interpreter: its mapping can change under a block.
             const auto translated = cpu.translate_block(start, true, false);
             if (!translated) break;
             physical = *translated;
         }
-        if ((physical & 3u) || std::uint64_t{physical} + 4 > ram_.size()) break;
+        if ((physical & 3u) || !is_ram(physical, 4, ram_.size())) break;
         const bool linked = can_link && fast;
         const auto key = full_ram | (linked ? 0u : kUnlinked);
         Translation* t = nullptr;

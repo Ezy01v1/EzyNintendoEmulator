@@ -80,14 +80,14 @@ void TextureCache::take_picture(Entry& entry) {
     ++pack_textures_;
 }
 
-TextureCache::Found TextureCache::lookup(const State& state, unsigned unit, std::uint64_t epoch) {
+TextureCache::Found TextureCache::lookup(const State& state, unsigned unit, std::uint64_t epoch, bool overlays) {
     if (unit >= 8) throw GxError("GX texture unit is outside 0..7", 0x88);
     if ((state.texture_register(0x8C, unit) & (1u << 21)) != 0) {
         throw GxError("manually cached GX textures are not implemented", 0x8C);
     }
     const auto image = state.texture_register(0x88, unit);
     const auto format = static_cast<TextureFormat>(image >> 20);
-    const auto address = (state.texture_register(0x94, unit) << 5) & 0x01FFFFFF;
+    const auto address = (state.texture_register(0x94, unit) << 5) & state.texture_mask();
     const auto levels = mip_levels(state, unit, image);
     std::size_t size = 0;
     for (unsigned level = 0; level < levels; ++level) {
@@ -98,7 +98,16 @@ TextureCache::Found TextureCache::lookup(const State& state, unsigned unit, std:
     if (resident_ && palette_size(format) == 0) {
         if (const auto handle = resident_(address, format, width(image), height(image), levels); handle.id) return {handle};
     }
-    if (before_read_) before_read_(address, size);
+    overlays = overlays && overlay_.can && levels == 1 && palette_size(format) == 0 &&
+               overlay_.can(address, format, width(image), height(image));
+    if (!overlays && before_read_) before_read_(address, size);
+    // What to draw with, once the texture of the bytes is there.
+    const auto found = [&](const Entry& entry) -> Found {
+        if (!overlays) return {entry.handle, entry.pack};
+        if (!entry.pack)
+            if (const auto handle = overlay_.draw(address, format, width(image), height(image), entry.handle, entry.version); handle.id) return {handle};
+        return lookup(state, unit, 0, false);  // the bytes change now
+    };
     const auto bytes = mem1.subspan(address, size);
 
     auto tlut = TlutFormat::IA8;
@@ -131,7 +140,7 @@ TextureCache::Found TextureCache::lookup(const State& state, unsigned unit, std:
                 if (fence_ && entry->changes != pack_->changes()) fence_();
                 take_picture(*entry);
             }
-            return {entry->handle, entry->pack};
+            return found(*entry);
         }
         if (!content) content = content_hash(bytes, palette);
     }
@@ -159,6 +168,7 @@ TextureCache::Found TextureCache::lookup(const State& state, unsigned unit, std:
     // A backend without a queue of its own must not be drawing now.
     if (fence_) fence_();
     entries_.push_front({key, {bytes.begin(), bytes.end()}, {palette.begin(), palette.end()}, {}, cost, epoch, written});
+    entries_.front().version = ++versions_;
     try {
         entries_.front().handle = backend_.texture(key, width(image), height(image), decoded);
         by_address_.emplace(address, entries_.begin());
@@ -190,7 +200,7 @@ TextureCache::Found TextureCache::lookup(const State& state, unsigned unit, std:
         backend_.release_texture(victim->handle);
         entries_.pop_back();
     }
-    return {entries_.front().handle, entries_.front().pack};
+    return found(entries_.front());
 }
 
 void TextureCache::bind_draw_textures(const State& state, DrawState& draw, std::uint64_t epoch) {

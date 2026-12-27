@@ -53,6 +53,7 @@ inline constexpr int kSprg0 = 272;            // SPRG0..3 = 272..275
 inline constexpr int kTblWrite = 284, kTbuWrite = 285, kPvr = 287;
 inline constexpr int kIbat0u = 528;  // IBAT0U, IBAT0L, IBAT1U ... IBAT3L = 528..535
 inline constexpr int kDbat0u = 536;  // DBAT0U ... DBAT3L = 536..543
+inline constexpr int kIbat4u = 560, kDbat4u = 568;  // the Broadway's second four of each side
 inline constexpr int kIbat0l = kIbat0u + 1, kDbat0l = kDbat0u + 1, kDbat1u = kDbat0u + 2, kDbat1l = kDbat0u + 3;
 inline constexpr int kGqr0 = 912;  // GQR0..7 = 912..919
 inline constexpr int kHid2 = 920, kWpar = 921, kDmaU = 922, kDmaL = 923;
@@ -83,6 +84,10 @@ struct GekkoState {
     std::uint64_t tb = 0;
     std::array<std::uint32_t, 4> sprg{};
     std::array<std::uint32_t, 8> ibat{}, dbat{};  // [2i] = upper, [2i + 1] = lower word of BAT i
+    std::array<std::uint32_t, 8> ibat4{}, dbat4{};  // BATs 4-7, on the Broadway only
+    // On the Broadway: how much RAM its BATs show at 0x80000000 + its physical address, cached and
+    // read/write, without a hole but the one between MEM1 and MEM2 (ram_shown()). 0: not even MEM1.
+    std::uint32_t code_ram = 0, data_ram = 0;
     std::array<std::uint32_t, 8> gqr{};           // stored here; used by the paired singles
     std::array<std::uint32_t, 16> sr{};           // segments, for what no BAT maps
     std::uint32_t sdr1 = 0;                       // where the page table is
@@ -111,7 +116,7 @@ struct GekkoDecodeTables;
 // the code says so.
 class Gekko {
 public:
-    static constexpr std::uint32_t kPvr = 0x00083214;
+    static constexpr std::uint32_t kPvr = 0x00083214, kBroadwayPvr = 0x00087102;
 
     // MSR bits (PEM numbering: bit 0 is the MSB).
     static constexpr std::uint32_t kMsrPow = 1u << 18, kMsrIle = 1u << 16, kMsrEe = 1u << 15, kMsrPr = 1u << 14,
@@ -181,11 +186,20 @@ public:
         Syscall = 0xC00,
     };
 
+    enum class BatResult { Hit, Miss, Protection };
+
     // Optional instruction span starts at physical address zero and stays stable for the CPU's lifetime.
     explicit Gekko(CpuBus& bus, std::span<const std::uint8_t> instruction_ram = {});
     // Direct data access to ordinary RAM starting at physical zero. The mapping must
     // stay valid until replaced. An empty span restores bus access for all data.
     void set_fastmem(std::span<std::uint8_t> ram);
+
+    // The Wii's Broadway: a Gekko with eight BATs a side and its own version. Resets it.
+    void set_broadway(bool on) {
+        broadway_ = on;
+        reset();
+    }
+    [[nodiscard]] bool broadway() const { return broadway_; }
 
     // Power-on state: pc at the system reset vector 0xFFF00100, MSR[IP] set, the rest zero.
     void reset();
@@ -340,6 +354,8 @@ private:
     [[nodiscard]] PageResult check_page(std::uint32_t segment, std::uint32_t page, bool write) const;
     // As the CPU does it: through the TLB, setting R and C in the table.
     PageResult page_lookup(std::uint32_t ea, bool instruction, bool write, std::uint32_t& paddr);
+    // Through the BATs this processor has.
+    [[nodiscard]] BatResult block_lookup(bool instruction, std::uint32_t ea, bool write, std::uint32_t& paddr) const;
     std::array<std::array<TlbSet, 64>, 2> tlb_{};  // data, instructions
     std::uint64_t page_walks_ = 0;
     // A DMAL write with T set: moves lines between MEM1 and the locked cache (gekko.cpp).
@@ -349,6 +365,7 @@ private:
     std::span<const std::uint8_t> instruction_ram_;
     std::span<std::uint8_t> data_ram_;
     GekkoState s_;
+    bool broadway_ = false;
     const GekkoDecodeTables* tables_;
     struct KeptLine {
         std::uint32_t at = ~0u;  // physical

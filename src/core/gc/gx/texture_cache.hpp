@@ -24,6 +24,12 @@ public:
     // Offers a texture the GPU already holds for an unpaletted image.
     using Resident = std::function<TextureHandle(std::uint32_t address, TextureFormat, int width, int height, unsigned levels)>;
     void set_resident(Resident resident) { resident_ = std::move(resident); }
+    // For a texture whose copies on the GPU cover only a part (DeferredCopies::can_overlay, overlay).
+    struct Overlay {
+        std::function<bool(std::uint32_t address, TextureFormat, int width, int height)> can;
+        std::function<TextureHandle(std::uint32_t address, TextureFormat, int width, int height, TextureHandle base, std::uint64_t version)> draw;
+    };
+    void set_overlay(Overlay overlay) { overlay_ = std::move(overlay); }
     // Called before the bytes of a texture are read from MEM1.
     void set_before_read(std::function<void(std::uint32_t address, std::size_t bytes)> f) { before_read_ = std::move(f); }
     // With generations, textures on pages nobody has written need no comparison.
@@ -47,7 +53,7 @@ private:
         TextureHandle handle;
         bool pack = false;  // a picture of the pack, of any size and with all its levels
     };
-    Found lookup(const State& state, unsigned unit, std::uint64_t epoch);
+    Found lookup(const State& state, unsigned unit, std::uint64_t epoch, bool overlays = true);
     struct Entry {
         TextureKey key;
         std::vector<std::uint8_t> bytes;
@@ -61,6 +67,7 @@ private:
         bool pack = false;      // `handle` is it
         TexturePack::Made made;
         std::uint32_t changes = 0;  // TexturePack::changes() at the last look
+        std::uint64_t version = 0;  // no other entry has had it
     };
     // Changes the texture for its picture if that has come.
     void take_picture(Entry& entry);
@@ -69,6 +76,8 @@ private:
     std::function<void()> fence_;
     Resident resident_;
     std::function<void(std::uint32_t, std::size_t)> before_read_;
+    Overlay overlay_;
+    std::uint64_t versions_ = 0;
     Mem1Writes writes_;
     TexturePack* pack_ = nullptr;
     Seen seen_;
