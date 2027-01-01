@@ -2014,8 +2014,8 @@ Comprobado: Release 255/255, Debug 13/13 y las
 - [ ] **N64 más rápido:** es lo que más se nota. GoldenEye va al 20-25 %. El tiempo
       se va en el RSP interpretado y en esperar al RDP por software; el camino es
       HLE de F3D/F3DEX2 o un RDP en la GPU. El JIT del RSP apenas cambia nada.
-- [ ] N64: puntos de color en bordes (horizonte de Ocarina, borde de Mario 64).
-- [ ] Spider-Man (N64) se ve oscuro en textos y escenas; ya era así antes de hoy.
+- [x] N64: puntos de color en bordes (horizonte de Ocarina, borde de Mario 64) (hecho el 2026-12-24).
+- [x] Spider-Man (N64) se ve oscuro en textos y escenas (hecho el 2026-12-24).
 - [ ] GameCube: lectura del EFB por la CPU (brillo del sol en Twilight Princess).
 - [ ] Que el usuario pruebe con su mando los 12 juegos, sobre todo sonido.
 
@@ -2302,7 +2302,7 @@ El usuario pidió los cuatro puntos de una vez y dejó Wii para el día siguient
 **Pendiente**
 - [ ] Que el usuario juegue Spider-Man 2 (una pelea), Ciudad Delfino y Luigi's Mansion con su mando.
 - [ ] Que baje un paquete de texturas real y lo pruebe (Spider-Man 2 es `GK2E52`).
-- [ ] Guardar en Luigi's Mansion; una estrella en Mario 64; una copa entera de Double Dash.
+- [ ] Guardar en Luigi's Mansion; una estrella en Mario 64. La copa de Double Dash, hecha el 2026-12-31.
 - [ ] Texturas HD en N64: antes habría que dibujarlo en la gráfica.
 - `mac/frontend` queda en espera: el usuario dijo que por ahora no (2026-12-26).
 
@@ -2385,3 +2385,47 @@ ida y vuelta entre la página y el juego de 19-21 ms de mediana (a ratos 35 ms).
 - [ ] Super Mario Galaxy: inclinar en la mantarraya y la bola (con Nunchuk no hay forma; idea: R3 cambia la palanca derecha
       entre apuntar e inclinar, o el celular).
 - [ ] Plataformas que se inclinan de New Super Mario Bros. Wii: sin probar en un nivel.
+
+### 2026-12-31 (noche) — Wii a fondo, guardados, Spider-Man 2 y texturas (rama `play/deep-test`)
+
+El usuario pidió cuatro puntos en orden, cada uno con autocrítica. Se jugó en la aplicación con `--ui-script` y órdenes
+sobre la marcha: el juego espera cuando no quedan. Las herramientas están en `build/play` (no en Git): `play.py` (órdenes y
+capturas), `cup.py` (piloto que sigue el minimapa de Mario Kart), `mrun.sh` (menús de Mario Kart Wii) y `reg.sh`/`cmp.py`
+(mismas imágenes con dos versiones). Siempre con enlaces a los discos y carpetas propias, sin tocar las partidas del usuario.
+
+**1. Wii**
+- **Guardar, cerrar y continuar:** comprobado en New Super Mario Bros. Wii (guardado rápido), Mario Kart Wii (licencia) y
+  Super Mario Galaxy (archivo).
+- **Más allá del principio:** Galaxy hasta el primer planeta; tres pistas de la Copa Champiñón y parte de la cuarta; Luigi
+  acaba solo el 1-1 de Mario Bros. con la «Super Guide», que es una grabación de botones: prueba de que la emulación es exacta.
+- **Fecha:** los juegos creían estar en enero de 2000. `GameCube::set_clock()` pone la hora de la PC en la base de tiempos
+  (solo en la aplicación; `ezy_gc_runner` sigue siendo repetible). Vale también para GameCube.
+- **Menús lentos de Mario Kart Wii** (46-49 %): son vídeos THP, que gastaban la mitad del procesador.
+  - `gekko/thp.*`: los bucles de la biblioteca de Nintendo (transformada y códigos Huffman de la luminancia) se reconocen por
+    un hash y se hacen en C++, con las mismas operaciones y redondeos. Comparados con el código del juego: idénticos, también
+    en instrucciones contadas. Galaxy lleva el mismo código; los de GameCube, otro más viejo (sin hacer).
+  - La aritmética doble (`ps_*`) se queda en registros del PC como simples dentro de un bloque (`x64_backend.cpp`, `pair()`);
+    la memoria del juego está siempre al día y lo que no es exactamente un simple va como NaN al camino lento.
+
+| Campos por segundo sin ventana (60 = 100 %) | Antes | Ahora |
+|---|---|---|
+| Mario Kart Wii, menús, los tres peores tramos | 30 / 37 / 43 | 48 / 57 / 64 |
+| Spider-Man 2, ciudad a 3x, media | 78-80 | 81-82 |
+| Spider-Man 2, campos con retraso de 2.100 | 61 | 30 |
+
+**2. Guardados:** Double Dash, la Copa Champiñón entera con su ceremonia, y una opción que sigue tras cerrar. Luigi's Mansion
+se jugó hasta la galería y la sala dorada, sin llegar al primer punto de guardado. En Mario 64 no se consiguió la estrella.
+
+**3. Spider-Man 2:** unos siete minutos de ciudad (balanceo, calle, paredes), 98 % de media en la aplicación con otros juegos a la vez. No salió ninguna pelea.
+
+**4. Texturas HD:** los nombres coinciden con los de dos paquetes reales, comparando solo sus listas de archivos: 348 de
+MKWii-Reloaded y 65 del de Sunshine, con lo poco que se vio de cada juego. Probado en Wii con un paquete casero de 2.641
+imágenes a 4x. Ahora vale una carpeta con cualquier nombre si dentro hay un `RMC.txt` (como los toma Dolphin).
+
+**Comprobado:** 170 imágenes de siete juegos, idénticas a las de antes.
+
+**Pendiente**
+- [ ] Un paquete real (hay que descargarlo; pedir permiso al usuario): MKWii-Reloaded, 1,3 GB.
+- [ ] Mario Kart Wii: elegir copa va al 77-80 %. Quedan los códigos de color (U y V) y los prólogos de las funciones THP.
+- [ ] THP de GameCube (Double Dash, Melee, Sunshine): otra versión del mismo código, en `thp::loop_at()`.
+- [ ] Solo lo puede hacer el usuario: una pelea en Spider-Man 2, guardar en Luigi's Mansion, una estrella en Mario 64.
