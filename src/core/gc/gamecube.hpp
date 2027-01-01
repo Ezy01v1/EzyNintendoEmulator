@@ -88,6 +88,9 @@ public:
     // Goes on without what is not modeled where it can (see Omissions), as a player wants, instead
     // of stopping there. Off at the start.
     void set_tolerant(bool enabled);
+    // The date and time it is, in seconds since 2000 (Exi::host_rtc()), as the console's own menu
+    // leaves it in the time base. Without it games are in January 2000. Before the game runs.
+    void set_clock(std::uint32_t seconds_since_2000);
     [[nodiscard]] const Omissions* omissions() const { return omissions_.get(); }
     // EFB copies stay on the GPU until something touches their bytes in MEM1. False if this
     // system cannot do it.

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstring>
 #include <new>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -210,6 +211,14 @@ public:
     GekkoBlock(std::uint32_t ram_size, std::uint32_t physical, bool anywhere, jit::Helper system_call, jit::Helper time_base)
         : system_call_(system_call), time_base_(time_base), ram_size_(ram_size), code_page_(physical & ~(kPageBytes - 1)), start_(0x80000000u + physical), anywhere_(anywhere) {}
 
+    // A loop known to start here (thp.hpp). `helper` runs all of it if it can, and the block leaves for
+    // what follows; otherwise the block goes on with the loop's own instructions.
+    void video_loop(jit::Helper helper, std::uint32_t bytes) {
+        requirements_ |= kNeedsRam | kNeedsFp | kNeedsLsqe;
+        const auto done = ir_.call(helper, wide(ram_size_), wide(0), wide(0));
+        ir_.exit_if(ir_.convert(Op::Trunc, Type::I32, done), add_exit(4, pc_delta(bytes), true));
+    }
+
     bool emit(std::uint32_t word, std::uint32_t offset) {
         const auto opcode = word >> 26;
         switch (opcode) {
@@ -377,6 +386,10 @@ private:
         const int d = rd(word), b = rb(word);
         if (!rc(word) && opcode != 59 && (xo == 40 || xo == 72 || xo == 136 || xo == 264)) {
             requirements_ |= kNeedsFp;
+            if (pair && xo == 72) {  // ps_mr
+                ir_.float_math({.kind = jit::FloatOp::Kind::Merge, .left = 0, .right = 1, .d = fpr_offset(d), .a = fpr_offset(b), .b = fpr_offset(b)});
+                return true;
+            }
             for (int lane = 0; lane < (pair ? 2 : 1); ++lane) {
                 auto value = ir_.load_guest(Type::I64, fpr_offset(b, lane));
                 if (xo == 40) value = ir_.binary(Op::Xor, value, wide(fp::kSign));
@@ -388,11 +401,8 @@ private:
         }
         if (pair && !rc(word) && (xo == 528 || xo == 560 || xo == 592 || xo == 624)) {
             requirements_ |= kNeedsFp;
-            // Read both lanes before writing either: frD can alias either source.
-            const auto left = ir_.load_guest(Type::I64, fpr_offset(ra(word), (xo >> 6) & 1));
-            const auto right = ir_.load_guest(Type::I64, fpr_offset(b, (xo >> 5) & 1));
-            store(fpr_offset(d), left);
-            store(fpr_offset(d, 1), right);
+            ir_.float_math({.kind = jit::FloatOp::Kind::Merge, .left = static_cast<std::uint8_t>((xo >> 6) & 1),
+                            .right = static_cast<std::uint8_t>((xo >> 5) & 1), .d = fpr_offset(d), .a = fpr_offset(ra(word)), .b = fpr_offset(b)});
             return true;
         }
 
@@ -502,7 +512,8 @@ private:
         const auto helper = is_store ? (one ? GekkoOps::transfer_pair<true, true> : GekkoOps::transfer_pair<true, false>)
                                      : (one ? GekkoOps::transfer_pair<false, true> : GekkoOps::transfer_pair<false, false>);
         const auto failed = ir_.call(helper, wide(std::uint64_t{ram_size_} << 32 | word), wide(code_page_),
-                                     ir_.convert(Op::Zext32, Type::I64, ea));
+                                     ir_.convert(Op::Zext32, Type::I64, ea), true);
+        if (!is_store) ir_.forget_pair(fpr_offset(rd(word)));
         ir_.exit_if(ir_.convert(Op::Trunc, Type::I32, failed), add_exit(offset, pc_delta(offset)));
         if (update) store_gpr(ra(word), ea);
     }
@@ -1064,13 +1075,23 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key, s
     const auto block_ram = std::min((key & kFullRam) ? data_limit_ : kFastRamSize, static_cast<std::uint32_t>(ram_.size()));
     GekkoBlock builder(block_ram, physical, !linked, system_call, time_base);
     std::uint32_t compiled = 0, before_units = 0;  // the instructions that need no unit
+    const auto video = [&](std::uint32_t at) { return linked && jit::host_has_fma() ? thp::loop_at(ram_, at) : thp::Loop::None; };
+    const auto start = [&] {
+        if (const auto loop = video(physical); loop != thp::Loop::None)
+            builder.video_loop(loop == thp::Loop::Rows      ? video_loop<thp::Loop::Rows>
+                               : loop == thp::Loop::Columns ? video_loop<thp::Loop::Columns>
+                                                            : video_loop<thp::Loop::Codes>, thp::loop_bytes(loop));
+    };
+    start();
     while (compiled < count && builder.emit(instruction_word(words[compiled]), compiled * 4u)) {
         ++compiled;
+        if (video(physical + 4 * compiled) != thp::Loop::None) break;  // in a block of its own
         if (!(builder.requirements() & ~kNeedsRam)) before_units = compiled;
         if (builder.complete()) break;
     }
     if ((key & kSplit) && before_units != 0 && before_units != compiled) {
         builder = GekkoBlock(block_ram, physical, !linked, system_call, time_base);
+        start();
         for (compiled = 0; compiled < before_units; ++compiled) builder.emit(instruction_word(words[compiled]), compiled * 4u);
     }
 
@@ -1134,6 +1155,104 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key, s
     compile_ns_ += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - started).count());
     return stored;
+}
+
+// A loop of the video library, from the registers it starts with. Gives 0 if this is not the usual
+// case, or an event is due before its end: then the game's own code goes on from where it is.
+template <thp::Loop Which>
+std::uint64_t GekkoJit::video_loop(jit::Context* ctx, std::uint64_t ram_size, std::uint64_t, std::uint64_t) noexcept {
+    constexpr std::uint32_t kTypes = 7, kBase = 0x80000000u;
+    auto& chain = *reinterpret_cast<Chain*>(ctx);
+    auto& cpu = *static_cast<Gekko*>(ctx->user);
+    auto& state = cpu.state();
+    // Host memory for RAM or the locked cache, without code if it is written.
+    const auto& writes = cpu.bus().mem1_writes();
+    const auto physical = [&](std::uint32_t ea, std::uint32_t bytes, bool store) -> std::optional<std::uint32_t> {
+        if (std::uint64_t{ea - kBase} + bytes <= ram_size) return ea - kBase;
+        const auto at = cpu.try_data_address(ea, store), last = cpu.try_data_address(ea + bytes - 1, store);
+        if (!at || !last || *last - *at != bytes - 1 || !is_ram(*at, bytes, ctx->ram_size)) return {};
+        return at;
+    };
+    const auto find = [&](std::uint32_t ea, std::uint32_t bytes, bool store) -> std::uint8_t* {
+        if (const auto line = ea - Memory::kLockedCacheBase; line < Memory::kLockedCacheSize)
+            return ctx->scratchpad && line + bytes <= Memory::kLockedCacheSize ? ctx->scratchpad + line : nullptr;
+        const auto at = physical(ea, bytes, store);
+        if (!at) return nullptr;
+        if (store) {
+            const auto* lines = writes.code_lines;
+            if (!lines || std::any_of(lines + (*at >> Mem1Writes::line_shift), lines + ((*at + bytes - 1) >> Mem1Writes::line_shift) + 1,
+                                      [](auto mark) { return mark != 0; }))
+                return nullptr;
+            writes.note(*at, bytes);
+        }
+        return ctx->ram + *at;
+    };
+    auto& r = state.gpr;
+    const auto left = chain.left - static_cast<std::int32_t>(kBlockWords);
+    unsigned count = 0;
+
+    if constexpr (Which == thp::Loop::Codes) {
+        constexpr std::int32_t kMostInACode = 200;
+        constexpr std::uint32_t kAt = 1692;
+        if (left < 2 * kMostInACode) return 0;
+        const auto word = [](const std::uint8_t* p) { return std::uint32_t{p[0]} << 24 | std::uint32_t{p[1]} << 16 | std::uint32_t{p[2]} << 8 | p[3]; };
+        const auto* table = find(r[8], thp::kTableBytes, false);
+        auto* at = find(r[3] + kAt, 4, true);
+        if (!table || !at || r[7] != r[8] + 32 || r[11] != ~0u) return 0;
+        const thp::CodeTables tables{.table = table, .values = find(word(table + thp::kValuesAt), 256, false), .zigzag = find(r[10], thp::kZigzagBytes, false)};
+        auto* out = find(r[4], 128, true);
+        if (!tables.values || !tables.zigzag || !out) return 0;
+        thp::Codes codes{.word = r[0], .bit = r[6], .at = word(at), .place = r[5]};
+        const auto page = [](void* owner, std::uint32_t ea) -> const std::uint8_t* { return (*static_cast<decltype(find)*>(owner))(ea, 4096, false); };
+        const bool ended = thp::read_codes(codes, tables, out, page, const_cast<void*>(static_cast<const void*>(&find)),
+                                           static_cast<unsigned>(left - kMostInACode), count);
+        r[0] = codes.word, r[6] = codes.bit, r[5] = codes.place;
+        for (int i = 0; i < 4; ++i) at[i] = static_cast<std::uint8_t>(codes.at >> (24 - 8 * i));
+        if (!ended) {
+            chain.left -= static_cast<std::int32_t>(count);
+            return 0;
+        }
+    } else {
+        constexpr bool kColumns = Which == thp::Loop::Columns;
+        constexpr std::int32_t kMostInstructions = 500;
+        const auto& gqr = state.gqr;
+        const auto times = state.ctr;
+        if (left < kMostInstructions || (state.fpscr & Gekko::kFpscrRn) || ((gqr[0] | gqr[0] >> 16) & kTypes) || times == 0 || times > (kColumns ? 3u : 8u))
+            return 0;
+        thp::Constants constants;
+        for (std::size_t i = 0; i < constants.size(); ++i) {
+            const auto& from = state.fpr[25 + i];
+            constants[i] = static_cast<float>(from.ps0);
+            if (from.ps0 != from.ps1 || from.ps0 != constants[i]) return 0;
+        }
+        const auto scale = [](std::uint32_t format, int sign) {
+            return std::bit_cast<float>(static_cast<std::uint32_t>(127 + sign * (static_cast<int>(format << 18) >> 26)) << 23);
+        };
+        if constexpr (kColumns) {
+            if ((gqr[6] & kTypes) != 4) return 0;  // to bytes
+            const auto pairs = times + 1;
+            const auto* in = find(r[10], 224 + 8 * pairs, false);
+            auto* top = find(r[6], 24 + 2 * pairs, true);
+            auto* bottom = find(r[7], 24 + 2 * pairs, true);
+            if (!in || !top || !bottom) return 0;
+            count = thp::transform_columns(in, top, bottom, pairs, constants, scale(gqr[6], 1));
+            if (!count) return 0;
+            for (const std::size_t i : {4, 5, 6, 7}) r[i] += 2 * times;
+            r[10] += 8 * times;
+        } else {
+            if ((gqr[5] >> 16 & kTypes) != 7) return 0;  // from signed 16 bits
+            const auto* in = find(r[3], 16 * times, false);
+            const auto* factors = find(r[5], 32 * times, false);
+            auto* out = find(r[10] + 8, 32 * times, true);
+            if (!in || !factors || !out) return 0;
+            count = thp::transform_rows(in, factors, out, times, constants, scale(gqr[5] >> 16, -1));
+            if (!count) return 0;
+            r[3] += 16 * times, r[5] += 32 * times, r[10] += 32 * times;
+        }
+        state.ctr = 0;
+    }
+    chain.left -= static_cast<std::int32_t>(count) - 1;  // the exit counts the other one
+    return 1;
 }
 
 // The SDK's system call only flushes the write buffer: it sets a HID0 bit and clears it again,

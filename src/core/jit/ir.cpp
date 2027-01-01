@@ -238,7 +238,7 @@ Value IrBuilder::pack_singles(std::uint32_t offset, SingleStore format) {
 }
 
 void IrBuilder::float_math(const FloatOp& op) {
-    if (op.slow == nullptr) fail("jit IR: null helper");
+    if (op.slow == nullptr && op.kind != FloatOp::Kind::Merge) fail("jit IR: null helper");
     if (op.kind >= FloatOp::Kind::MulAdd && !host_has_fma()) fail("jit IR: this host has no fused operations");
     floats_.push_back(op);
     push({.op = Op::FloatMath, .imm = floats_.size() - 1});
@@ -250,12 +250,14 @@ Value IrBuilder::float_order(const FloatOp& op) {
     return define({.op = Op::FloatOrder, .type = Type::I32, .imm = floats_.size() - 1});
 }
 
-Value IrBuilder::call(Helper helper, Value a, Value b, Value c) {
+Value IrBuilder::call(Helper helper, Value a, Value b, Value c, bool keeps_pairs) {
     if (helper == nullptr) fail("jit IR: null helper");
     if (use(a) != Type::I64 || use(b) != Type::I64 || use(c) != Type::I64) fail("jit IR: helper arguments are I64");
-    return define({.op = Op::Call, .type = Type::I64, .a = a.id, .b = b.id, .c = c.id,
+    return define({.op = Op::Call, .type = Type::I64, .aux = keeps_pairs, .a = a.id, .b = b.id, .c = c.id,
                    .imm = reinterpret_cast<std::uint64_t>(helper)});
 }
+
+void IrBuilder::forget_pair(std::uint32_t offset) { push({.op = Op::ForgetPair, .imm = offset}); }
 
 ExitId IrBuilder::add_exit() {
     return add_exit(static_cast<ExitId>(exits_.size()));

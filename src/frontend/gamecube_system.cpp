@@ -129,6 +129,7 @@ std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::pa
     if (!machine) return nullptr;
     machine->set_cpu_jit(cpu_jit);
     machine->set_tolerant(true);
+    machine->set_clock(gc::Exi::host_rtc());
     machine->set_idle_skip(idle_skip);
     machine->set_threaded_gx(threaded_gx);
     machine->set_deferred_copies(async_copies);
@@ -262,6 +263,7 @@ void GameCubeSystem::reset() {
     try {
         if (auto machine = gc::GameCube::create(disc_, make_gx_backend(anisotropic_, shader_cache_, scale_))) {
             machine->set_tolerant(true);
+            machine->set_clock(gc::Exi::host_rtc());
             machine->set_cpu_jit(cpu_jit_);
             machine->set_idle_skip(idle_skip_);
             machine->set_threaded_gx(threaded_gx_);

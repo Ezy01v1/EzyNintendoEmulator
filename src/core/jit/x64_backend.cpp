@@ -8,6 +8,7 @@
 #if EZY_JIT_AVAILABLE
 #include <asmjit/x86.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -147,6 +148,7 @@ public:
         // elsewhere in a linked block.
         if (abi_.leave && !linked(static_cast<ExitId>(ops.back().imm))) a_.jmp(epilogue_);
 
+        forget_pairs();
         for (const auto& site : sites_) {
             a_.section(linked(site.exit) ? links : sites);
             a_.bind(site.label);
@@ -236,6 +238,191 @@ private:
         // volatile registers shift down by one in the allocator's mask.
         if (has_cache() && index >= 4) ++index;
         return kRegisters[ctx_ ? index : (index + 5) % kAllocatable];
+    }
+
+    // --- Pairs of singles ---
+    // What paired arithmetic reads and writes stays in xmm6-xmm15 within a block, as two singles in
+    // the low lanes and zeros in the others. The guest's two doubles in memory are always up to date
+    // too: every exit, helper and other operation goes on reading those. A lane that is not
+    // exactly a single is a NaN here, so that what uses it fails its check and takes the slow path,
+    // which reads memory.
+    static constexpr unsigned kPairs = 10;
+    static constexpr std::uint32_t kNoPair = ~0u;
+    std::array<std::uint32_t, kPairs> pair_at_ = [] { std::array<std::uint32_t, kPairs> a{}; a.fill(kNoPair); return a; }();
+    std::array<std::uint32_t, kPairs> pair_used_{};
+    std::uint32_t pair_clock_ = 0;
+    // Only in linked blocks (pairs_): their caller saves the registers, which helpers keep on Windows.
+
+    static x86::Vec pair_register(unsigned i) { return x86::Vec::make_xmm(6 + i); }
+    [[nodiscard]] bool has_pair(std::uint32_t at) const { return std::ranges::find(pair_at_, at) != pair_at_.end(); }
+    // Registers used since pair_clock_ went on are not taken.
+    x86::Vec new_pair(std::uint32_t at) {
+        auto i = static_cast<unsigned>(std::ranges::find(pair_at_, at) - pair_at_.begin());
+        if (i == kPairs) {
+            i = pair_used_[0] == pair_clock_ ? 1 : 0;
+            for (unsigned k = 0; k < kPairs; ++k) {
+                if (pair_used_[k] == pair_clock_) continue;
+                if (pair_at_[k] == kNoPair) { i = k; break; }
+                if (pair_used_[i] == pair_clock_ || pair_used_[k] < pair_used_[i]) i = k;
+            }
+        }
+        pair_at_[i] = at;
+        pair_used_[i] = pair_clock_;
+        return pair_register(i);
+    }
+    x86::Vec pair(std::uint32_t at) {
+        const bool known = has_pair(at);
+        const auto to = new_pair(at);
+        if (!known) read_pair(to, at);
+        return to;
+    }
+    void read_pair(const x86::Vec& to, std::uint32_t at) {
+        using namespace x86;
+        a_.vmovupd(xmm0, xmmword_ptr(guest_base(), static_cast<std::int32_t>(at)));
+        a_.vcvtpd2ps(to, xmm0);
+        a_.vcvtps2pd(xmm1, to);
+        a_.vcmppd(xmm1, xmm1, xmm0, Imm(4));  // not equal, or a NaN
+        a_.vpshufd(xmm1, xmm1, Imm(0x08));
+        a_.vmovq(xmm1, xmm1);
+        a_.vorps(to, to, xmm1);
+    }
+    void forget_pairs(std::uint32_t at = 0, std::uint32_t bytes = kNoPair) {
+        for (auto& pair : pair_at_)
+            if (pair != kNoPair && pair + 16 > at && (bytes == kNoPair || pair < at + bytes)) pair = kNoPair;
+    }
+
+    // Whether the next operation that says what the last result was does it before anything can look.
+    bool note_is_dead(const FloatOp& f, std::uint32_t p) const {
+        using Kind = FloatOp::Kind;
+        const auto& ops = block_.body();
+        for (++p; p < ops.size(); ++p) {
+            switch (const auto& next = ops[p]; next.op) {
+                case Op::Const: case Op::Add: case Op::Sub: case Op::And: case Op::Or: case Op::Xor: case Op::Nor: case Op::Shl:
+                case Op::Shr: case Op::Sar: case Op::Rol: case Op::AddOffset: case Op::Zext32: case Op::Trunc: case Op::PackSingles:
+                    break;
+                case Op::LoadGuest: case Op::StoreGuest:
+                    if (next.imm + 8 > f.note && next.imm < f.note + 16) return false;
+                    break;
+                case Op::FloatMath: {
+                    const auto& g = block_.float_op(next);
+                    if (g.kind != Kind::Select && g.kind != Kind::Merge) return g.note == f.note && !g.check_mode;
+                    break;
+                }
+                default: return false;
+            }
+        }
+        return false;
+    }
+
+    void merge(const FloatOp& f) {
+        using namespace x86;
+        const auto lane = [&](std::uint32_t at, unsigned n) { return qword_ptr(guest_base(), static_cast<std::int32_t>(at + 8 * n)); };
+        a_.movsd(xmm0, lane(f.a, f.left));
+        a_.movhpd(xmm0, lane(f.b, f.right));
+        a_.movupd(xmmword_ptr(guest_base(), static_cast<std::int32_t>(f.d)), xmm0);
+        if (!pairs_) return;
+        if (!has_pair(f.a) || !has_pair(f.b)) {
+            forget_pairs(f.d, 16);
+            return;
+        }
+        ++pair_clock_;
+        auto a = pair(f.a);
+        const auto b = pair(f.b);
+        if (f.left) a_.vmovshdup(xmm1, a), a = xmm1;
+        a_.vinsertps(new_pair(f.d), a, b, Imm(f.right << 6 | 0x1C));
+    }
+
+    // Arithmetic that rounds to a single, straight in singles: with operands that are singles the
+    // result is the same. False if this is not such a case, or its operands may not be.
+    bool single_math(const FloatOp& f, std::uint32_t p) {
+        using Kind = FloatOp::Kind;
+        using namespace x86;
+        if (!pairs_ || !f.single || f.check_mode || f.kind == Kind::Round || f.kind == Kind::Select) return false;
+        const bool product = f.kind >= Kind::Mul, fused = f.kind >= Kind::MulAdd, sum = f.kind == Kind::Sum0 || f.kind == Kind::Sum1;
+        const bool uses_b = f.kind != Kind::Mul, uses_c = product || sum;
+        // Converting an integer, a scalar operation starts from doubles that are no singles.
+        if (!f.pair && !(has_pair(f.a) && (!uses_b || has_pair(f.b)) && (!uses_c || has_pair(f.c)))) return false;
+        // A result is good from just above 2^-126 on: what rounds to that may be tiny.
+        alignas(16) static constexpr std::uint32_t constants[][4] = {
+            {0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF},
+            {0x00800000, 0x00800000, 0x00800000, 0x00800000},
+            {0x01000000, 0x01000000, 0x01000000, 0x01000000},
+            {0x80000000, 0x80000000, 0, 0},
+        };
+        const auto constant = [](int i) { return ptr(rcx, 16 * i, 16); };
+        const auto at = [&](std::uint32_t offset) { return xmmword_ptr(guest_base(), static_cast<std::int32_t>(offset)); };
+        const auto slow = a_.new_label(), done = a_.new_label();
+        ++pair_clock_;
+        const auto a = pair(f.a), b = uses_b ? pair(f.b) : a, c = uses_c ? pair(f.c) : a;
+        auto m = c;
+        if (product && f.factor == FloatOp::Factor::First) a_.vmovsldup(xmm1, c), m = xmm1;
+        if (product && f.factor == FloatOp::Factor::Second) a_.vmovshdup(xmm1, c), m = xmm1;
+        a_.mov(rcx, Imm(reinterpret_cast<std::uintptr_t>(constants)));
+        switch (f.kind) {
+            case Kind::Add: a_.vaddps(xmm0, a, b); break;
+            case Kind::Sub: a_.vsubps(xmm0, a, b); break;
+            case Kind::Div: a_.vdivps(xmm0, a, b); break;
+            case Kind::Mul: a_.vmulps(xmm0, a, m); break;
+            case Kind::MulAdd: a_.vmovaps(xmm0, a), a_.vfmadd213ps(xmm0, m, b); break;
+            case Kind::MulSub: a_.vmovaps(xmm0, a), a_.vfmsub213ps(xmm0, m, b); break;
+            default:
+                a_.vmovshdup(xmm0, b);
+                a_.vaddps(xmm0, xmm0, a);
+                if (f.kind == Kind::Sum0) a_.vblendps(xmm0, c, xmm0, Imm(1));
+                else a_.vinsertps(xmm0, c, xmm0, Imm(0x1C));
+                break;
+        }
+        // In the normal range...
+        a_.vandps(xmm2, xmm0, constant(0));
+        a_.vpaddd(xmm2, xmm2, constant(1));
+        a_.vpcmpgtd(xmm3, xmm2, constant(2));
+        // ...or a zero, which a sum only is when it is exact, and the others from zeros.
+        a_.vpcmpeqd(xmm2, xmm2, constant(1));
+        if (product || f.kind == Kind::Div) {
+            a_.vxorps(xmm5, xmm5, xmm5);
+            a_.vcmpps(xmm4, a, xmm5, Imm(0));
+            if (product) {
+                a_.vcmpps(xmm1, m, xmm5, Imm(0));
+                a_.vorps(xmm4, xmm4, xmm1);
+            }
+            if (fused) {
+                a_.vcmpps(xmm5, b, xmm5, Imm(0));
+                a_.vandps(xmm4, xmm4, xmm5);
+            }
+            a_.vandps(xmm2, xmm2, xmm4);
+        }
+        a_.vorps(xmm3, xmm3, xmm2);
+        a_.vmovmskps(eax, xmm3);
+        if (f.pair) {
+            a_.and_(eax, 3);
+            a_.cmp(eax, 3);
+            a_.jne(slow);
+        } else {
+            a_.test(eax, Imm(1));
+            a_.jz(slow);
+        }
+        if (f.negate) a_.vxorps(xmm0, xmm0, constant(3));
+        if (!f.pair) a_.vinsertps(xmm0, xmm0, xmm0, Imm(0x1C));
+        if (f.kind == Kind::Div) a_.vmovq(xmm0, xmm0);  // 0 / 0 in the other lanes
+        a_.vcvtps2pd(xmm1, xmm0);
+        a_.vmovups(at(f.d), xmm1);
+        if (!note_is_dead(f, p)) {
+            if (f.kind == Kind::Sum1) a_.vpsrldq(xmm1, xmm1, Imm(8));
+            else a_.vmovq(xmm1, xmm1);
+            a_.vmovups(at(f.note), xmm1);
+        }
+        const auto d = new_pair(f.d);
+        a_.vmovaps(d, xmm0);
+        a_.bind(done);
+
+        auto* current = a_.current_section();
+        a_.section(cold_);
+        a_.bind(slow);
+        call_slow(f);
+        read_pair(d, f.d);
+        a_.jmp(done);
+        a_.section(current);
+        return true;
     }
 
     struct Site {
@@ -444,6 +631,7 @@ private:
             }
             case Op::StoreGuest: {
                 const auto v = use(inst.a, p);
+                forget_pairs(static_cast<std::uint32_t>(inst.imm), 8);
                 if (inst.imm == cached_word_) {
                     a_.mov(x86::r12d, v.r32());
                     return true;
@@ -538,7 +726,8 @@ private:
             case Op::NoteRamWrite: note_ram_write(inst, p); return true;
             case Op::WidenSingles: widen_singles(inst, p); return true;
             case Op::PackSingles: pack_singles(inst, p); return true;
-            case Op::FloatMath: float_math(block_.float_op(inst)); return true;
+            case Op::FloatMath: float_math(block_.float_op(inst), p); return true;
+            case Op::ForgetPair: forget_pairs(static_cast<std::uint32_t>(inst.imm), 16); return true;
             case Op::FloatOrder: float_order(inst, p); return true;
             case Op::Call: return call(inst, p);
             case Op::ExitIf: {
@@ -1062,6 +1251,10 @@ private:
                 a_.punpckldq(x86::xmm0, x86::xmm1);
                 break;
         }
+        if (pairs_) {
+            ++pair_clock_;
+            a_.vmovq(new_pair(static_cast<std::uint32_t>(inst.imm)), x86::xmm0);
+        }
         a_.cvtps2pd(x86::xmm1, x86::xmm0);
         if (static_cast<SingleLayout>(inst.aux) == SingleLayout::HighLow) {
             a_.ucomisd(x86::xmm1, x86::xmm1);
@@ -1122,7 +1315,22 @@ private:
         end_call();
     }
 
-    void float_math(const FloatOp& f) {
+    void float_math(const FloatOp& f, std::uint32_t p) {
+        using Kind = FloatOp::Kind;
+        if (f.kind == Kind::Merge) return merge(f);
+        if (single_math(f, p)) return;
+        if (pairs_ && f.kind != Kind::Select && f.single && !f.pair) {
+            ++pair_clock_;
+            const auto d = new_pair(f.d);
+            double_math(f, &d);
+        } else {
+            forget_pairs(f.d, 16);
+            double_math(f, nullptr);
+        }
+    }
+
+    // In doubles, then rounded. `d` gets a scalar single result as a pair.
+    void double_math(const FloatOp& f, const x86::Vec* d) {
         using Kind = FloatOp::Kind;
         using Factor = FloatOp::Factor;
         using namespace x86;
@@ -1134,6 +1342,7 @@ private:
             {0x8000000000000000, 0x8000000000000000},
             {0x000000001FFFFFFF, 0x000000001FFFFFFF},
             {0xFFFFFFFF10000000, 0xFFFFFFFF10000000},
+            {0x8000000080000000, 0},
         };
         const auto constant = [](int i) { return ptr(rcx, 16 * i, 16); };
         const auto reg = [&](std::uint32_t offset) { return static_cast<std::int32_t>(offset); };
@@ -1245,6 +1454,7 @@ private:
             a_.bind(good);
             if (f.single) {
                 a_.cvtsd2ss(xmm0, xmm0);
+                if (d) a_.vinsertps(*d, xmm0, xmm0, Imm(0x1C));
                 a_.cvtss2sd(xmm0, xmm0);
             }
         }
@@ -1270,6 +1480,7 @@ private:
         if (f.negate) {
             if (!f.pair) a_.mov(rcx, Imm(reinterpret_cast<std::uintptr_t>(constants)));
             a_.xorpd(xmm0, constant(3));
+            if (d) a_.vxorps(*d, *d, constant(6));
         }
         if (f.kind == Kind::Sum1) {
             a_.movapd(xmm1, xmm0);
@@ -1300,6 +1511,7 @@ private:
         }
         a_.bind(slow);
         call_slow(f);
+        if (d) read_pair(*d, f.d);
         a_.jmp(done);
         a_.section(current);
     }
@@ -1333,6 +1545,7 @@ private:
         a_.mov(x86::rcx, kCtx);
         a_.mov(x86::rax, Imm(inst.imm));
         a_.call(x86::rax);
+        if (!inst.aux) forget_pairs();
         if (uses_.next(inst.result, p + 1) == kNever) return true;
         const auto d = def(inst, p);
         a_.mov(d.r64(), x86::rax);
@@ -1353,6 +1566,7 @@ private:
     Section* first_cold_ = nullptr;
     Label epilogue_;
     const bool movbe_ = CpuInfo::host().features().x86().has_movbe();
+    const bool pairs_ = abi_.leave != 0 && CpuInfo::host().features().x86().has_avx();  // see pair()
     bool ctx_ = false, guest_ = false, ram_ = false, calls_ = false;
 };
 

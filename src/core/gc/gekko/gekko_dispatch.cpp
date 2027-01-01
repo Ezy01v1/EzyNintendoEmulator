@@ -25,8 +25,10 @@ GekkoJit::Dispatcher GekkoJit::make_dispatcher(std::int32_t targets) {
     code.set_error_handler(&errors);
     Assembler a(&code);
     constexpr Gp saved[]{rbx, rbp, rsi, rdi, r12, r13, r14, r15};
+    constexpr int kFrame = 32 + 16 * 10 + 8;  // the home area, xmm6-xmm15, and the alignment
     for (const auto& reg : saved) a.push(reg);
-    a.sub(rsp, 40);
+    a.sub(rsp, kFrame);
+    for (int i = 0; i < 10; ++i) a.movups(xmmword_ptr(rsp, 32 + 16 * i), Vec::make_xmm(static_cast<std::uint32_t>(6 + i)));
     a.mov(r15, rcx);
     a.mov(r14, qword_ptr(r15, offsetof(jit::Context, guest)));
     a.mov(r13, qword_ptr(r15, offsetof(jit::Context, ram)));
@@ -40,7 +42,8 @@ GekkoJit::Dispatcher GekkoJit::make_dispatcher(std::int32_t targets) {
     // EAX holds the exit's tag.
     const auto leave = a.offset();
     a.mov(dword_ptr(r14, offsetof(GekkoState, lr)), r12d);
-    a.add(rsp, 40);
+    for (int i = 0; i < 10; ++i) a.movups(Vec::make_xmm(static_cast<std::uint32_t>(6 + i)), xmmword_ptr(rsp, 32 + 16 * i));
+    a.add(rsp, kFrame);
     for (auto it = std::rbegin(saved); it != std::rend(saved); ++it) a.pop(*it);
     a.ret();
     Dispatcher result;

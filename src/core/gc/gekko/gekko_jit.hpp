@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "gc/gekko/known_code.hpp"
+#include "gc/gekko/thp.hpp"
 #include "gc/mem1_writes.hpp"
 #include "jit/block_cache.hpp"
 
@@ -134,6 +135,8 @@ private:
 
     static std::uint64_t system_call(jit::Context* ctx, std::uint64_t pc, std::uint64_t, std::uint64_t) noexcept;
     static std::uint64_t time_base(jit::Context* ctx, std::uint64_t before, std::uint64_t upper, std::uint64_t) noexcept;
+    template <thp::Loop Which>
+    static std::uint64_t video_loop(jit::Context* ctx, std::uint64_t ram_size, std::uint64_t, std::uint64_t) noexcept;
     static std::uint32_t fill_gather(jit::Context* ctx, std::uint64_t value, std::uint32_t bytes) noexcept;
     [[nodiscard]] static bool interrupted(const GekkoState& state);
     std::uint32_t execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last, bool trace, std::uint32_t cycles);
