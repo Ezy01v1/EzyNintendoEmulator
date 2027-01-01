@@ -2365,11 +2365,16 @@ El mando de Xbox no tiene sensores de movimiento. El usuario propuso usar su cel
 **Comprobado con un celular simulado:** Mario Kart Wii entero con el mando de lado, desde los menús; a la derecha dobla a la
 derecha y a la izquierda, a la izquierda. En la aplicación, 95-104 % de velocidad en la carrera, y con vibración. Ida y vuelta entre el servidor y el juego: 10 ms de mediana, 18 ms el 95 % (sin Wi-Fi).
 
+**Medido con el celular real, por cable USB** (Samsung A56, arranque y título de Mario Kart Wii): 60 lecturas por segundo,
+ida y vuelta entre la página y el juego de 19-21 ms de mediana (a ratos 35 ms). La página se ve bien en su pantalla.
+
 **Corregido de paso:** en modo «De lado», la palanca derecha del mando de Xbox inclinaba al revés.
 
 **Pendiente**
-- [ ] Probarlo con el celular del usuario: el 2026-12-31 no aparecía en la red (192.168.1.16; la PC es 192.168.1.32).
-      Medir la demora por Wi-Fi y comprobar los ejes y la vibración en el teléfono real.
+- [ ] Jugar una carrera con el celular: comprobar el lado del giro, la sensibilidad y la vibración en el teléfono real.
+      El usuario dijo que se sintió bien, pero el registro no tiene ninguna partida suya: falta confirmarlo.
+- [ ] Medir por Wi-Fi: el celular no aparecía en la red (192.168.1.16; la PC es 192.168.1.32). Por cable sí conecta.
+- [ ] Tirones sueltos de 75-110 ms en una de las dos pruebas por cable: causa sin buscar.
 - [ ] Si se siente bien: una app Android propia, por Wi-Fi y sin depuración. La parte del emulador sirve igual.
 - [ ] Super Mario Galaxy: inclinar en la mantarraya y la bola (con Nunchuk no hay forma; idea: R3 cambia la palanca derecha
       entre apuntar e inclinar, o el celular).
