@@ -30,7 +30,8 @@
 //   --general-shaders: always draw with it.
 //   --show: have each picture made for a window, as ezyemu does, without one.
 //   --remote field:what[+what...][:fields]: as --press, with a Wii Remote: a b one two plus minus home up
-//       down left right shake, c z and su sd sl sr of a Nunchuk, x<0-100> y<0-100> where it points.
+//       down left right shake, c z and su sd sl sr of a Nunchuk, x<0-100> y<0-100> where it points, t<degrees> held as a
+//       wheel and turned to the right (to the left, 360 less them).
 //   --console: print what the game does for its developers. --nunchuk: there is one. --nand folder: the Wii's flash memory (by default one that starts empty).
 //   --cpu-jit: run supported blocks through the experimental Gekko JIT.
 //   --gc-async-copies: keep EFB copies on the GPU until something reads them (experimental).
@@ -39,6 +40,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -167,7 +169,7 @@ std::optional<Press> parse_press(const std::string& text) {
 // --remote.
 struct RemotePress {
     int from = 0, fields = 6;
-    bool shake = false;
+    bool shake = false, turned = false;
     ezy::gc::wii::WiimoteState state;
 };
 std::optional<RemotePress> parse_remote(const std::string& text) {
@@ -197,6 +199,12 @@ std::optional<RemotePress> parse_remote(const std::string& text) {
         else if (name == "sd") s.stick_y = -1;
         else if (name == "sl") s.stick_x = -1;
         else if (name == "sr") s.stick_x = 1;
+        else if (name[0] == 't' && parse_int(name.c_str() + 1, where)) {
+            // Held as a wheel, its top at the left and its buttons to the player, and turned to the right.
+            const float turn = static_cast<float>(where) * 3.14159265F / 180;
+            press.turned = true;
+            s.acceleration = {-std::cos(turn), -std::sin(turn), 0};
+        }
         else if ((name[0] == 'x' || name[0] == 'y') && parse_int(name.c_str() + 1, where)) {
             s.pointing = true;
             (name[0] == 'x' ? s.point_x : s.point_y) = static_cast<float>(where) / 100;
@@ -538,6 +546,7 @@ int main(int argc, char* argv[]) {
                     if (press.state.pointing || press.state.stick_x != 0 || press.state.stick_y != 0) state = press.state;
                     state.buttons = buttons;
                     state.nunchuk_buttons = extra;
+                    if (press.turned) state.acceleration = press.state.acceleration;
                     if (press.shake) state.acceleration = {(field & 2) ? 2.5F : -2.5F, 0, (field & 2) ? 3.0F : -1.0F};
                 }
                 state.nunchuk = nunchuk;

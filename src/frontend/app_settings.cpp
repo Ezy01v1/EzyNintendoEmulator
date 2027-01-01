@@ -107,10 +107,10 @@ void App::image_rows(std::vector<Row>& out, ImageSettings image, std::optional<C
     if (!only || *only == Console::Wii) {
         out.push_back({.label = "Mando de Wii", .help = "C\xC3\xB3mo hace tu mando de mando de Wii", .kind = Row::Kind::Choice,
                        .change = [image, set](int by) mutable {
-                           image.wii_pad = by == 0 ? (image.wii_pad + 1) % 4 : std::clamp(image.wii_pad + by, 0, 3);
+                           image.wii_pad = by == 0 ? (image.wii_pad + 1) % 5 : std::clamp(image.wii_pad + by, 0, 4);
                            set(image);
                        },
-                       .choice = image.wii_pad, .choices = {"Autom\xC3\xA1tico", "De lado", "Con Nunchuk", "De GameCube"}});
+                       .choice = image.wii_pad, .choices = {"Autom\xC3\xA1tico", "De lado", "Con Nunchuk", "De GameCube", "Celular"}});
     }
     toggle(Console::Wii, "Pantalla ancha de Wii", "Los juegos llenan el televisor, si lo permiten", &ImageSettings::wii_wide);
     toggle(Console::N64, "Filtro suave de N64", "Suaviza los bordes, como la consola real", &ImageSettings::n64_filter);

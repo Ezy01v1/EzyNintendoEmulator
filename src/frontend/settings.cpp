@@ -31,7 +31,7 @@ bool read_image(std::string_view key, std::string_view value, ImageSettings& ima
     if (key == "gc_scale") read_number(value, image.gc_scale, 1, 4);
     else if (key == "gc_anisotropic") read_bool(value, image.gc_anisotropic);
     else if (key == "gc_textures") read_bool(value, image.gc_textures);
-    else if (key == "wii_pad") read_number(value, image.wii_pad, 0, 3);
+    else if (key == "wii_pad") read_number(value, image.wii_pad, 0, 4);
     else if (key == "wii_wide") read_bool(value, image.wii_wide);
     else if (key == "n64_filter") read_bool(value, image.n64_filter);
     else if (key == "gb_colors") read_bool(value, image.gb_colors);

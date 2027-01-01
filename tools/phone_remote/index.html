@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0f1115">
+<title>Volante de Wii</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
+  html, body { margin: 0; height: 100%; background: #0f1115; color: #e6e8ee; font-family: system-ui, sans-serif; overflow: hidden; touch-action: none; overscroll-behavior: none; }
+  #pad { position: fixed; top: 0; bottom: 0; left: env(safe-area-inset-left, 0); right: env(safe-area-inset-right, 0); }
+  .btn { position: absolute; touch-action: none; display: grid; place-items: center; text-align: center; border-radius: 4dvmin; background: #232733; border: 2px solid #4a5270; font-weight: 700; font-size: 5dvmin; }
+  .btn small { display: block; font-weight: 400; font-size: 3.6dvmin; color: #b8c0d8; }
+  .btn.on { background: #4b5578; }
+  .go { background: #1f3d2b; border-color: #2f8f55; } .go.on { background: #2f8f55; }
+  .stop { background: #432226; border-color: #b54a55; } .stop.on { background: #b54a55; }
+  .dp { width: 15dvmin; height: 15dvmin; }
+  #middle { position: absolute; left: 50%; top: 24dvmin; transform: translateX(-50%); width: 40dvmin; text-align: center; font-size: 4dvmin; }
+  #wheel { width: 30dvmin; height: 30dvmin; margin: 0 auto 2dvmin; border: 3dvmin solid #5a6490; border-radius: 50%; position: relative; }
+  #wheel::after { content: ""; position: absolute; left: 0; right: 0; top: calc(50% - 1.5dvmin); height: 3dvmin; background: #5a6490; }
+  #state { font-weight: 700; }
+  #delay { color: #b8c0d8; min-height: 11dvmin; white-space: pre-line; }
+  #start { position: fixed; inset: 0; z-index: 9; display: grid; place-items: center; text-align: center; background: #0f1115; padding: 8vmin; font-size: 6vmin; border: 0; color: inherit; width: 100%; }
+  #start[hidden] { display: none; }
+</style>
+</head>
+<body>
+<div id="pad">
+  <div class="btn stop" data-b="0x0400" style="left:3dvmin; top:3dvmin; width:46dvmin; height:20dvmin"><span>B<small>derrapar</small></span></div>
+  <!-- As the player sees them: the remote's cross is turned. -->
+  <div class="btn dp" data-b="0x0002" style="left:19dvmin; top:44dvmin" aria-label="Arriba">▲</div>
+  <div class="btn dp" data-b="0x0008" style="left:3dvmin;  top:60dvmin" aria-label="Izquierda">◀</div>
+  <div class="btn dp" data-b="0x0004" style="left:35dvmin; top:60dvmin" aria-label="Derecha">▶</div>
+  <div class="btn dp" data-b="0x0001" style="left:19dvmin; top:76dvmin" aria-label="Abajo">▼</div>
+
+  <div class="btn" data-b="0x1000" style="left:calc(50% - 25dvmin); top:3dvmin; width:15dvmin; height:13dvmin">−</div>
+  <div class="btn" data-b="0x0800" style="left:calc(50% - 7.5dvmin); top:3dvmin; width:15dvmin; height:13dvmin">A</div>
+  <div class="btn" data-b="0x0010" style="left:calc(50% + 10dvmin); top:3dvmin; width:15dvmin; height:13dvmin">+</div>
+  <div id="middle"><div id="wheel"></div><div id="state">Conectando…</div><div id="delay"></div></div>
+
+  <div class="btn stop" data-b="0x0200" style="right:3dvmin; top:3dvmin; width:46dvmin; height:24dvmin"><span>1<small>frenar</small></span></div>
+  <div class="btn go" data-b="0x0100" style="right:3dvmin; top:40dvmin; width:46dvmin; height:54dvmin"><span>2<small>acelerar</small></span></div>
+</div>
+<button id="start"><span>Sostén el celular acostado, como un volante,<br>y toca la pantalla para empezar</span></button>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const G = 9.80665;
+  let socket, number = 0, buttons = 0, movement = [-1, 0, 0], moved = 0, lastSent = 0;
+  const sentAt = new Map(), toServer = [], toGame = [];
+  let rate = 0, gameAt = 0, rumbling = false;
+
+  // The remote's axes are +left, +back and +up out of the buttons; the phone's are +right, +top and
+  // +up out of the screen. Its top is at the left (angle 90); held the other way round it is turned.
+  function remoteAxes(x, y, z, angle) {
+    const side = angle === 270 || angle === -90 ? 1 : -1;
+    return [side * x / G, side * y / G, z / G];
+  }
+  // To the right, in degrees.
+  const turnOf = ([x, y]) => Math.atan2(-y, -x) * 180 / Math.PI;
+
+  function connect() {
+    socket = new WebSocket(`ws://${location.host}/ws`);
+    socket.onclose = () => { gameAt = 0; setTimeout(connect, 500); };
+    socket.onmessage = (event) => {
+      const m = JSON.parse(event.data), now = performance.now();
+      if ('p' in m && sentAt.has(m.p)) toServer.push(now - sentAt.get(m.p));
+      if ('e' in m) {
+        gameAt = now;
+        if (sentAt.has(m.e)) toGame.push(now - sentAt.get(m.e));
+        if (!!m.r !== rumbling) {
+          rumbling = !!m.r;
+          if (navigator.vibrate) navigator.vibrate(rumbling ? 2000 : 0);
+        }
+      }
+    };
+  }
+  function send() {
+    if (!socket || socket.readyState !== 1 || socket.bufferedAmount > 2000) return;
+    const now = performance.now();
+    sentAt.set(++number, now);
+    sentAt.delete(number - 600);
+    lastSent = now;
+    rate++;
+    socket.send(JSON.stringify({ n: number, b: buttons, a: movement.map((v) => +v.toFixed(4)) }));
+  }
+
+  addEventListener('devicemotion', (event) => {
+    const a = event.accelerationIncludingGravity;
+    if (!a || a.x === null) return;
+    movement = remoteAxes(a.x, a.y, a.z, screen.orientation ? screen.orientation.angle : window.orientation);
+    moved = performance.now();
+    send();
+  });
+  // Without a movement sensor, the buttons still work.
+  setInterval(() => { if (performance.now() - lastSent > 50) send(); }, 50);
+
+  // Each finger holds the button it is on, and may slide to another.
+  const fingers = new Map();
+  function press() {
+    let held = 0;
+    const down = new Set(fingers.values());
+    document.querySelectorAll('.btn').forEach((el) => {
+      if (down.has(el)) held |= Number(el.dataset.b);
+      el.classList.toggle('on', down.has(el));
+    });
+    if (held === buttons) return;
+    buttons = held;
+    send();
+  }
+  const under = (e) => document.elementFromPoint(e.clientX, e.clientY)?.closest('.btn') ?? null;
+  document.addEventListener('pointerdown', (e) => { fingers.set(e.pointerId, under(e)); press(); });
+  document.addEventListener('pointermove', (e) => { if (fingers.has(e.pointerId)) { fingers.set(e.pointerId, under(e)); press(); } });
+  for (const name of ['pointerup', 'pointercancel']) document.addEventListener(name, (e) => { fingers.delete(e.pointerId); press(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { fingers.clear(); press(); } });
+  document.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  let awake = null;
+  $('start').addEventListener('click', async () => {
+    $('start').hidden = true;
+    try { await document.documentElement.requestFullscreen({ navigationUI: 'hide' }); } catch {}
+    try { await screen.orientation.lock('landscape'); } catch {}
+    try { awake = await navigator.wakeLock.request('screen'); } catch {}
+  });
+
+  const middle = (list) => list.length ? [...list].sort((a, b) => a - b)[list.length >> 1] : null;
+  const high = (list) => list.length ? [...list].sort((a, b) => a - b)[Math.floor(list.length * 0.95)] : null;
+  const round = (v) => v === null ? null : Math.round(v * 10) / 10;
+  setInterval(() => { $('wheel').style.transform = `rotate(${turnOf(movement)}deg)`; }, 33);
+  setInterval(() => {
+    const now = performance.now(), open = socket && socket.readyState === 1, moves = now - moved < 1000 && moved > 0;
+    $('state').textContent = !open ? 'Sin conexión con la PC' : !moves ? 'Sin sensor de movimiento' : now - gameAt > 1500 ? 'Abre el juego en la PC' : 'Jugando';
+    const report = { perSecond: rate, pc: round(middle(toServer)), pc95: round(high(toServer)), game: round(middle(toGame)), game95: round(high(toGame)),
+                     turn: Math.round(turnOf(movement)), moves };
+    $('delay').textContent = report.game !== null ? `ida y vuelta: ${report.game} ms` : report.pc !== null ? `ida y vuelta a la PC: ${report.pc} ms` : '';
+    if (open) socket.send(JSON.stringify({ report }));
+    rate = toServer.length = toGame.length = 0;
+  }, 1000);
+  connect();
+})();
+</script>
+</body>
+</html>

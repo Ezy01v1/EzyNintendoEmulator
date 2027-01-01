@@ -1,9 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 #include "gc/wii/wiimote.hpp"
+#include "phone_remote.hpp"
 
 namespace ezy::frontend {
 
@@ -13,6 +15,7 @@ enum class WiiPad : std::uint8_t {
     Sideways,  // the remote held by both ends: the D-pad and 1 and 2
     Nunchuk,   // the remote, that points, with a Nunchuk
     GameCube,  // a GameCube controller, in the games that take one
+    Phone,     // a phone, held sideways, that gives its movement (tools/phone_remote)
 };
 [[nodiscard]] WiiPad wii_pad_for(std::string_view game_id);
 
@@ -29,13 +32,14 @@ struct XboxState {
 //     stick tilts it.
 //   Nunchuk: A and B are those; X and RB shake it; LT is Z, LB and Y are C, RT is B too; the
 //     left stick is the Nunchuk's, and the right one moves what it points at.
+//   Phone: as Sideways, and the phone does the rest.
 //   View and Menu are - and +.
 class WiiInput {
 public:
     explicit WiiInput(WiiPad style = WiiPad::Nunchuk) : style_(style) {}
     [[nodiscard]] WiiPad style() const { return style_; }
     // For the next field.
-    [[nodiscard]] gc::wii::WiimoteState next(const XboxState& pad);
+    [[nodiscard]] gc::wii::WiimoteState next(const XboxState& pad, const std::optional<PhoneState>& phone = {});
     // It points there: 0 to 1 from the top left corner.
     void point(float x, float y);
 

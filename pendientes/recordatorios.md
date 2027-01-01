@@ -4,7 +4,7 @@ Este archivo es la memoria compartida del proyecto entre PCs y cuentas de Claude
 **Claude: léelo al empezar cada sesión y actualízalo al terminar** (qué se hizo, qué quedó pendiente).
 Responder siempre en español; código, commits y PRs en inglés.
 
-_Última actualización: 2026-12-26_
+_Última actualización: 2026-12-31_
 
 > **Perfil actualizado y SHADE (2026-11-15): nuevo atajo descartado.**
 > Con rectángulos constantes ya activos: 8258 muestras, 0 errores de captura;
@@ -2346,8 +2346,31 @@ Los tres primeros son imágenes NKit, que traen los datos ya descifrados: no nec
 **Pendiente**
 - [ ] Que el usuario ponga su `common-key.bin` en `E:\Rom nintendo\WII` (o una copia NKit) para probar Kirby.
 - [ ] Que juegue los tres con su mando de Xbox: solo se han visto los primeros minutos de cada uno.
-- [ ] Lo que falta del mando: inclinarlo (volante, plataformas de Mario) está sin comprobar; no hay Motion Plus, mando
-      clásico, segundo jugador, botón HOME ni altavoz.
+- [ ] Lo que falta del mando: no hay Motion Plus, mando clásico, segundo jugador, botón HOME ni altavoz. Inclinarlo:
+      ver 2026-12-31.
 - [ ] Discos europeos (PAL), juegos en línea y los que cambian de microcódigo del DSP a mitad.
 - [ ] En Wii no hay huecos de guardado, como en GameCube: se guarda dentro del juego.
 - Se borraron 19 comprimidos de juegos ya probados (4,4 GB), a petición del usuario, tras comprobar el CRC de cada uno.
+
+### 2026-12-31 — El celular como volante de Wii (rama `wii/phone`, prueba)
+
+El mando de Xbox no tiene sensores de movimiento. El usuario propuso usar su celular (Android, con depuración inalámbrica).
+
+**Cómo está hecho** (instrucciones: `tools/phone_remote/README.md`)
+- Página en Chrome del celular → `server.py` (solo en localhost, por `adb reverse`) → UDP en 127.0.0.1:26761 →
+  `src/frontend/phone_remote`. Tiene que ser `localhost`: Chrome no da el movimiento a otra dirección `http://`.
+- Ajustes > Imagen > «Mando de Wii» tiene una opción más, «Celular» (`WiiPad::Phone`): de lado, junto con el mando de Xbox.
+- `ezy_gc_runner --remote campo:tN`: volante girado N grados a la derecha (a la izquierda, 360 - N).
+
+**Comprobado con un celular simulado:** Mario Kart Wii entero con el mando de lado, desde los menús; a la derecha dobla a la
+derecha y a la izquierda, a la izquierda. En la aplicación, 95-104 % de velocidad en la carrera, y con vibración. Ida y vuelta entre el servidor y el juego: 10 ms de mediana, 18 ms el 95 % (sin Wi-Fi).
+
+**Corregido de paso:** en modo «De lado», la palanca derecha del mando de Xbox inclinaba al revés.
+
+**Pendiente**
+- [ ] Probarlo con el celular del usuario: el 2026-12-31 no aparecía en la red (192.168.1.16; la PC es 192.168.1.32).
+      Medir la demora por Wi-Fi y comprobar los ejes y la vibración en el teléfono real.
+- [ ] Si se siente bien: una app Android propia, por Wi-Fi y sin depuración. La parte del emulador sirve igual.
+- [ ] Super Mario Galaxy: inclinar en la mantarraya y la bola (con Nunchuk no hay forma; idea: R3 cambia la palanca derecha
+      entre apuntar e inclinar, o el celular).
+- [ ] Plataformas que se inclinan de New Super Mario Bros. Wii: sin probar en un nivel.
