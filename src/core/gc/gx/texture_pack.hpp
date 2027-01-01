@@ -65,7 +65,8 @@ public:
     using ReadPng = std::function<std::optional<PackPicture>(const std::filesystem::path&)>;
 
     // The folder of a game in the one with all of them: its whole ID or the first three letters,
-    // which a pack for every region has. Empty if there is none.
+    // which a pack for every region has; or one that holds a file with either name and .txt, as
+    // Dolphin takes them. Empty if there is none.
     [[nodiscard]] static std::filesystem::path folder_of(const std::filesystem::path& all, const std::string& game_id);
     // nullptr if there is no picture in the folder.
     [[nodiscard]] static std::unique_ptr<TexturePack> open(const std::filesystem::path& folder, Make make, ReadPng read_png,

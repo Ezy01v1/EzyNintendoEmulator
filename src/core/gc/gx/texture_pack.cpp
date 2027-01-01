@@ -162,6 +162,21 @@ std::filesystem::path TexturePack::folder_of(const std::filesystem::path& all, c
     if (all.empty() || game_id.size() < 3) return {};
     for (const auto& name : {game_id, game_id.substr(0, 3)})
         if (std::filesystem::is_directory(all / name, ec)) return all / name;
+    // A pack as it comes: any name, and inside a file that only says whose it is, <game>.txt.
+    const auto whole = lower(game_id) + ".txt", letters = lower(game_id.substr(0, 3)) + ".txt";
+    using Folder = std::filesystem::directory_iterator;
+    for (Folder it(all, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code inside;
+        if (!it->is_directory(inside)) continue;
+        using Iterator = std::filesystem::recursive_directory_iterator;
+        for (Iterator file(it->path(), std::filesystem::directory_options::skip_permission_denied, inside), last; !inside && file != last; file.increment(inside)) {
+            if (file->path().extension() != ".txt") continue;
+            try {
+                if (const auto name = lower(file->path().filename().string()); name == whole || name == letters) return it->path();
+            } catch (const std::system_error&) {  // a name this system cannot write
+            }
+        }
+    }
     return {};
 }
 
