@@ -159,7 +159,7 @@ void GameCubeSystem::set_up_wii() {
     const auto folder = shader_cache_.empty() ? std::filesystem::temp_directory_path(ec) / "ezyemu-wii" : shader_cache_.parent_path() / "wii";
     gc_->ios()->set_folder(folder, wii_.wide);
     wii_input_ = WiiInput(wii_.pad == WiiPad::Auto ? wii_pad_for(gc_->disc().game_id()) : wii_.pad);
-    if (wii_input_.style() == WiiPad::Phone && !phone_) phone_ = std::make_unique<PhoneRemote>();
+    if (takes_phone(wii_input_.style()) && !phone_) phone_ = std::make_unique<PhoneRemote>();
 }
 
 bool GameCubeSystem::rumble() const { return plays_remote() ? gc_->ios()->bluetooth().rumble(0) : gc_->pad_motor(); }
@@ -181,9 +181,13 @@ XboxState GameCubeSystem::xbox_state() const {
 }
 
 void GameCubeSystem::run_frame() {
-    if (plays_remote()) {
-        const auto phone = phone_ ? phone_->poll(rumble()) : std::nullopt;
-        gc_->ios()->bluetooth().set_remote(0, wii_input_.next(xbox_state(), phone));
+    if (gc_->wii()) {
+        auto& bluetooth = gc_->ios()->bluetooth();
+        const auto phone = phone_ ? phone_->poll(bluetooth.rumble(0)) : std::nullopt;
+        if (plays_remote()) bluetooth.set_remote(0, wii_input_.next(xbox_state(), phone));
+        // Beside the GameCube pad: the game lets either of them play. Once more when it goes, to let its buttons go.
+        else if (phone || phone_plays_) bluetooth.set_remote(0, WiiInput(WiiPad::Phone).next({}, phone));
+        phone_plays_ = phone.has_value();
     }
     guarded([this] { gc_->run_field(); });
     if (card_ && gc_->exi().card()) card_->update(*gc_->exi().card());

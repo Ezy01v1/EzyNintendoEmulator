@@ -7,7 +7,12 @@ import argparse
 import asyncio
 import json
 import math
+import os
+import shutil
 import struct
+import subprocess
+import threading
+import time
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
@@ -93,6 +98,40 @@ async def page(request):
     return web.FileResponse(PAGE, headers={"Cache-Control": "no-store"})
 
 
+def find_adb():
+    """Android's adb: the one in PATH, or the SDK's. None without it."""
+    sdk = Path(os.environ.get("LOCALAPPDATA", "")) / "Android/Sdk/platform-tools/adb.exe"
+    return shutil.which("adb") or (str(sdk) if sdk.is_file() else None)
+
+
+def run_adb(*order):
+    try:
+        return subprocess.run([find_adb(), *order], capture_output=True, text=True, timeout=10,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+class Bridge:
+    """Gives every phone that adb sees this computer's port, and again each time it comes back."""
+
+    def __init__(self, port, adb=run_adb):
+        self.port, self.adb = f"tcp:{port}", adb
+
+    def look(self):
+        for line in self.adb("devices").splitlines()[1:]:
+            phone, _, state = line.partition("\t")
+            if state.strip() != "device" or self.port in self.adb("-s", phone, "reverse", "--list"):
+                continue
+            self.adb("-s", phone, "reverse", self.port, self.port)
+            print(time.strftime("%H:%M:%S"), "Puente con el celular", flush=True)
+
+    def keep(self):
+        while True:
+            self.look()
+            time.sleep(1)
+
+
 def application(emulator=EMULATOR):
     app = web.Application()
     app[EMULATOR_KEY] = emulator
@@ -104,5 +143,7 @@ if __name__ == "__main__":
     options = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     options.add_argument("--port", type=int, default=8080)
     port = options.parse_args().port
-    print(f"En el celular, tras 'adb reverse tcp:{port} tcp:{port}': http://localhost:{port}", flush=True)
+    if find_adb():
+        threading.Thread(target=Bridge(port).keep, daemon=True).start()
+    print(f"En el celular, conectado por adb: http://localhost:{port}", flush=True)
     web.run_app(application(), host="127.0.0.1", port=port, print=None, loop=LOOP())

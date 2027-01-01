@@ -77,6 +77,8 @@
     };
   }
   function send() {
+    // Only once it has been touched and is in sight: a page left open must not play.
+    if (!$('start').hidden || document.hidden) return;
     if (!socket || socket.readyState !== 1 || socket.bufferedAmount > 2000) return;
     const now = performance.now();
     sentAt.set(++number, now);

@@ -49,6 +49,19 @@ TEST_CASE("The phone holds the remote sideways, together with the pad") {
     CHECK(input.next({.right = true}).acceleration == std::array<float, 3>{0, 0, 1});  // without it, the pad alone
 }
 
+TEST_CASE("The phone is taken without being chosen, where a remote held sideways will do") {
+    CHECK(takes_phone(WiiPad::Phone));
+    CHECK(takes_phone(wii_pad_for("SMNE01")));
+    CHECK(takes_phone(wii_pad_for("RMCE01")));         // beside the GameCube pad
+    CHECK_FALSE(takes_phone(wii_pad_for("RMGE01")));  // it needs the Nunchuk
+
+    WiiInput input(WiiPad::Sideways);
+    const PhoneState phone{1, State::kTwo, {-0.8F, 0.5F, 0}};
+    const auto both = input.next({.right = true}, phone);
+    CHECK(both.buttons == (State::kTwo | State::kDown));
+    CHECK(both.acceleration == phone.acceleration);
+}
+
 TEST_CASE("The phone is heard, answered, and gone when it falls silent") {
     PhoneRemote remote(0);
     REQUIRE(remote.port() != 0);

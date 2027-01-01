@@ -105,7 +105,7 @@ void App::image_rows(std::vector<Row>& out, ImageSettings image, std::optional<C
     toggle(Console::GameCube, "Texturas m\xC3\xA1s n\xC3\xADtidas", "GameCube y Wii: suelos y paredes claros a lo lejos", &ImageSettings::gc_anisotropic);
     toggle(Console::GameCube, "Texturas HD", "GameCube y Wii: usa los paquetes de su carpeta, si hay para el juego", &ImageSettings::gc_textures);
     if (!only || *only == Console::Wii) {
-        out.push_back({.label = "Mando de Wii", .help = "C\xC3\xB3mo hace tu mando de mando de Wii", .kind = Row::Kind::Choice,
+        out.push_back({.label = "Mando de Wii", .help = "Autom\xC3\xA1tico tambi\xC3\xA9n detecta el celular, menos en los juegos con Nunchuk", .kind = Row::Kind::Choice,
                        .change = [image, set](int by) mutable {
                            image.wii_pad = by == 0 ? (image.wii_pad + 1) % 5 : std::clamp(image.wii_pad + by, 0, 4);
                            set(image);

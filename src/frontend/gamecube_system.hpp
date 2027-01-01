@@ -115,7 +115,8 @@ private:
     bool textures_ = true;
     WiiOptions wii_;
     WiiInput wii_input_;
-    std::unique_ptr<PhoneRemote> phone_;  // with WiiPad::Phone
+    std::unique_ptr<PhoneRemote> phone_;  // where takes_phone()
+    bool phone_plays_ = false;            // it was there in the last field
     std::string stop_reason_;  // empty while running
     std::vector<float> audio_;
     double audio_phase_ = 0;              // between last_sample_ and the next one

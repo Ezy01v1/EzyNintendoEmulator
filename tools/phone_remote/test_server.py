@@ -26,6 +26,33 @@ class Messages(unittest.TestCase):
         self.assertIsNone(server.unpack(b"EZR1"))
 
 
+class Bridge(unittest.TestCase):
+    def test_a_phone_that_comes_back_gets_its_port_again(self):
+        state, ports, made = "device", set(), []
+
+        def adb(*order):
+            if order == ("devices",):
+                return "List of devices attached\n" + (f"ABC\t{state}\n" if state else "")
+            self.assertEqual(order[:3], ("-s", "ABC", "reverse"))
+            if order[3] == "--list":
+                return "".join(f"UsbFfs {port} {port}\n" for port in ports)
+            made.append(order[3:])
+            ports.add(order[3])
+            return ""
+
+        bridge = server.Bridge(8080, adb)
+        bridge.look()
+        bridge.look()
+        self.assertEqual(made, [("tcp:8080", "tcp:8080")])
+        for state in ("", "unauthorized"):
+            bridge.look()
+        self.assertEqual(len(made), 1)
+        state = "device"
+        ports.clear()
+        bridge.look()
+        self.assertEqual(len(made), 2)
+
+
 class Passing(unittest.IsolatedAsyncioTestCase):
     loop_factory = server.LOOP
 

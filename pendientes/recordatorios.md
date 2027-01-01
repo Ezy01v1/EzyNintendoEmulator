@@ -2359,7 +2359,11 @@ El mando de Xbox no tiene sensores de movimiento. El usuario propuso usar su cel
 **Cómo está hecho** (instrucciones: `tools/phone_remote/README.md`)
 - Página en Chrome del celular → `server.py` (solo en localhost, por `adb reverse`) → UDP en 127.0.0.1:26761 →
   `src/frontend/phone_remote`. Tiene que ser `localhost`: Chrome no da el movimiento a otra dirección `http://`.
-- Ajustes > Imagen > «Mando de Wii» tiene una opción más, «Celular» (`WiiPad::Phone`): de lado, junto con el mando de Xbox.
+- Con «Mando de Wii» en Automático, el celular se detecta solo, también con el juego abierto (`takes_phone()`): en los juegos
+  de lado se suma al mando de Xbox, y en los de mando de GameCube (Mario Kart Wii) es el mando de Wii, a la vez que el otro.
+  En los de Nunchuk no: ahí hay que elegir «Celular» (`WiiPad::Phone`). Al principio solo valía eligiéndolo, y el usuario
+  jugó sin que lo detectara.
+- `server.py` hace el `adb reverse` y lo repite si el celular se desconecta y vuelve. La página no manda nada hasta tocarla.
 - `ezy_gc_runner --remote campo:tN`: volante girado N grados a la derecha (a la izquierda, 360 - N).
 
 **Comprobado con un celular simulado:** Mario Kart Wii entero con el mando de lado, desde los menús; a la derecha dobla a la
@@ -2372,8 +2376,10 @@ ida y vuelta entre la página y el juego de 19-21 ms de mediana (a ratos 35 ms).
 
 **Pendiente**
 - [ ] Jugar una carrera con el celular: comprobar el lado del giro, la sensibilidad y la vibración en el teléfono real.
-      El usuario dijo que se sintió bien, pero el registro no tiene ninguna partida suya: falta confirmarlo.
-- [ ] Medir por Wi-Fi: el celular no aparecía en la red (192.168.1.16; la PC es 192.168.1.32). Por cable sí conecta.
+      El botón A tampoco se ha probado en el teléfono real: el cable USB se cortaba.
+- [ ] Conectarlo sin cable. La PC (cable de red, sin Wi-Fi ni Bluetooth) y el celular (Wi-Fi) llegan los dos al mismo router,
+      pero ninguno contesta al otro ni por ARP: parece aislamiento de clientes en el router, sin confirmar en su
+      configuración. El cable USB se corta a menudo: probar otro cable o puerto.
 - [ ] Tirones sueltos de 75-110 ms en una de las dos pruebas por cable: causa sin buscar.
 - [ ] Si se siente bien: una app Android propia, por Wi-Fi y sin depuración. La parte del emulador sirve igual.
 - [ ] Super Mario Galaxy: inclinar en la mantarraya y la bola (con Nunchuk no hay forma; idea: R3 cambia la palanca derecha
