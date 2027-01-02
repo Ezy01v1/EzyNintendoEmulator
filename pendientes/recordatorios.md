@@ -2451,3 +2451,16 @@ En la aplicación, a 3x: todos los menús de un jugador, las cuatro copas y el c
   idénticos, también en instrucciones contadas. 198 imágenes de ocho juegos, idénticas a las de antes. 13 de 13 pruebas.
 - Herramientas: `build/play/cups.sh` (se queda eligiendo copa) y `prof.py` (resume un `--sample`).
 - Sin hacer: los vídeos de GameCube usan otra versión de la biblioteca, que sigue sin versión nativa.
+
+### 2027-01-01 (noche) — Paquete para compartir (rama `tools/package`)
+
+- Lo de `play/deep-test` y `wii/phone` ya está en `main` (PR #31).
+- `python tools/package/package.py` hace `build/package/EzyNintendo-<fecha>.zip` (2,6 MB): el programa de Release, las cuatro DLL de
+  Visual C++ que usa, `LEEME.txt` y las licencias. Antes hay que compilar Release con el enlace completo.
+- **Fallo corregido:** con un nombre de juego fuera del alfabeto de Windows (japonés, por ejemplo) el programa se cerraba al
+  guardar un estado, y no abría ese juego desde la línea de órdenes. `ezyemu.manifest` pone UTF-8 en todo el programa.
+- **Comprobado** desde el ZIP extraído en una ruta con «ñ» y japonés, sin nada más en el PATH: primera pantalla, jugar y guardar
+  en Game Boy, Double Dash y Mario Kart Wii. Las DLL se cargan de su carpeta.
+- [ ] Probarlo en otra PC de verdad: esta ya tiene Visual C++ y un solo tipo de gráfica.
+- [ ] Los nombres en japonés se ven como «????»: la letra de la interfaz no los tiene.
+- [ ] El repositorio no tiene licencia propia: lo decide el usuario.

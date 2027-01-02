@@ -1,0 +1,49 @@
+EzyNintendo
+===========
+Emulador de Game Boy, Game Boy Color, Game Boy Advance, Nintendo 64,
+GameCube y Wii. No trae juegos: usa las copias de los tuyos.
+
+PARA EMPEZAR
+1. Extrae todo el ZIP en una carpeta. No lo abras desde dentro del ZIP.
+2. Abre ezyemu.exe.
+   Si Windows avisa de que no conoce el programa, es porque no está
+   firmado. Ábrelo solo si te lo pasó alguien de confianza:
+   "Más información" > "Ejecutar de todas formas".
+3. Pulsa "Elegir carpeta" y busca la carpeta donde tienes tus juegos.
+
+ARCHIVOS QUE RECONOCE
+  Game Boy y Color    .gb  .gbc
+  Game Boy Advance    .gba
+  Nintendo 64         .z64  .v64  .n64
+  GameCube y Wii      .iso  .gcm  .wbfs
+Algunas copias de Wii están cifradas, como el disco. El programa te
+avisa y te dice qué hacer.
+
+CONTROLES
+Lo más cómodo es un mando de Xbox. Los botones se cambian en Ajustes.
+Con el teclado, en los menús:
+  Flechas   moverse          Enter   aceptar
+  Esc       volver           M       menú
+Mientras juegas:
+  Esc       pausa            F11     pantalla completa
+
+QUÉ NECESITA
+- Windows 10 u 11 de 64 bits.
+- Una tarjeta gráfica compatible con Direct3D 11.
+- Para GameCube y Wii, un procesador rápido. Si un juego va lento, baja
+  la resolución en Ajustes > Imagen.
+
+DÓNDE GUARDA LAS COSAS
+- Las partidas de Game Boy, Nintendo 64 y GameCube, junto a cada juego.
+  Por eso la carpeta de los juegos no puede ser de solo lectura.
+- Los ajustes y las partidas de Wii, en %APPDATA%\ezyemu
+No vienen en este ZIP: cada persona tiene los suyos.
+
+INTERNET
+Descarga las carátulas de tus juegos de un sitio público
+(libretro-thumbnails, en GitHub). Se apaga en Ajustes, en "Buscar
+portadas en internet".
+
+LICENCIAS
+Las de los programas de otras personas que usa están en "licencias".
+Nintendo no tiene relación con este programa.
