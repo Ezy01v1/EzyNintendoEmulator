@@ -263,7 +263,7 @@ std::vector<App::Row> App::rows() {
                            }),
                            .on = settings_.covers_online});
             toggle("Abrir en pantalla completa", "Al abrir EzyNintendo", &Settings::full_screen);
-            out.push_back({.label = "Acerca de EzyNintendo", .help = "Emulador de GB, GBC, GBA, N64 y GameCube", .kind = Kind::Info,
+            out.push_back({.label = "Acerca de EzyNintendo", .help = "Emulador de GB, GBC, GBA, N64, GameCube y Wii", .kind = Kind::Info,
                            .enabled = false, .text = build_date()});
             break;
     }
