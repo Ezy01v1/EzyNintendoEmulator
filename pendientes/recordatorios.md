@@ -2464,3 +2464,12 @@ En la aplicación, a 3x: todos los menús de un jugador, las cuatro copas y el c
 - [ ] Probarlo en otra PC de verdad: esta ya tiene Visual C++ y un solo tipo de gráfica.
 - [ ] Los nombres en japonés se ven como «????»: la letra de la interfaz no los tiene.
 - [ ] El repositorio no tiene licencia propia: lo decide el usuario.
+
+### 2027-01-01 (noche, después) — Descarga en GitHub
+
+- El ZIP está publicado en GitHub Releases, `v2027.01.01`, con el nombre fijo `EzyNintendo.zip`: así el enlace
+  `releases/latest/download/EzyNintendo.zip` de la portada sirve siempre para la versión más nueva.
+- `README.md` nuevo, en español: cómo descargarlo, abrirlo y jugar.
+- Para publicar otra versión: compilar Release, `python tools/package/package.py`, copiar el ZIP como
+  `EzyNintendo.zip` y `gh release create v<fecha> EzyNintendo.zip --latest`.
+- [ ] Probarlo en otra PC, con otra tarjeta gráfica.
