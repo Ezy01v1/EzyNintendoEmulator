@@ -4,7 +4,7 @@ Este archivo es la memoria compartida del proyecto entre PCs y cuentas de Claude
 **Claude: léelo al empezar cada sesión y actualízalo al terminar** (qué se hizo, qué quedó pendiente).
 Responder siempre en español; código, commits y PRs en inglés.
 
-_Última actualización: 2026-12-26_
+_Última actualización: 2026-12-31_
 
 > **Perfil actualizado y SHADE (2026-11-15): nuevo atajo descartado.**
 > Con rectángulos constantes ya activos: 8258 muestras, 0 errores de captura;
@@ -2014,8 +2014,8 @@ Comprobado: Release 255/255, Debug 13/13 y las
 - [ ] **N64 más rápido:** es lo que más se nota. GoldenEye va al 20-25 %. El tiempo
       se va en el RSP interpretado y en esperar al RDP por software; el camino es
       HLE de F3D/F3DEX2 o un RDP en la GPU. El JIT del RSP apenas cambia nada.
-- [ ] N64: puntos de color en bordes (horizonte de Ocarina, borde de Mario 64).
-- [ ] Spider-Man (N64) se ve oscuro en textos y escenas; ya era así antes de hoy.
+- [x] N64: puntos de color en bordes (horizonte de Ocarina, borde de Mario 64) (hecho el 2026-12-24).
+- [x] Spider-Man (N64) se ve oscuro en textos y escenas (hecho el 2026-12-24).
 - [ ] GameCube: lectura del EFB por la CPU (brillo del sol en Twilight Princess).
 - [ ] Que el usuario pruebe con su mando los 12 juegos, sobre todo sonido.
 
@@ -2302,7 +2302,7 @@ El usuario pidió los cuatro puntos de una vez y dejó Wii para el día siguient
 **Pendiente**
 - [ ] Que el usuario juegue Spider-Man 2 (una pelea), Ciudad Delfino y Luigi's Mansion con su mando.
 - [ ] Que baje un paquete de texturas real y lo pruebe (Spider-Man 2 es `GK2E52`).
-- [ ] Guardar en Luigi's Mansion; una estrella en Mario 64; una copa entera de Double Dash.
+- [ ] Guardar en Luigi's Mansion; una estrella en Mario 64. La copa de Double Dash, hecha el 2026-12-31.
 - [ ] Texturas HD en N64: antes habría que dibujarlo en la gráfica.
 - `mac/frontend` queda en espera: el usuario dijo que por ahora no (2026-12-26).
 
@@ -2346,8 +2346,108 @@ Los tres primeros son imágenes NKit, que traen los datos ya descifrados: no nec
 **Pendiente**
 - [ ] Que el usuario ponga su `common-key.bin` en `E:\Rom nintendo\WII` (o una copia NKit) para probar Kirby.
 - [ ] Que juegue los tres con su mando de Xbox: solo se han visto los primeros minutos de cada uno.
-- [ ] Lo que falta del mando: inclinarlo (volante, plataformas de Mario) está sin comprobar; no hay Motion Plus, mando
-      clásico, segundo jugador, botón HOME ni altavoz.
+- [ ] Lo que falta del mando: no hay Motion Plus, mando clásico, segundo jugador, botón HOME ni altavoz. Inclinarlo:
+      ver 2026-12-31.
 - [ ] Discos europeos (PAL), juegos en línea y los que cambian de microcódigo del DSP a mitad.
 - [ ] En Wii no hay huecos de guardado, como en GameCube: se guarda dentro del juego.
 - Se borraron 19 comprimidos de juegos ya probados (4,4 GB), a petición del usuario, tras comprobar el CRC de cada uno.
+
+### 2026-12-31 — El celular como volante de Wii (rama `wii/phone`, prueba)
+
+El mando de Xbox no tiene sensores de movimiento. El usuario propuso usar su celular (Android, con depuración inalámbrica).
+
+**Cómo está hecho** (instrucciones: `tools/phone_remote/README.md`)
+- Página en Chrome del celular → `server.py` (solo en localhost, por `adb reverse`) → UDP en 127.0.0.1:26761 →
+  `src/frontend/phone_remote`. Tiene que ser `localhost`: Chrome no da el movimiento a otra dirección `http://`.
+- Con «Mando de Wii» en Automático, el celular se detecta solo, también con el juego abierto (`takes_phone()`): en los juegos
+  de lado se suma al mando de Xbox, y en los de mando de GameCube (Mario Kart Wii) es el mando de Wii, a la vez que el otro.
+  En los de Nunchuk no: ahí hay que elegir «Celular» (`WiiPad::Phone`). Al principio solo valía eligiéndolo, y el usuario
+  jugó sin que lo detectara.
+- `server.py` hace el `adb reverse` y lo repite si el celular se desconecta y vuelve. La página no manda nada hasta tocarla.
+- `ezy_gc_runner --remote campo:tN`: volante girado N grados a la derecha (a la izquierda, 360 - N).
+
+**Comprobado con un celular simulado:** Mario Kart Wii entero con el mando de lado, desde los menús; a la derecha dobla a la
+derecha y a la izquierda, a la izquierda. En la aplicación, 95-104 % de velocidad en la carrera, y con vibración. Ida y vuelta entre el servidor y el juego: 10 ms de mediana, 18 ms el 95 % (sin Wi-Fi).
+
+**Medido con el celular real, por cable USB** (Samsung A56, arranque y título de Mario Kart Wii): 60 lecturas por segundo,
+ida y vuelta entre la página y el juego de 19-21 ms de mediana (a ratos 35 ms). La página se ve bien en su pantalla.
+
+**Corregido de paso:** en modo «De lado», la palanca derecha del mando de Xbox inclinaba al revés.
+
+**Pendiente**
+- [ ] Jugar una carrera con el celular: comprobar el lado del giro, la sensibilidad y la vibración en el teléfono real.
+      El botón A tampoco se ha probado en el teléfono real: el cable USB se cortaba.
+- [ ] Conectarlo sin cable. La PC (cable de red, sin Wi-Fi ni Bluetooth) y el celular (Wi-Fi) llegan los dos al mismo router,
+      pero ninguno contesta al otro ni por ARP: parece aislamiento de clientes en el router, sin confirmar en su
+      configuración. El cable USB se corta a menudo: probar otro cable o puerto.
+- [ ] Tirones sueltos de 75-110 ms en una de las dos pruebas por cable: causa sin buscar.
+- [ ] Si se siente bien: una app Android propia, por Wi-Fi y sin depuración. La parte del emulador sirve igual.
+- [ ] Super Mario Galaxy: inclinar en la mantarraya y la bola (con Nunchuk no hay forma; idea: R3 cambia la palanca derecha
+      entre apuntar e inclinar, o el celular).
+- [ ] Plataformas que se inclinan de New Super Mario Bros. Wii: sin probar en un nivel.
+
+### 2026-12-31 (noche) — Wii a fondo, guardados, Spider-Man 2 y texturas (rama `play/deep-test`)
+
+El usuario pidió cuatro puntos en orden, cada uno con autocrítica. Se jugó en la aplicación con `--ui-script` y órdenes
+sobre la marcha: el juego espera cuando no quedan. Las herramientas están en `build/play` (no en Git): `play.py` (órdenes y
+capturas), `cup.py` (piloto que sigue el minimapa de Mario Kart), `mrun.sh` (menús de Mario Kart Wii) y `reg.sh`/`cmp.py`
+(mismas imágenes con dos versiones). Siempre con enlaces a los discos y carpetas propias, sin tocar las partidas del usuario.
+
+**1. Wii**
+- **Guardar, cerrar y continuar:** comprobado en New Super Mario Bros. Wii (guardado rápido), Mario Kart Wii (licencia) y
+  Super Mario Galaxy (archivo).
+- **Más allá del principio:** Galaxy hasta el primer planeta; tres pistas de la Copa Champiñón y parte de la cuarta; Luigi
+  acaba solo el 1-1 de Mario Bros. con la «Super Guide», que es una grabación de botones: prueba de que la emulación es exacta.
+- **Fecha:** los juegos creían estar en enero de 2000. `GameCube::set_clock()` pone la hora de la PC en la base de tiempos
+  (solo en la aplicación; `ezy_gc_runner` sigue siendo repetible). Vale también para GameCube.
+- **Menús lentos de Mario Kart Wii** (46-49 %): son vídeos THP, que gastaban la mitad del procesador.
+  - `gekko/thp.*`: los bucles de la biblioteca de Nintendo (transformada y códigos Huffman de la luminancia) se reconocen por
+    un hash y se hacen en C++, con las mismas operaciones y redondeos. Comparados con el código del juego: idénticos, también
+    en instrucciones contadas. Galaxy lleva el mismo código; los de GameCube, otro más viejo (sin hacer).
+  - La aritmética doble (`ps_*`) se queda en registros del PC como simples dentro de un bloque (`x64_backend.cpp`, `pair()`);
+    la memoria del juego está siempre al día y lo que no es exactamente un simple va como NaN al camino lento.
+
+| Campos por segundo sin ventana (60 = 100 %) | Antes | Ahora |
+|---|---|---|
+| Mario Kart Wii, menús, los tres peores tramos | 30 / 37 / 43 | 48 / 57 / 64 |
+| Spider-Man 2, ciudad a 3x, media | 78-80 | 81-82 |
+| Spider-Man 2, campos con retraso de 2.100 | 61 | 30 |
+
+**2. Guardados:** Double Dash, la Copa Champiñón entera con su ceremonia, y una opción que sigue tras cerrar. Luigi's Mansion
+se jugó hasta la galería y la sala dorada, sin llegar al primer punto de guardado. En Mario 64 no se consiguió la estrella.
+
+**3. Spider-Man 2:** unos siete minutos de ciudad (balanceo, calle, paredes), 98 % de media en la aplicación con otros juegos a la vez. No salió ninguna pelea.
+
+**4. Texturas HD:** los nombres coinciden con los de dos paquetes reales, comparando solo sus listas de archivos: 348 de
+MKWii-Reloaded y 65 del de Sunshine, con lo poco que se vio de cada juego. Probado en Wii con un paquete casero de 2.641
+imágenes a 4x. Ahora vale una carpeta con cualquier nombre si dentro hay un `RMC.txt` (como los toma Dolphin).
+
+**Comprobado:** 170 imágenes de siete juegos, idénticas a las de antes.
+
+**Pendiente**
+- [ ] Un paquete real (hay que descargarlo; pedir permiso al usuario): MKWii-Reloaded, 1,3 GB.
+- [x] Mario Kart Wii: elegir copa iba al 77-80 %; desde el 2027-01-01, al 99-100 % (abajo).
+- [ ] THP de GameCube (Double Dash, Melee, Sunshine): otra versión del mismo código, en `thp::loop_at()`.
+- [ ] Solo lo puede hacer el usuario: una pelea en Spider-Man 2, guardar en Luigi's Mansion, una estrella en Mario 64.
+
+### 2027-01-01 — Elegir copa en Mario Kart Wii, a toda velocidad (rama `play/deep-test`)
+
+El usuario pidió seguir con la pantalla de copas (77-80 %). Son vídeos THP: casi la mitad del procesador.
+
+| Sin ventana, campos por segundo (60 = 100 %) | Antes | Ahora |
+|---|---|---|
+| Mario Kart Wii, elegir copa | 48 | 68 |
+
+En la aplicación, a 3x: todos los menús de un jugador, las cuatro copas y el comienzo de una carrera, al 99-101 %.
+
+- Antes solo los bucles más internos eran nativos. Ahora también las cinco funciones enteras (`gekko/thp.cpp`, `thp_transform.cpp`)
+  y los bucles que las llaman por cada cuadrito de 16x16 (`gekko/gekko_video.cpp`). Estos paran y siguen en cualquiera de sus 12
+  pasos: entre dos eventos de la consola caben solo unas 20.000 instrucciones, unos tres cuadritos.
+- Se reconocen por un hash sin las direcciones de las variables, así que valen para cualquier juego con esa biblioteca (Galaxy
+  tiene la misma). Si alguien escribe en las páginas de ese código, se vuelve a mirar.
+- `thp_transform.cpp` se compila con `/arch:AVX`: mezclar AVX de 256 bits con SSE sin VEX costaba mucho en el i7-4790.
+- **Comprobado** con el código del propio juego en el intérprete (prueba local, `build/play/local_thp_test.inc`; necesita un volcado
+  con `cups.sh q6 x 3300 --dump-ram build/play/mk.ram`): 800 transformadas, 12.000 bloques y 900 filas (5.610 cuadritos)
+  idénticos, también en instrucciones contadas. 198 imágenes de ocho juegos, idénticas a las de antes. 13 de 13 pruebas.
+- Herramientas: `build/play/cups.sh` (se queda eligiendo copa) y `prof.py` (resume un `--sample`).
+- Sin hacer: los vídeos de GameCube usan otra versión de la biblioteca, que sigue sin versión nativa.

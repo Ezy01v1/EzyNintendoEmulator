@@ -10,6 +10,7 @@
 //       and exits with code 1.
 //   --dump-end: debugging; after the run, also prints the pc, the PC trace and the DSP's log
 //       (the microcode the DSP ROM booted and the last CPU->DSP mails).
+//   --dump-ram <file>: after the run, writes MEM1 as it is, to look at the game's code.
 //   --gx-warp: the GX draws on WARP (Direct3D 11's software rasterizer) instead of the PC's
 //       graphics card (the default, Direct3D 11 hardware).
 //   --profile out.csv [--profile-from N]: instrument interpreter steps and native chains
@@ -30,7 +31,8 @@
 //   --general-shaders: always draw with it.
 //   --show: have each picture made for a window, as ezyemu does, without one.
 //   --remote field:what[+what...][:fields]: as --press, with a Wii Remote: a b one two plus minus home up
-//       down left right shake, c z and su sd sl sr of a Nunchuk, x<0-100> y<0-100> where it points.
+//       down left right shake, c z and su sd sl sr of a Nunchuk, x<0-100> y<0-100> where it points, t<degrees> held as a
+//       wheel and turned to the right (to the left, 360 less them).
 //   --console: print what the game does for its developers. --nunchuk: there is one. --nand folder: the Wii's flash memory (by default one that starts empty).
 //   --cpu-jit: run supported blocks through the experimental Gekko JIT.
 //   --gc-async-copies: keep EFB copies on the GPU until something reads them (experimental).
@@ -39,6 +41,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -167,7 +170,7 @@ std::optional<Press> parse_press(const std::string& text) {
 // --remote.
 struct RemotePress {
     int from = 0, fields = 6;
-    bool shake = false;
+    bool shake = false, turned = false;
     ezy::gc::wii::WiimoteState state;
 };
 std::optional<RemotePress> parse_remote(const std::string& text) {
@@ -197,6 +200,12 @@ std::optional<RemotePress> parse_remote(const std::string& text) {
         else if (name == "sd") s.stick_y = -1;
         else if (name == "sl") s.stick_x = -1;
         else if (name == "sr") s.stick_x = 1;
+        else if (name[0] == 't' && parse_int(name.c_str() + 1, where)) {
+            // Held as a wheel, its top at the left and its buttons to the player, and turned to the right.
+            const float turn = static_cast<float>(where) * 3.14159265F / 180;
+            press.turned = true;
+            s.acceleration = {-std::cos(turn), -std::sin(turn), 0};
+        }
         else if ((name[0] == 'x' || name[0] == 'y') && parse_int(name.c_str() + 1, where)) {
             s.pointing = true;
             (name[0] == 'x' ? s.point_x : s.point_y) = static_cast<float>(where) / 100;
@@ -281,7 +290,7 @@ int main(int argc, char* argv[]) {
     if (argc < 2) return usage();
     int fields = 600, trace = 64, stats_every = 60, screenshot_every = 0, screenshot_from = 0;
     int profile_from = 0, gx_profile_from = 0, sample_from = 1, speed_every = 0;
-    std::string screenshot, profile_path, sample_path, shader_cache, wav, card, field_log_path, code_cache, texture_pack, texture_dump, nand;
+    std::string screenshot, profile_path, sample_path, shader_cache, wav, card, field_log_path, code_cache, texture_pack, texture_dump, nand, dump_ram;
     std::vector<Press> presses;
     std::vector<RemotePress> remote_presses;
     bool nunchuk = false, console = false;
@@ -316,6 +325,8 @@ int main(int argc, char* argv[]) {
             shader_cache = argv[++i];
         } else if (arg == "--dump-end") {
             dump_end = true;
+        } else if (arg == "--dump-ram" && i + 1 < argc) {
+            dump_ram = argv[++i];
         } else if (arg == "--gx-warp") {
             gx_warp = true;
         } else if (arg == "--cpu-jit") {
@@ -538,6 +549,7 @@ int main(int argc, char* argv[]) {
                     if (press.state.pointing || press.state.stick_x != 0 || press.state.stick_y != 0) state = press.state;
                     state.buttons = buttons;
                     state.nunchuk_buttons = extra;
+                    if (press.turned) state.acceleration = press.state.acceleration;
                     if (press.shake) state.acceleration = {(field & 2) ? 2.5F : -2.5F, 0, (field & 2) ? 3.0F : -1.0F};
                 }
                 state.nunchuk = nunchuk;
@@ -637,6 +649,11 @@ int main(int argc, char* argv[]) {
     if (const auto* omissions = gc->omissions())
         for (const auto& [what, times] : omissions->list()) std::cout << "Left out " << times << " times: " << what << '\n';
     if (dump_end) dump_state(*gc);
+    if (!dump_ram.empty()) {
+        const auto mem1 = gc->memory().mem1().first(ezy::gc::Memory::kMem1Size);
+        const std::vector<std::uint8_t> ram(mem1.begin(), mem1.end());  // a file cannot be written from guarded pages
+        std::ofstream(dump_ram, std::ios::binary).write(reinterpret_cast<const char*>(ram.data()), static_cast<std::streamsize>(ram.size()));
+    }
     if (!wav.empty() && !write_wav(wav, gc->dsp().samples(), gc->ai().dma_sample_rate())) {
         std::cerr << "Could not write " << wav << '\n';
         return 1;

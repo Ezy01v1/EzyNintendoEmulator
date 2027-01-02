@@ -18,7 +18,7 @@ enum class Op : std::uint8_t {
     Sext8, Sext16, Sext32, Zext32, Trunc,           // to the result type
     Compare, OrderBits, Select, OverflowAdd, OverflowSub, CarryAdd,
     AddOffset, GuardRam, LoadRam, LoadChecked, StoreRam, StoreChecked, MapAddress, Barrier, NoteRamWrite, Call,
-    WidenSingles, PackSingles, FloatMath, FloatOrder, ExitIf, Exit,
+    WidenSingles, PackSingles, FloatMath, FloatOrder, ForgetPair, ExitIf, Exit,
 };
 
 enum class SingleLayout : std::uint8_t { Duplicate, HighLow, AppendOne };
@@ -41,8 +41,9 @@ using Helper = std::uint64_t (*)(Context*, std::uint64_t, std::uint64_t, std::ui
 // - Round (not pair, single): b, with FPSCR[FI], [FR] and [XX] in the word at `mode`; `slow` if it
 //   has to set XX.
 // - Select: in each lane c if a >= 0, else b. No note; without `pair` the second lane stays.
+// - Merge: lane `left` of a and lane `right` of b, as they are. No note, never `slow`.
 struct FloatOp {
-    enum class Kind : std::uint8_t { Add, Sub, Div, Sum0, Sum1, Round, Select, Mul, MulAdd, MulSub };
+    enum class Kind : std::uint8_t { Add, Sub, Div, Sum0, Sum1, Round, Select, Merge, Mul, MulAdd, MulSub };
     enum class Factor : std::uint8_t { Same, First, Second };  // the lane of c each lane uses
     Kind kind{};
     Factor factor{};
@@ -50,6 +51,7 @@ struct FloatOp {
     bool single = false;   // round the result to a single
     bool negate = false;   // after rounding
     bool check_mode = true;
+    std::uint8_t left = 0, right = 0;
     std::uint32_t d = 0, a = 0, b = 0, c = 0, mode = 0;
     // 16 bytes that receive the first lane of an inline result, then eight zero bytes.
     std::uint32_t note = 0;
@@ -165,7 +167,10 @@ public:
     // One-hot less/equal/greater (8/2/4) of the first doubles at a and b. If they are unordered,
     // calls slow and gives 1. The other fields are not used.
     Value float_order(const FloatOp& op);
-    Value call(Helper helper, Value a, Value b, Value c);   // I64; use constant(I64, 0) for unused arguments
+    // I64; use constant(I64, 0) for unused arguments. `keeps_pairs`: the helper changes no operand
+    // of a FloatOp, but those that forget_pair() says after it.
+    Value call(Helper helper, Value a, Value b, Value c, bool keeps_pairs = false);
+    void forget_pair(std::uint32_t offset);                 // the 16 bytes at that guest offset
     ExitId add_exit();                                      // return the sequential exit id
     ExitId add_exit(std::uint32_t tag);                     // return a caller-defined constant instead
     void begin_exit(ExitId exit);                           // ops until end_exit() run only on that exit

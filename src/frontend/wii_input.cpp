@@ -25,7 +25,7 @@ void WiiInput::point(float x, float y) {
     y_ = std::clamp(y, 0.0F, 1.0F);
 }
 
-gc::wii::WiimoteState WiiInput::next(const XboxState& pad) {
+gc::wii::WiimoteState WiiInput::next(const XboxState& pad, const std::optional<PhoneState>& phone) {
     using State = gc::wii::WiimoteState;
     State s;
     const auto press = [&](bool on, std::uint16_t button) { if (on) s.buttons = static_cast<std::uint16_t>(s.buttons | button); };
@@ -33,7 +33,7 @@ gc::wii::WiimoteState WiiInput::next(const XboxState& pad) {
     press(pad.view, State::kMinus);
     press(pad.menu, State::kPlus);
     bool shake = pad.rb;
-    if (style_ == WiiPad::Sideways) {
+    if (style_ == WiiPad::Sideways || style_ == WiiPad::Phone) {
         // Its top is at the left.
         press(pad.up || pad.left_y > kPushed, State::kRight);
         press(pad.down || pad.left_y < -kPushed, State::kLeft);
@@ -45,7 +45,11 @@ gc::wii::WiimoteState WiiInput::next(const XboxState& pad) {
         press(pad.lt || pad.rt, State::kB);
         shake |= pad.b;
         const float tilt = pad.right_x * 0.9F;
-        s.acceleration = {0, std::sin(tilt), std::cos(tilt)};
+        s.acceleration = {0, std::sin(-tilt), std::cos(tilt)};
+        if (phone) {
+            press(true, phone->buttons);
+            s.acceleration = phone->acceleration;
+        }
     } else {
         press(pad.up, State::kUp);
         press(pad.down, State::kDown);

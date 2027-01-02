@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstring>
 #include <new>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -28,7 +29,7 @@ using jit::Op;
 using jit::Type;
 using jit::Value;
 
-constexpr std::uint32_t kBlockWords = 64;
+constexpr auto kBlockWords = GekkoJit::kBlockWords;
 // Seven low bits count retired instructions. The other 25 encode a signed
 // word delta from block entry (24 for a relative b, plus its position).
 // -64 MiB is unreachable by such a branch and denotes a PC written by the block.
@@ -210,6 +211,16 @@ public:
     GekkoBlock(std::uint32_t ram_size, std::uint32_t physical, bool anywhere, jit::Helper system_call, jit::Helper time_base)
         : system_call_(system_call), time_base_(time_base), ram_size_(ram_size), code_page_(physical & ~(kPageBytes - 1)), start_(0x80000000u + physical), anywhere_(anywhere) {}
 
+    // Code known to start here (thp.hpp). `helper` does all of it if it can, or some, and the block
+    // leaves for where it left the PC; otherwise it goes on with the game's own instructions.
+    void replace(jit::Helper helper, std::size_t index, std::size_t step, bool units) {
+        requirements_ |= units ? kNeedsRam | kNeedsFp | kNeedsLsqe : kNeedsRam;
+        // For a whole function: back to its caller.
+        store(offsetof(GekkoState, pc), ir_.binary(Op::And, load(offsetof(GekkoState, lr)), imm(~3u)));
+        const auto done = ir_.call(helper, wide(ram_size_), wide(index), wide(step));
+        ir_.exit_if(ir_.convert(Op::Trunc, Type::I32, done), add_exit(4, kStoredPc, true));
+    }
+
     bool emit(std::uint32_t word, std::uint32_t offset) {
         const auto opcode = word >> 26;
         switch (opcode) {
@@ -377,6 +388,10 @@ private:
         const int d = rd(word), b = rb(word);
         if (!rc(word) && opcode != 59 && (xo == 40 || xo == 72 || xo == 136 || xo == 264)) {
             requirements_ |= kNeedsFp;
+            if (pair && xo == 72) {  // ps_mr
+                ir_.float_math({.kind = jit::FloatOp::Kind::Merge, .left = 0, .right = 1, .d = fpr_offset(d), .a = fpr_offset(b), .b = fpr_offset(b)});
+                return true;
+            }
             for (int lane = 0; lane < (pair ? 2 : 1); ++lane) {
                 auto value = ir_.load_guest(Type::I64, fpr_offset(b, lane));
                 if (xo == 40) value = ir_.binary(Op::Xor, value, wide(fp::kSign));
@@ -388,11 +403,8 @@ private:
         }
         if (pair && !rc(word) && (xo == 528 || xo == 560 || xo == 592 || xo == 624)) {
             requirements_ |= kNeedsFp;
-            // Read both lanes before writing either: frD can alias either source.
-            const auto left = ir_.load_guest(Type::I64, fpr_offset(ra(word), (xo >> 6) & 1));
-            const auto right = ir_.load_guest(Type::I64, fpr_offset(b, (xo >> 5) & 1));
-            store(fpr_offset(d), left);
-            store(fpr_offset(d, 1), right);
+            ir_.float_math({.kind = jit::FloatOp::Kind::Merge, .left = static_cast<std::uint8_t>((xo >> 6) & 1),
+                            .right = static_cast<std::uint8_t>((xo >> 5) & 1), .d = fpr_offset(d), .a = fpr_offset(ra(word)), .b = fpr_offset(b)});
             return true;
         }
 
@@ -502,7 +514,8 @@ private:
         const auto helper = is_store ? (one ? GekkoOps::transfer_pair<true, true> : GekkoOps::transfer_pair<true, false>)
                                      : (one ? GekkoOps::transfer_pair<false, true> : GekkoOps::transfer_pair<false, false>);
         const auto failed = ir_.call(helper, wide(std::uint64_t{ram_size_} << 32 | word), wide(code_page_),
-                                     ir_.convert(Op::Zext32, Type::I64, ea));
+                                     ir_.convert(Op::Zext32, Type::I64, ea), true);
+        if (!is_store) ir_.forget_pair(fpr_offset(rd(word)));
         ir_.exit_if(ir_.convert(Op::Trunc, Type::I32, failed), add_exit(offset, pc_delta(offset)));
         if (update) store_gpr(ra(word), ea);
     }
@@ -1064,6 +1077,17 @@ const jit::Block& GekkoJit::compile(std::uint32_t physical, std::uint32_t key, s
     const auto block_ram = std::min((key & kFullRam) ? data_limit_ : kFastRamSize, static_cast<std::uint32_t>(ram_.size()));
     GekkoBlock builder(block_ram, physical, !linked, system_call, time_base);
     std::uint32_t compiled = 0, before_units = 0;  // the instructions that need no unit
+    if (linked && jit::host_has_fma()) {
+        const auto index_of = [](auto& known, const auto& one, const auto member) {
+            const auto at = std::ranges::find(known, one, member);
+            return at != known.end() ? static_cast<std::size_t>(at - known.begin()) : (known.push_back({one}), known.size() - 1);
+        };
+        std::size_t step = 0;
+        if (const auto function = thp::function_at(ram_, physical); function.which != thp::Which::None)
+            builder.replace(video_function, index_of(video_.functions, function, &Video::KnownFunction::function), 0, function.which >= thp::Which::Transform);
+        else if (const auto loop = thp::loop_at(ram_, physical, step); loop.words)
+            builder.replace(video_loop, index_of(video_.loops, loop, &Video::KnownLoop::loop), step, true);
+    }
     while (compiled < count && builder.emit(instruction_word(words[compiled]), compiled * 4u)) {
         ++compiled;
         if (!(builder.requirements() & ~kNeedsRam)) before_units = compiled;

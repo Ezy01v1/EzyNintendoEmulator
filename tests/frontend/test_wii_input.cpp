@@ -20,6 +20,14 @@ TEST_CASE("Held sideways, the remote's cross is turned") {
     CHECK_FALSE(input.next({}).nunchuk);
 }
 
+TEST_CASE("Held sideways, the right stick lowers the end on its side") {
+    // As Mario Kart Wii's wheel turns: the remote's back, at the right, goes down.
+    WiiInput input(WiiPad::Sideways);
+    CHECK(input.next({.right_x = 1}).acceleration[1] < -0.5F);
+    CHECK(input.next({.right_x = -1}).acceleration[1] > 0.5F);
+    CHECK(input.next({}).acceleration == std::array<float, 3>{0, 0, 1});
+}
+
 TEST_CASE("The right stick moves the pointer and it stays there") {
     WiiInput input(WiiPad::Nunchuk);
     CHECK(input.next({}).point_x == 0.5F);

@@ -129,6 +129,7 @@ std::unique_ptr<GameCubeSystem> GameCubeSystem::create(const std::filesystem::pa
     if (!machine) return nullptr;
     machine->set_cpu_jit(cpu_jit);
     machine->set_tolerant(true);
+    machine->set_clock(gc::Exi::host_rtc());
     machine->set_idle_skip(idle_skip);
     machine->set_threaded_gx(threaded_gx);
     machine->set_deferred_copies(async_copies);
@@ -159,6 +160,7 @@ void GameCubeSystem::set_up_wii() {
     const auto folder = shader_cache_.empty() ? std::filesystem::temp_directory_path(ec) / "ezyemu-wii" : shader_cache_.parent_path() / "wii";
     gc_->ios()->set_folder(folder, wii_.wide);
     wii_input_ = WiiInput(wii_.pad == WiiPad::Auto ? wii_pad_for(gc_->disc().game_id()) : wii_.pad);
+    if (takes_phone(wii_input_.style()) && !phone_) phone_ = std::make_unique<PhoneRemote>();
 }
 
 bool GameCubeSystem::rumble() const { return plays_remote() ? gc_->ios()->bluetooth().rumble(0) : gc_->pad_motor(); }
@@ -180,7 +182,14 @@ XboxState GameCubeSystem::xbox_state() const {
 }
 
 void GameCubeSystem::run_frame() {
-    if (plays_remote()) gc_->ios()->bluetooth().set_remote(0, wii_input_.next(xbox_state()));
+    if (gc_->wii()) {
+        auto& bluetooth = gc_->ios()->bluetooth();
+        const auto phone = phone_ ? phone_->poll(bluetooth.rumble(0)) : std::nullopt;
+        if (plays_remote()) bluetooth.set_remote(0, wii_input_.next(xbox_state(), phone));
+        // Beside the GameCube pad: the game lets either of them play. Once more when it goes, to let its buttons go.
+        else if (phone || phone_plays_) bluetooth.set_remote(0, WiiInput(WiiPad::Phone).next({}, phone));
+        phone_plays_ = phone.has_value();
+    }
     guarded([this] { gc_->run_field(); });
     if (card_ && gc_->exi().card()) card_->update(*gc_->exi().card());
     collect_audio();
@@ -254,6 +263,7 @@ void GameCubeSystem::reset() {
     try {
         if (auto machine = gc::GameCube::create(disc_, make_gx_backend(anisotropic_, shader_cache_, scale_))) {
             machine->set_tolerant(true);
+            machine->set_clock(gc::Exi::host_rtc());
             machine->set_cpu_jit(cpu_jit_);
             machine->set_idle_skip(idle_skip_);
             machine->set_threaded_gx(threaded_gx_);

@@ -248,6 +248,17 @@ TEST_CASE("An encrypted disc in a WBFS file needs the user's key") {
     CHECK(std::ranges::equal(read, std::span(plain).subspan(0x7B00)));
 }
 
+TEST_CASE("The console's clock says the date it is given") {
+    TempImage image("wii_clock", disc_with(game_data(), true));
+    const auto gc = GameCube::create(image);
+    REQUIRE(gc);
+    const std::uint64_t system = gc->memory().read64(0x30D8);
+    gc->set_clock(852'000'000);  // in 2026
+    const auto time = std::uint64_t{gc->cpu().spr(ezy::gc::spr::kTbu)} << 32 | gc->cpu().spr(ezy::gc::spr::kTbl);
+    CHECK(time == 852'000'000ull * 60'750'000);  // what OSGetTime gives
+    CHECK(time + gc->memory().read64(0x30D8) < system + 86400ull * 365 * 40 * 60'750'000);  // OSGetSystemTime: not twice
+}
+
 TEST_CASE("A Wii game boots through its apploader and talks to IOS") {
     TempImage image("wii_boot", disc_with(game_data(), true));
     Folder folder("ezy_wii_nand");

@@ -181,6 +181,13 @@ GameCube::~GameCube() {
     }
 }
 
+void GameCube::set_clock(std::uint32_t seconds_since_2000) {
+    const std::uint64_t time = std::uint64_t{seconds_since_2000} * (wii() ? 60'750'000 : 40'500'000);
+    cpu_.set_spr(spr::kTbuWrite, static_cast<std::uint32_t>(time >> 32));
+    cpu_.set_spr(spr::kTblWrite, static_cast<std::uint32_t>(time));
+    memory_.write64(0x30D8, 0);  // the SDK adds this to it for the system's time
+}
+
 void GameCube::set_tolerant(bool enabled) {
     const bool threaded = draws_ != nullptr;
     set_threaded_gx(false);

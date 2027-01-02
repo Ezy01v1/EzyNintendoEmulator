@@ -154,6 +154,12 @@ TEST_CASE("a texture pack is found, read on demand and kept within its memory") 
     std::filesystem::create_directories(folder.path / "GOT");
     CHECK(TexturePack::folder_of(folder.path, "GOTHER") == folder.path / "GOT");
     CHECK(TexturePack::open(folder.path / "GOT", {}, {}) == nullptr);
+    // As some packs come: a folder of any name, with the game's in a file deep inside.
+    std::filesystem::create_directories(folder.path / "Some pack (PNG)" / "Load");
+    CHECK(TexturePack::folder_of(folder.path, "RTEST1").empty());
+    std::ofstream(folder.path / "Some pack (PNG)" / "Load" / "RTE.txt");
+    CHECK(TexturePack::folder_of(folder.path, "RTEST1") == folder.path / "Some pack (PNG)");
+    CHECK(TexturePack::folder_of(folder.path, "RTXST1").empty());
 
     std::atomic<int> alive{0};
     const auto make = [&](const PackPicture& p) -> TexturePack::Made {

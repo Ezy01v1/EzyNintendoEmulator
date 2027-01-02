@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "gc/gekko/known_code.hpp"
+#include "gc/gekko/thp.hpp"
 #include "gc/mem1_writes.hpp"
 #include "jit/block_cache.hpp"
 
@@ -26,6 +27,7 @@ public:
     // Tracking requires all writers to notify writes(); blocks then jump straight to each other.
     // Standalone callers with arbitrary mutable RAM use byte validation, and every block returns
     // to run_chain().
+    static constexpr std::uint32_t kBlockWords = 64;  // the longest block
     explicit GekkoJit(std::span<std::uint8_t> ram, std::uint32_t min_words = 2, bool track_writes = false);
     Mem1Writes writes() {
         return {generations_, code_lines_, [](void* self, std::size_t at, std::size_t bytes) noexcept {
@@ -134,6 +136,9 @@ private:
 
     static std::uint64_t system_call(jit::Context* ctx, std::uint64_t pc, std::uint64_t, std::uint64_t) noexcept;
     static std::uint64_t time_base(jit::Context* ctx, std::uint64_t before, std::uint64_t upper, std::uint64_t) noexcept;
+    // In gekko_video.cpp.
+    static std::uint64_t video_loop(jit::Context* ctx, std::uint64_t ram_size, std::uint64_t index, std::uint64_t step) noexcept;
+    static std::uint64_t video_function(jit::Context* ctx, std::uint64_t ram_size, std::uint64_t index, std::uint64_t) noexcept;
     static std::uint32_t fill_gather(jit::Context* ctx, std::uint64_t value, std::uint32_t bytes) noexcept;
     [[nodiscard]] static bool interrupted(const GekkoState& state);
     std::uint32_t execute(Gekko& cpu, std::uint64_t cycle_limit, std::uint32_t& last, bool trace, std::uint32_t cycles);
@@ -154,6 +159,23 @@ private:
     static constexpr std::uint8_t kThreshold = 192;
     std::vector<std::uint8_t> visits_ = std::vector<std::uint8_t>(256 * 1024);
 
+    // The functions of the video library found so far, and what they have prepared.
+    struct Video {
+        // `written`: the writes to the pages they are in, when they were last looked at.
+        struct KnownFunction {
+            thp::Function function;
+            std::uint64_t written = 0;
+        };
+        struct KnownLoop {
+            thp::Loop loop;
+            std::uint64_t written = 0;
+        };
+        std::vector<KnownFunction> functions;
+        std::vector<KnownLoop> loops;
+        std::array<thp::Codebook, 6> codes;  // two of each component
+        std::array<thp::Factors, 4> factors;
+        const thp::Codebook* codes_of(const std::uint8_t* const (&tables)[2], const std::uint8_t* const (&values)[2], std::size_t component);
+    } video_;
     std::span<std::uint8_t> ram_;
     // Up to where code is linked, and the memory of the blocks compiled for all of it.
     std::uint32_t code_limit_, data_limit_;

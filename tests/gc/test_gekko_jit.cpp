@@ -2118,6 +2118,86 @@ TEST_CASE("inline floating-point operations match the interpreter for every kind
     }
 }
 
+TEST_CASE("long blocks of paired arithmetic match the interpreter bit for bit") {
+    if (!GekkoJit::available()) return;
+    std::uint64_t native = 0;
+    for (unsigned seed = 1; seed <= 300; ++seed) {
+        CAPTURE(seed);
+        std::mt19937_64 rng(seed);
+        const auto pick = [&](unsigned n) { return static_cast<std::uint32_t>(rng() % n); };
+        Memory ram, ref_ram;
+        const auto put = [&](std::uint32_t at, std::uint32_t word) { ram.write32(at, word), ref_ram.write32(at, word); };
+        // How often a value is odd: 0, in one of 16 or in one of 4.
+        const unsigned odd = seed % 3 == 0 ? 0 : seed % 3 == 1 ? 16 : 4;
+        const auto single = [&]() -> std::uint32_t {
+            constexpr std::uint32_t kOdd[]{1, 0x007FFFFF, 0x00800000, 0x00800001, 0x7F7FFFFF, 0x7F800000, 0x7F800001, 0x7FC00000, 0x1A000000, 0x20000001};
+            const auto sign = static_cast<std::uint32_t>(rng() & 1) << 31;
+            if (odd && pick(odd) == 0) return kOdd[pick(10)] | sign;
+            switch (pick(4)) {
+            case 0: return sign;  // zeros and whole numbers, as in video
+            case 1: return std::bit_cast<std::uint32_t>(static_cast<float>(static_cast<int>(pick(64)) - 32));
+            default: return static_cast<std::uint32_t>(0x3C000000 + rng() % 0x07000000) | sign;
+            }
+        };
+        constexpr std::uint32_t kCode = 0x3000, kData = 0x8000;
+        for (std::uint32_t i = 0; i < 64; ++i) put(kData + 4 * i, pick(3) ? single() : static_cast<std::uint32_t>(rng()));
+        // ps_div..., ps_sum0..., ps_sel; each once more for the common ones.
+        constexpr std::uint32_t kPair[]{18, 20, 21, 25, 28, 29, 30, 31, 10, 11, 12, 13, 14, 15, 23, 20, 21, 25, 28, 29};
+        constexpr std::uint32_t kScalar[]{18, 20, 21, 25, 28, 29, 30, 31};
+        constexpr std::uint32_t kMerge[]{528, 560, 592, 624, 72, 40, 264, 136};
+        const auto length = 8 + pick(50);
+        for (std::uint32_t i = 0; i < length; ++i) {
+            const auto r = [&](int shift) { return pick(14) << shift; };
+            std::uint32_t word = 0;
+            switch (pick(16)) {
+            case 0: word = 56u << 26 | r(21) | 16u << 16 | pick(2) << 15 | pick(4) << 12 | 4 * pick(60); break;  // psq_l
+            case 1: word = 60u << 26 | r(21) | 16u << 16 | pick(2) << 15 | pick(4) << 12 | 4 * pick(60); break;  // psq_st
+            case 2: word = 48u << 26 | r(21) | 16u << 16 | 4 * pick(60); break;                                  // lfs
+            case 3: word = pick(3) ? 52u << 26 | r(21) | 16u << 16 | 4 * pick(60) : 50u << 26 | r(21) | 16u << 16 | 8 * pick(30); break;  // stfs, lfd
+            case 4: case 5: word = 4u << 26 | r(21) | r(16) | r(11) | kMerge[pick(8)] << 1; break;
+            case 6: word = 63u << 26 | r(21) | r(11) | (pick(2) ? 72u : 12u) << 1; break;                        // fmr, frsp
+            case 7: word = 63u << 26 | r(21) | r(16) | r(11) | r(6) | kScalar[pick(8)] << 1; break;
+            case 8: case 9: case 10: word = 59u << 26 | r(21) | r(16) | r(11) | r(6) | kScalar[pick(8)] << 1; break;
+            default: word = 4u << 26 | r(21) | r(16) | r(11) | r(6) | kPair[pick(20)] << 1; break;
+            }
+            put(kCode + 4 * i, word);
+        }
+        put(kCode + 4 * length, b(-4 * static_cast<int>(length)));  // over and over
+        GekkoJit jit(ram.mem1(), 1, true);
+        ram.set_mem1_writes(jit.writes());
+        Gekko cpu(ram), ref(ref_ram);
+        map_link_ram(cpu);
+        cpu.set_msr(cpu.msr() | Gekko::kMsrFp);
+        cpu.set_spr(spr::kHid2, cpu.spr(spr::kHid2) | 0xA0000000u);  // LSQE, PSE
+        constexpr std::uint32_t kFormats[]{0x00000000, 0x00040004, 0x3A053A05, 0x04070407};
+        for (std::size_t i = 0; i < 4; ++i) cpu.state().gqr[i] = kFormats[i];
+        cpu.set_fpscr((pick(8) ? 0x82000000u : 0u) | (pick(10) ? 0u : pick(4)));
+        cpu.set_gpr(16, 0x80000000u + kData);
+        for (int i = 0; i < 14; ++i) {
+            const auto value = [&] { return pick(12) ? std::bit_cast<double>(ezy::single_to_double(single())) : std::bit_cast<double>(0x3FE0000000000000 + (rng() >> 11)); };
+            cpu.set_ps(i, value(), value());
+        }
+        cpu.set_pc(0x80000000u + kCode);
+        ref.state() = cpu.state();
+        for (int slice = 0; slice < 12; ++slice) {
+            while (!jit.ready(cpu.pc())) {}
+            std::uint32_t last = 0;
+            auto count = jit.run_chain(cpu, 300, last);
+            native += count;
+            if (!count) count = 1, cpu.step();
+            for (std::uint32_t i = 0; i < count; ++i) ref.step();
+            REQUIRE(cpu.pc() == ref.pc());
+            for (std::size_t i = 0; i < 14; ++i) {
+                CAPTURE(i);
+                REQUIRE(std::memcmp(&cpu.state().fpr[i], &ref.state().fpr[i], sizeof(ref.state().fpr[i])) == 0);
+            }
+            REQUIRE(cpu.fpscr() == ref.fpscr());
+        }
+        REQUIRE(std::equal(ram.mem1().begin() + kData, ram.mem1().begin() + kData + 0x200, ref_ram.mem1().begin() + kData));
+    }
+    CHECK(native > 200'000);
+}
+
 TEST_CASE("Gekko JIT runs a block up to the first instruction whose unit is switched off") {
     if (!GekkoJit::available()) return;
     // The OS leaves the FPU off in a thread until it uses it. The branch skips the only use.
