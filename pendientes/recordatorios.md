@@ -2426,6 +2426,28 @@ imágenes a 4x. Ahora vale una carpeta con cualquier nombre si dentro hay un `RM
 
 **Pendiente**
 - [ ] Un paquete real (hay que descargarlo; pedir permiso al usuario): MKWii-Reloaded, 1,3 GB.
-- [ ] Mario Kart Wii: elegir copa va al 77-80 %. Quedan los códigos de color (U y V) y los prólogos de las funciones THP.
+- [x] Mario Kart Wii: elegir copa iba al 77-80 %; desde el 2027-01-01, al 99-100 % (abajo).
 - [ ] THP de GameCube (Double Dash, Melee, Sunshine): otra versión del mismo código, en `thp::loop_at()`.
 - [ ] Solo lo puede hacer el usuario: una pelea en Spider-Man 2, guardar en Luigi's Mansion, una estrella en Mario 64.
+
+### 2027-01-01 — Elegir copa en Mario Kart Wii, a toda velocidad (rama `play/deep-test`)
+
+El usuario pidió seguir con la pantalla de copas (77-80 %). Son vídeos THP: casi la mitad del procesador.
+
+| Sin ventana, campos por segundo (60 = 100 %) | Antes | Ahora |
+|---|---|---|
+| Mario Kart Wii, elegir copa | 48 | 68 |
+
+En la aplicación, a 3x: todos los menús de un jugador, las cuatro copas y el comienzo de una carrera, al 99-101 %.
+
+- Antes solo los bucles más internos eran nativos. Ahora también las cinco funciones enteras (`gekko/thp.cpp`, `thp_transform.cpp`)
+  y los bucles que las llaman por cada cuadrito de 16x16 (`gekko/gekko_video.cpp`). Estos paran y siguen en cualquiera de sus 12
+  pasos: entre dos eventos de la consola caben solo unas 20.000 instrucciones, unos tres cuadritos.
+- Se reconocen por un hash sin las direcciones de las variables, así que valen para cualquier juego con esa biblioteca (Galaxy
+  tiene la misma). Si alguien escribe en las páginas de ese código, se vuelve a mirar.
+- `thp_transform.cpp` se compila con `/arch:AVX`: mezclar AVX de 256 bits con SSE sin VEX costaba mucho en el i7-4790.
+- **Comprobado** con el código del propio juego en el intérprete (prueba local, `build/play/local_thp_test.inc`; necesita un volcado
+  con `cups.sh q6 x 3300 --dump-ram build/play/mk.ram`): 800 transformadas, 12.000 bloques y 900 filas (5.610 cuadritos)
+  idénticos, también en instrucciones contadas. 198 imágenes de ocho juegos, idénticas a las de antes. 13 de 13 pruebas.
+- Herramientas: `build/play/cups.sh` (se queda eligiendo copa) y `prof.py` (resume un `--sample`).
+- Sin hacer: los vídeos de GameCube usan otra versión de la biblioteca, que sigue sin versión nativa.

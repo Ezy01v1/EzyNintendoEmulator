@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <numbers>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "gc/gekko/thp.hpp"
@@ -44,8 +45,11 @@ TEST_CASE("The video library's transform is an inverse cosine transform") {
             put_float(&factors[4 * i], static_cast<float>(factor(static_cast<int>(i / 8)) * factor(static_cast<int>(i % 8))));
         }
         std::array<std::uint8_t, 64> pixels{};
-        CHECK(thp::transform_rows(in.data(), factors.data(), middle.data(), 8, kConstants, 1.0f) > 100);
-        CHECK(thp::transform_columns(middle.data(), pixels.data(), pixels.data() + 32, 4, kConstants, 0.125f) == 54 * 3 + 37);
+        thp::Factors prepared;
+        REQUIRE(prepared.load(factors.data()));
+        const auto count = thp::transform(thp::Which::Transform, in.data(), prepared, middle.data(), pixels.data(), pixels.data() + 32, kConstants, 1.0f, 0.125f);
+        CHECK(count > 400);
+        CHECK(count < 700);
         for (int y = 0; y < 8; ++y) {
             for (int x = 0; x < 8; ++x) {
                 double sum = 128.5;
@@ -59,22 +63,27 @@ TEST_CASE("The video library's transform is an inverse cosine transform") {
         }
     }
     // Numbers near the ends of a single's range are not for it.
-    std::array<std::uint8_t, 256> floats{};
-    put_float(floats.data() + 40, 1e-39f);
+    std::array<std::uint8_t, 128> in{};
+    std::array<std::uint8_t, 256> floats{}, middle{};
+    for (std::size_t i = 0; i < 64; ++i) put_float(&floats[4 * i], i == 10 ? 1e-39f : 1.0f);
+    thp::Factors prepared;
+    CHECK(!prepared.load(floats.data()));
     std::array<std::uint8_t, 64> pixels{};
     pixels[9] = 7;
-    CHECK(thp::transform_columns(floats.data(), pixels.data(), pixels.data() + 32, 4, kConstants, 1.0f) == 0);
+    CHECK(thp::transform(thp::Which::Transform, in.data(), prepared, middle.data(), pixels.data(), pixels.data() + 32, kConstants, 1.0f, 1.0f) == 0);
     CHECK(pixels[9] == 7);
+    put_float(&floats[40], 1.0f);
+    CHECK(prepared.load(floats.data()));
 }
 
-TEST_CASE("The video library's codes are read as they were written, across words and pages") {
+TEST_CASE("The video library's codes are read as they were written, across words") {
     // Lengths 2, 3, 3, 4, 6, 6, 9: a canonical code. A value is a run of zeros and a size in bits.
     constexpr std::array<unsigned, 7> kLengths{2, 3, 3, 4, 6, 6, 9};
     constexpr std::array<std::uint8_t, 7> kValues{0x01, 0x00, 0x13, 0x25, 0x0A, 0xF0, 0x37};
     std::array<std::uint32_t, 7> codes{};
-    std::array<std::uint8_t, thp::kTableBytes> table{};
+    std::array<std::uint8_t, thp::Codebook::kTableBytes> table{};
     std::array<std::uint8_t, 256> values{};
-    std::array<std::uint8_t, thp::kZigzagBytes> zigzag{};
+    std::array<std::uint8_t, thp::kZigzagBytes> zigzag{};  // 0 stays first
     const auto put = [&](std::size_t at, std::uint32_t v) { for (std::size_t i = 0; i < 4; ++i) table[at + i] = static_cast<std::uint8_t>(v >> (24 - 8 * i)); };
     for (std::size_t i = 0; i < 64; ++i) zigzag[i] = static_cast<std::uint8_t>(i * 37 % 64);
     std::fill_n(table.begin(), 64, std::uint8_t{255});
@@ -93,6 +102,8 @@ TEST_CASE("The video library's codes are read as they were written, across words
         put(68 + 4 * length, code == first ? ~0u : code - 1);
         put(140 + 4 * length, start - first);
     }
+    thp::Codebook book;
+    REQUIRE(book.load(table.data(), values.data()));
     for (unsigned seed = 1; seed <= 500; ++seed) {
         CAPTURE(seed);
         std::mt19937 rng(seed);
@@ -100,6 +111,16 @@ TEST_CASE("The video library's codes are read as they were written, across words
         const auto write = [&](std::uint32_t v, unsigned n) { while (n--) bits.push_back((v >> n & 1) != 0); };
         std::array<int, 64> wanted{};
         const auto start = static_cast<std::uint32_t>(bits.size()) + 1;
+        // First the size of the change from `kBase`, with the same table.
+        constexpr int kBase = -30;
+        const auto i0 = rng() % 4 ? 0u : 1u;  // 0x01 or 0x00
+        write(codes[i0], kLengths[i0]);
+        wanted[0] = kBase;
+        if (i0 == 0) {
+            const bool up = rng() & 1;
+            write(up, 1);
+            wanted[0] += up ? 1 : -1;
+        }
         std::uint32_t place = 1;
         while (place < 64) {
             const auto i = rng() % kValues.size();
@@ -116,33 +137,51 @@ TEST_CASE("The video library's codes are read as they were written, across words
             }
             ++place;
         }
-        // It starts near the end of a page, and only the next one can be found.
-        std::vector<std::uint8_t> memory(8192);
-        const std::uint32_t base = 4096 - 4 * (1 + rng() % 3);
-        for (std::size_t i = 0; i < bits.size(); ++i) if (bits[i]) memory[base + i / 8] |= static_cast<std::uint8_t>(128 >> i % 8);
-        const auto word = [&](std::uint32_t at) { return std::uint32_t{memory[at]} << 24 | memory[at + 1] << 16 | memory[at + 2] << 8 | memory[at + 3]; };
-        const auto find = [](void* owner, std::uint32_t page) -> const std::uint8_t* { return page < 8192 ? static_cast<std::vector<std::uint8_t>*>(owner)->data() + page : nullptr; };
+        std::vector<std::uint8_t> memory(4 * (bits.size() / 32 + 1) + thp::kMostStream);
+        for (std::size_t i = 0; i < bits.size(); ++i) if (bits[i]) memory[i / 8] |= static_cast<std::uint8_t>(128 >> i % 8);
+        constexpr std::uint32_t kAt = 0x1000;
         std::array<std::uint8_t, 128> out{};
-        thp::Codes at{.word = word(base), .bit = start, .at = base, .place = 1};
-        bool ended = false;
-        unsigned count = 0;
-        // In pieces: each goes on from where the last one stopped.
-        for (int i = 0; i < 2000 && !ended; ++i) {
-            ended = thp::read_codes(at, {table.data(), values.data(), zigzag.data()}, out.data(), find, &memory, 1 + rng() % 200, count);
-            CHECK(count > 0);
-        }
-        REQUIRE(ended);
-        CHECK(8 * (at.at - base) + at.bit - 1 == bits.size());
+        thp::Stream at{.word = std::uint32_t{memory[0]} << 24 | memory[1] << 16 | memory[2] << 8 | memory[3], .bit = start, .at = kAt, .base = static_cast<std::uint16_t>(kBase)};
+        // Each of the three takes its own time to do the same.
+        const auto which = static_cast<thp::Which>(1 + seed % 3);
+        REQUIRE(thp::read_block(which, at, memory.data(), book, book, zigzag.data(), out.data()) > 0);
+        CHECK(8 * (at.at - kAt) + at.bit - 1 == bits.size());
+        CHECK(static_cast<std::int16_t>(at.base) == wanted[0]);
         for (std::size_t i = 0; i < 64; ++i) CHECK(static_cast<std::int16_t>(out[2 * i] << 8 | out[2 * i + 1]) == wanted[i]);
     }
+    // Two codes of up to 5 bits, and nothing else: no change and the end. So many instructions has the
+    // library, from the first one to the last, for luminance and for the colors.
+    {
+        const std::uint32_t two = codes[1] << 29 | codes[1] << 26;
+        std::vector<std::uint8_t> memory(thp::kMostStream);
+        for (std::size_t i = 0; i < 4; ++i) memory[i] = static_cast<std::uint8_t>(two >> (24 - 8 * i));
+        std::array<std::uint8_t, 128> out{};
+        for (const auto& [which, count] : {std::pair{thp::Which::Luminance, 68u}, {thp::Which::Blue, 65u}, {thp::Which::Red, 65u}}) {
+            thp::Stream at{.word = two, .bit = 1, .at = 0x1000, .base = 5};
+            CHECK(thp::read_block(which, at, memory.data(), book, book, zigzag.data(), out.data()) == count);
+            CHECK(at.bit == 7);
+            CHECK(out[1] == 5);
+            // Not the word that is there.
+            at = {.word = two + 1, .bit = 1, .at = 0x1000, .base = 5};
+            CHECK(thp::read_block(which, at, memory.data(), book, book, zigzag.data(), out.data()) == 0);
+        }
+    }
+    // A table that says something else than the lengths.
+    table[32] ^= 1;
+    CHECK(!book.load(table.data(), values.data()));
 }
 
 TEST_CASE("Other code is not taken for the video library's") {
     std::vector<std::uint8_t> ram(0x1000);
-    const std::array<std::uint8_t, 4> first{0xE1, 0x43, 0x50, 0x00};
-    std::copy(first.begin(), first.end(), ram.begin() + 0x100);
-    std::copy(first.begin(), first.end(), ram.end() - 4);
-    CHECK(thp::loop_at(ram, 0x100) == thp::Loop::None);
-    CHECK(thp::loop_at(ram, 0xFFC) == thp::Loop::None);
-    CHECK(thp::loop_at(ram, 0xFFE) == thp::Loop::None);
+    const auto put = [&](std::size_t at, std::uint32_t v) { for (std::size_t i = 0; i < 4; ++i) ram[at + i] = static_cast<std::uint8_t>(v >> (24 - 8 * i)); };
+    // The start of a transform, and where it has the first load of coefficients.
+    put(0x100, 0x9421FF80), put(0x100 + 4 * 26, 0xE1435000);
+    put(0xFFC, 0x9421FF80);
+    for (const std::size_t at : {0x100, 0xFFC, 0xFFE, 0x1000}) CHECK(thp::function_at(ram, at).which == thp::Which::None);
+    // And that of its loops, from its start and from after its calls.
+    put(0x200, 0x806D9E04), put(0x204, 0x809BC2A0), put(0x208, 0x4800020D);
+    for (std::uint32_t at = 0; at <= 0x1000; at += 4) {
+        std::size_t step = 0;
+        CHECK(thp::loop_at(ram, at, step).words == 0);
+    }
 }

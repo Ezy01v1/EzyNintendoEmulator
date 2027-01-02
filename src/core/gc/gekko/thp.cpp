@@ -1,357 +1,307 @@
 #include "gc/gekko/thp.hpp"
 
+#include <algorithm>
 #include <bit>
-#include <cmath>
 #include <cstring>
+#include <tuple>
 
 #include "gc/gekko/known_code.hpp"
 
 #if defined(_M_X64) || defined(__x86_64__)
-#include <immintrin.h>
-#define EZY_THP 1
-#endif
-#if defined(__GNUC__) || defined(__clang__)
-#define EZY_FMA __attribute__((target("fma,ssse3")))
-#else
-#define EZY_FMA
+#include <emmintrin.h>
 #endif
 
 namespace ezy::gc::thp {
 
-Loop loop_at(std::span<const std::uint8_t> ram, std::size_t at) {
-    // psq_l f10,0(r3),0,qr5; ps_msub f9,f9,f29,f7 and cmpwi r6,28
-    constexpr std::uint32_t kRows = 0xE1435000, kColumns = 0x11293F78, kCodes = 0x2C06001C;
-    // Two functions have them, with a couple of instructions the other way round.
-    constexpr std::uint64_t kRowCode[]{0x4669D4BA52C257F8, 0x60C2008AE33B1C15}, kCodeCode = 0x32D36E90C1DBB015, kColumnCode[]{0x14167400D8809788, 0x40F3FD10FF4C357C};
-    if (at + 4 > ram.size()) return Loop::None;
-    const auto* code = ram.data() + at;
-    const auto first = std::uint32_t{code[0]} << 24 | std::uint32_t{code[1]} << 16 | std::uint32_t{code[2]} << 8 | code[3];
-    const auto loop = first == kRows ? Loop::Rows : first == kColumns ? Loop::Columns : first == kCodes ? Loop::Codes : Loop::None;
-    if (loop == Loop::None || at + loop_bytes(loop) > ram.size()) return Loop::None;
-    const auto hash = code_hash(code, loop_bytes(loop) / 4);
-    if (loop == Loop::Codes) return hash == kCodeCode ? loop : Loop::None;
-    const auto& known = loop == Loop::Rows ? kRowCode : kColumnCode;
-    return hash == known[0] || hash == known[1] ? loop : Loop::None;
-}
-
-bool read_codes(Codes& codes, const CodeTables& tables, std::uint8_t* out, FindPage find, void* owner, unsigned most, unsigned& count) {
-    const auto* const table = tables.table;
-    const auto big = [](const std::uint8_t* p) { return std::uint32_t{p[0]} << 24 | std::uint32_t{p[1]} << 16 | std::uint32_t{p[2]} << 8 | p[3]; };
-    // The largest code of each length, and where the values of that length start less its first code.
-    const auto last = [&](std::uint32_t length) { return static_cast<std::int32_t>(big(table + 68 + 4 * length)); };
-    constexpr std::uint32_t kLongest = 16, kNone = ~0u, kLong = 255;
-    std::uint32_t page = kNone;
-    const std::uint8_t* bytes = nullptr;
-    count = 0;
-    auto now = codes;
-    // Gives up if what follows cannot be read here: the game's own code goes on from `codes`.
-    const auto next_word = [&] {
-        now.at += 4;
-        if (now.at >> 12 != page) {
-            bytes = (now.at & 3) ? nullptr : find(owner, now.at & ~4095u);
-            page = bytes ? now.at >> 12 : kNone;
-        }
-        if (!bytes) return false;
-        now.word = big(bytes + (now.at & 4095));
-        return true;
-    };
-    while (count < most) {
-        auto& [word, bit, at, place] = now;
-        unsigned steps = 0;
-        std::uint32_t value = 0, length = 0, code = 0;
-        if (bit == 0 || bit > 33 || place > 63) return false;
-        const auto value_of = [&] {
-            const auto i = code + big(table + 140 + 4 * length);
-            if (i > 255) return false;
-            value = tables.values[i];
-            return true;
-        };
-        if (bit <= 32) code = std::rotl(word, static_cast<int>(bit + 4)) & 31;
-        if (bit <= 28) {
-            value = table[code];
-            if (value != kLong) {
-                bit += table[32 + code];
-                steps = 10;
-            } else {  // longer than these 5 bits
-                bit += 5;
-                length = 5;
-                steps = 14;
-                bool fresh = false;  // the code goes on in the next word
-                for (;;) {
-                    if (bit == 33) {
-                        if (!next_word()) return false;
-                        code = code << 1 | word >> 31;
-                        bit = 2;
-                        fresh = true;
-                        steps += 11;
-                    } else {
-                        code = code << 1 | (std::rotl(word, static_cast<int>(bit)) & 1);
-                        ++bit;
-                        steps += 8;
-                    }
-                    if (++length > kLongest) return false;
-                    if (static_cast<std::int32_t>(code) <= last(length)) break;
-                    if (!fresh) steps += 3;
-                }
-                if (!value_of()) return false;
-                steps += fresh ? 8 : 7;
-            }
-        } else if (bit == 33) {
-            if (!next_word()) return false;
-            code = word >> 27;
-            value = table[code];
-            bit = table[32 + code] + 1u;
-            steps = 16;
-            if (value == kLong) {
-                steps += 1;
-                length = 5;
-                do {
-                    if (++length > kLongest) return false;
-                    code = word >> (32 - length);
-                    steps += 8;
-                } while (static_cast<std::int32_t>(code) > last(length));
-                if (!value_of()) return false;
-                bit = length + 1;
-                steps += 6;
-            }
-        } else if (bit == 32) {  // one bit here, the others in the next word
-            const auto top = word << 31;
-            if (!next_word()) return false;
-            code = (top | word >> 1) >> 27;
-            value = table[code];
-            bit = table[32 + code];
-            steps = 18;
-            if (value == kLong) {
-                const auto both = top | word >> 1;
-                steps += 3;
-                length = 5;
-                do {
-                    if (++length > kLongest) return false;
-                    code = both >> (32 - length);
-                    steps += 6;
-                } while (static_cast<std::int32_t>(code) > last(length));
-                if (!value_of()) return false;
-                bit = length;
-                steps += 7;
-            }
-        } else {
-            value = table[code];
-            steps = 15;
-            const auto end = bit + table[32 + code];
-            if (value != kLong) steps += 2;
-            if (value != kLong && end <= 33) {
-                bit = end;
-                steps += 2;
-            } else {
-                const auto left = 33 - bit;
-                code = word & ((1u << left) - 1);
-                if (!next_word()) return false;
-                code = code << 1 | word >> 31;
-                length = left + 1;
-                bit = 2;
-                steps += 19;
-                while (static_cast<std::int32_t>(code) > last(length)) {
-                    if (++length > kLongest) return false;
-                    code = code << 1 | (std::rotl(word, static_cast<int>(bit)) & 1);
-                    ++bit;
-                    steps += 8;
-                }
-                if (!value_of()) return false;
-                steps += 6;
-            }
-        }
-
-        const auto size = value & 15, run = value >> 4;
-        steps += 3;
-        if (size) {
-            place += run;
-            if (place > 63) return false;
-            const auto left = 33 - bit;
-            std::uint32_t bits;
-            steps += 5;
-            if (size <= left) {
-                bits = word << (bit - 1) >> (32 - size);
-                bit += size;
-                steps += 5;
-            } else {
-                const auto high = bit == 33 ? 0 : word << (bit - 1);
-                if (!next_word()) return false;
-                bits = (high + (bit == 1 ? 0 : word >> left)) >> (32 - size);
-                bit = size - left + 1;
-                steps += 9;
-            }
-            steps += 4;
-            if (!(bits >> (size - 1))) {  // negative
-                bits += (~0u << size) + 1;
-                steps += 3;
-            }
-            const auto to = 2u * tables.zigzag[place];
-            if (to > 126) return false;
-            out[to] = static_cast<std::uint8_t>(bits >> 8);
-            out[to + 1] = static_cast<std::uint8_t>(bits);
-            steps += 4;
-        } else if (run != 15) {
-            codes = now;
-            count += steps + 2;
-            return true;
-        } else {
-            place += 15;
-            steps += 3;
-        }
-        ++place;
-        steps += 3;
-        codes = now;
-        count += steps;
-        if (place >= 64) return true;
-    }
-    return false;
-}
-
-#if EZY_THP
 namespace {
-
-using Pair = __m128;  // in the two low lanes, the first one lowest
-
-EZY_FMA inline Pair add(Pair a, Pair b) { return _mm_add_ps(a, b); }
-EZY_FMA inline Pair sub(Pair a, Pair b) { return _mm_sub_ps(a, b); }
-EZY_FMA inline Pair mul(Pair a, Pair b) { return _mm_mul_ps(a, b); }
-// a * c + b, a * c - b and -(a * c - b), rounded once; the last changes sign after that.
-EZY_FMA inline Pair madd(Pair a, Pair c, Pair b) { return _mm_fmadd_ps(a, c, b); }
-EZY_FMA inline Pair msub(Pair a, Pair c, Pair b) { return _mm_fmsub_ps(a, c, b); }
-EZY_FMA inline Pair nmsub(Pair a, Pair c, Pair b) { return _mm_xor_ps(_mm_fmsub_ps(a, c, b), _mm_set1_ps(-0.0f)); }
-EZY_FMA inline Pair second(Pair a) { return _mm_shuffle_ps(a, a, 0xF5); }
-EZY_FMA inline Pair merge00(Pair a, Pair b) { return _mm_unpacklo_ps(a, b); }
-EZY_FMA inline Pair merge01(Pair a, Pair b) { return _mm_move_ss(b, a); }
-EZY_FMA inline Pair merge11(Pair a, Pair b) { return _mm_unpacklo_ps(second(a), second(b)); }
-EZY_FMA inline Pair swapped(Pair a) { return _mm_shuffle_ps(a, a, 0xB1); }
-
-EZY_FMA inline Pair load(const std::uint8_t* from) {
-    const auto order = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, -1, -1, -1, -1, -1, -1, -1, -1);
-    return _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(from)), order));
+std::uint32_t big32(const std::uint8_t* p) { return std::uint32_t{p[0]} << 24 | std::uint32_t{p[1]} << 16 | std::uint32_t{p[2]} << 8 | p[3]; }
+std::uint64_t big64(const std::uint8_t* p) {
+#if defined(_MSC_VER)
+    std::uint64_t v;
+    std::memcpy(&v, p, 8);
+    return _byteswap_uint64(v);
+#else
+    return std::uint64_t{big32(p)} << 32 | big32(p + 4);
+#endif
 }
-EZY_FMA inline void store(std::uint8_t* to, Pair v) {
-    const auto order = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, -1, -1, -1, -1, -1, -1, -1, -1);
-    _mm_storel_epi64(reinterpret_cast<__m128i*>(to), _mm_shuffle_epi8(_mm_castps_si128(v), order));
-}
-EZY_FMA inline Pair load_integers(const std::uint8_t* from, Pair scale) {
-    int raw;
-    std::memcpy(&raw, from, 4);
-    const auto order = _mm_setr_epi8(-1, -1, 1, 0, -1, -1, 3, 2, -1, -1, -1, -1, -1, -1, -1, -1);
-    const auto v = _mm_srai_epi32(_mm_shuffle_epi8(_mm_cvtsi32_si128(raw), order), 16);
-    return mul(_mm_cvtepi32_ps(v), scale);
-}
-EZY_FMA inline void store_pixels(std::uint8_t* to, Pair v, Pair scale) {
-    v = _mm_min_ps(_mm_max_ps(mul(v, scale), _mm_setzero_ps()), _mm_set1_ps(255.0f));
-    const auto lanes = _mm_cvtsi128_si64(_mm_cvttps_epi32(v));
-    to[0] = static_cast<std::uint8_t>(lanes);
-    to[1] = static_cast<std::uint8_t>(lanes >> 32);
+// For `bytes` a multiple of 8: shorter than calling memcmp() for so few.
+bool same_bytes(const std::uint8_t* a, const std::uint8_t* b, std::size_t bytes) {
+#if defined(_M_X64) || defined(__x86_64__)
+    auto same = _mm_set1_epi32(-1);
+    std::size_t i = 0;
+    for (; i + 16 <= bytes; i += 16)
+        same = _mm_and_si128(same, _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i)), _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i))));
+    if (i < bytes) same = _mm_and_si128(same, _mm_cmpeq_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(a + i)), _mm_loadl_epi64(reinterpret_cast<const __m128i*>(b + i))));
+    return _mm_movemask_epi8(same) == 0xFFFF;
+#else
+    return std::memcmp(a, b, bytes) == 0;
+#endif
 }
 
-// Zero, or so far from both ends of a single's range that no sum or product here gets there.
-bool plain(float v) {
-    const auto size = std::fabs(v);
-    return size == 0.0f || (size > 0x1p-40f && size < 0x1p40f);
-}
-EZY_FMA bool all_plain(const std::uint8_t* floats, unsigned stride, unsigned rows, unsigned pairs) {
-    const auto low = _mm_set1_ps(0x1p-40f), high = _mm_set1_ps(0x1p40f), zero = _mm_setzero_ps();
-    auto good = _mm_castsi128_ps(_mm_set1_epi32(-1));
-    for (unsigned row = 0; row < rows; ++row) {
-        for (unsigned i = 0; i < pairs; ++i) {
-            const auto v = _mm_andnot_ps(_mm_set1_ps(-0.0f), load(floats + row * stride + 8 * i));
-            good = _mm_and_ps(good, _mm_or_ps(_mm_cmpeq_ps(v, zero), _mm_and_ps(_mm_cmpgt_ps(v, low), _mm_cmplt_ps(v, high))));
+constexpr unsigned kLongest = 16, kShort = 5;  // bits of a code, and of those in the game's own table
+constexpr std::uint8_t kLong = 255;            // in that table: the code is longer
+
+// How many instructions each way through a code takes: `start` before its first branch, and the rest
+// from there on. The function for luminance keeps the word it reads in registers; the other ones, and
+// the first code of each block, in memory.
+struct Steps {
+    unsigned start, quick;                            // a code of up to 5 bits, whole in the word
+    unsigned slow, next_word, slow_end, crossed_end;  // a longer one, bit by bit
+    unsigned empty, empty_slow, empty_end;            // nothing left in the word
+    unsigned one, one_slow, one_end;                  // one bit left
+    unsigned few, few_known, few_fits, few_slow, few_end;  // two to four
+    unsigned fits, crosses;                           // the number after the code, in the word or not
+};
+constexpr Steps kLuminance{4, 6, 10, 11, 7, 8, 12, 13, 6, 14, 17, 7, 11, 2, 2, 19, 6, 24, 28};
+constexpr Steps kChroma{8, 7, 10, 12, 8, 9, 15, 14, 10, 17, 19, 8, 11, 3, 2, 20, 7, 27, 32};
+constexpr Steps kFirstCode{0, 7, 10, 12, 8, 9, 15, 14, 10, 17, 19, 8, 11, 3, 2, 21, 7, 17, 22};
+
+// The same by the bits left in the word and the length, and the bits left afterwards.
+struct Cost {
+    std::uint8_t instructions = 0, left = 0;
+};
+struct Costs {
+    std::array<std::array<Cost, 32>, 33> code{}, number{};
+};
+constexpr Costs costs_of(const Steps& s) {
+    Costs costs;
+    for (unsigned had = 0; had <= 32; ++had) {
+        for (unsigned length = 1; length <= kLongest; ++length) {
+            unsigned n = s.start;
+            if (had >= kShort) {
+                if (length <= kShort) n += s.quick;
+                else if (length <= had) n += s.slow + 11 * (length - 6) + 8 + s.slow_end;
+                else n += s.slow + 11 * (had - 5) + s.next_word + 8 * (length - had - 1) + s.crossed_end;
+            } else if (had >= 2) {
+                n += s.few + (length <= had ? s.few_known + s.few_fits : s.few_slow + 8 * (length - had - 1) + s.few_end);
+            } else if (length <= kShort) {
+                n += had ? s.one : s.empty;
+            } else {
+                n += had ? s.one_slow + 6 * (length - 5) + s.one_end : s.empty_slow + 8 * (length - 5) + s.empty_end;
+            }
+            const auto left = static_cast<std::uint8_t>(length <= had ? had - length : had + 32 - length);
+            // With one bit left it always enters the next word, even if that bit was the whole code.
+            costs.code[had][length] = {static_cast<std::uint8_t>(n), had == 1 && length == 1 ? std::uint8_t{32} : left};
+            costs.number[had][length] = {static_cast<std::uint8_t>(length <= had ? s.fits : s.crosses), left};
         }
     }
-    return _mm_movemask_ps(good) == 15;
-}
-bool all_plain(const Constants& constants, float scale) {
-    for (const float c : constants)
-        if (!plain(c)) return false;
-    return plain(scale);
+    return costs;
 }
 
 }  // namespace
 
-// The names are the registers'.
-EZY_FMA unsigned transform_rows(const std::uint8_t* in, const std::uint8_t* factors, std::uint8_t* out, unsigned rows,
-                                const Constants& constants, float scale) {
-    if (!all_plain(constants, scale) || !all_plain(factors, 32, rows, 4)) return 0;
-    const auto f26 = _mm_set1_ps(constants[1]), f27 = _mm_set1_ps(constants[2]), f28 = _mm_set1_ps(constants[3]),
-               f29 = _mm_set1_ps(constants[4]), unit = _mm_set1_ps(scale);
-    unsigned count = 8;
-    for (unsigned row = 0; row < rows; ++row, in += 16, factors += 32, out += 32) {
-        std::uint16_t c1;
-        std::uint32_t c23;
-        std::uint64_t c4567;
-        std::memcpy(&c1, in + 2, 2), std::memcpy(&c23, in + 4, 4), std::memcpy(&c4567, in + 8, 8);
-        const auto f10 = mul(load_integers(in, unit), load(factors));
-        const bool last = row + 1 == rows;
-        if (c4567) {
-            const auto f9 = mul(load_integers(in + 4, unit), load(factors + 8));
-            const auto p2 = load_integers(in + 8, unit), q2 = load(factors + 16), p3 = load_integers(in + 12, unit), q3 = load(factors + 24);
-            const auto even = merge01(f10, f9), odd = merge01(f9, f10);
-            const auto a = madd(p2, q2, even), b = nmsub(p2, q2, even), c = madd(p3, q3, odd), d = nmsub(p3, q3, odd);
-            const auto f0 = add(a, c), f8 = mul(sub(d, b), f28), f2 = msub(d, f29, c), f3 = sub(a, c);
-            const auto f6 = sub(nmsub(b, f26, f8), f0), f5 = madd(f3, f29, f6), f4 = sub(msub(d, f27, f8), f5);
-            const auto f1 = merge00(f0, add(b, f2)), r2 = merge00(sub(b, f2), f3), f7 = merge11(f0, f6), r4 = merge11(f5, f4);
-            store(out, add(f1, f7));
-            store(out + 8, sub(r2, r4));
-            store(out + 16, swapped(add(r2, r4)));
-            store(out + 24, swapped(sub(f1, f7)));
-            count += 50;
-        } else if (c23) {
-            const auto f1 = mul(load_integers(in + 4, unit), load(factors + 8));
-            const auto f3 = sub(f10, f1), f2 = add(f10, f1), f8 = mul(f3, f28);
-            const auto f6 = sub(nmsub(f1, f26, f8), f2), f4 = merge00(f2, madd(f1, f29, f3)), f5 = merge00(nmsub(f1, f29, f2), f3);
-            const auto r8 = msub(f3, f29, f6), r2 = merge11(f2, f6), f7 = sub(nmsub(f10, f27, f8), r8), r3 = merge11(r8, f7);
-            store(out, add(f4, r2));
-            store(out + 8, add(f5, r3));
-            store(out + 16, swapped(sub(f5, r3)));
-            store(out + 24, swapped(sub(f4, r2)));
-            count += 42 + last;
-        } else if (c1) {
-            const auto f2 = msub(f10, f28, f10), f9 = merge00(f10, f10), f3 = msub(f10, f29, f2), f5 = merge11(f10, f2);
-            const auto f6 = merge11(f3, nmsub(f10, sub(f28, f27), f3));
-            store(out, add(f9, f5));
-            store(out + 8, add(f9, f6));
-            store(out + 16, swapped(sub(f9, f6)));
-            store(out + 24, swapped(sub(f9, f5)));
-            count += 37 + last;
-        } else {
-            const auto f0 = merge00(f10, f10);
-            for (unsigned i = 0; i < 4; ++i) store(out + 8 * i, f0);
-            count += last ? 15 : 22;
-        }
+Codebook::Entry Codebook::find(std::uint32_t bits, unsigned first, unsigned last) const {
+    // The first length whose largest code is not below these bits.
+    for (auto length = first; length <= last; ++length) {
+        const auto code = bits >> (kLongest - length);
+        if (static_cast<std::int32_t>(code) > static_cast<std::int32_t>(big32(table_.data() + 68 + 4 * length))) continue;
+        const auto i = code + big32(table_.data() + 140 + 4 * length);
+        return i < kValues ? Entry{values_[i], static_cast<std::uint8_t>(length)} : Entry{};
     }
-    return count;
+    return {};
 }
 
-EZY_FMA unsigned transform_columns(const std::uint8_t* in, std::uint8_t* top, std::uint8_t* bottom, unsigned pairs,
-                                   const Constants& constants, float scale) {
-    if (!all_plain(constants, scale) || !all_plain(in, 32, 8, pairs)) return 0;
-    const auto f25 = _mm_set1_ps(constants[0]), f26 = _mm_set1_ps(constants[1]), f27 = _mm_set1_ps(constants[2]),
-               f28 = _mm_set1_ps(constants[3]), f29 = _mm_set1_ps(constants[4]), unit = _mm_set1_ps(scale);
-    for (unsigned i = 0; i < pairs; ++i, in += 8, top += 2, bottom += 2) {
-        const auto v0 = load(in), v1 = load(in + 32), v2 = load(in + 64), v3 = load(in + 96), v4 = load(in + 128), v5 = load(in + 160),
-                   v6 = load(in + 192), v7 = load(in + 224);
-        const auto e0 = add(add(v0, v4), f25), e1 = add(sub(v0, v4), f25), e2 = add(v2, v6), e3 = msub(sub(v2, v6), f29, e2);
-        const auto f0 = add(e0, e2), f3 = sub(e0, e2), f1 = add(e1, e3), f2 = sub(e1, e3);
-        const auto o0 = add(v5, v3), o1 = add(v1, v7), o2 = sub(v5, v3), o3 = sub(v1, v7);
-        const auto f7 = add(o1, o0), f8 = mul(add(o2, o3), f28);
-        const auto f6 = sub(madd(o2, f26, f8), f7), f5 = msub(sub(o1, o0), f29, f6), f4 = add(msub(o3, f27, f8), f5);
-        store_pixels(top, add(f0, f7), unit);
-        store_pixels(top + 8, add(f1, f6), unit);
-        store_pixels(top + 16, add(f2, f5), unit);
-        store_pixels(top + 24, sub(f3, f4), unit);
-        store_pixels(bottom, add(f3, f4), unit);
-        store_pixels(bottom + 8, sub(f2, f5), unit);
-        store_pixels(bottom + 16, sub(f1, f6), unit);
-        store_pixels(bottom + 24, sub(f0, f7), unit);
+bool Codebook::load(const std::uint8_t* table, const std::uint8_t* values) {
+    if (same_bytes(table, table_.data(), kTableBytes) && same_bytes(values, values_.data(), kValues)) return good_;
+    std::memcpy(table_.data(), table, kTableBytes);
+    std::memcpy(values_.data(), values, kValues);
+    good_ = true;
+    for (std::uint32_t i = 0; i < direct_.size(); ++i) {
+        const auto bits = i << (kLongest - kDirectBits), quick = i >> (kDirectBits - kShort);
+        direct_[i] = find(bits, 1, kDirectBits);
+        // The game goes by its table or by the lengths: both have to say the same.
+        const bool is_short = direct_[i].length != 0 && direct_[i].length <= kShort;
+        good_ = good_ && (table[quick] != kLong) == is_short &&
+                (!is_short || (table[quick] == direct_[i].value && table[32 + quick] == direct_[i].length));
     }
-    return 54 * (pairs - 1) + 37;
+    return good_;
 }
-#else
-unsigned transform_rows(const std::uint8_t*, const std::uint8_t*, std::uint8_t*, unsigned, const Constants&, float) { return 0; }
-unsigned transform_columns(const std::uint8_t*, std::uint8_t*, std::uint8_t*, unsigned, const Constants&, float) { return 0; }
-#endif
+
+struct BlockReader {
+    const std::uint8_t* bytes;
+    std::uint32_t place;  // in bits
+    std::uint32_t left;   // of the word being read
+    unsigned count = 0;
+    // The next bits, from the highest on, how many of them are there and where the others are.
+    std::uint64_t next = big64(bytes) << place;
+    std::uint32_t ready = 64 - place;
+    const std::uint8_t* from = bytes + 8;
+
+    void skip(std::uint32_t bits) { next <<= bits, ready -= bits, place += bits; }
+
+    // Gives the value, or 256. At least 31 bits are ready afterwards besides the code's.
+    std::uint32_t code(const Codebook& book, const Costs& costs, const Steps& steps) {
+        if (ready < 32) {
+            next |= std::uint64_t{big32(from)} << (32 - ready);
+            from += 4, ready += 32;
+        }
+        auto entry = book.direct_[next >> (64 - Codebook::kDirectBits)];
+        if (!entry.length) {
+            entry = book.find(static_cast<std::uint32_t>(next >> (64 - kLongest)), Codebook::kDirectBits + 1, kLongest);
+            if (!entry.length) return 256;
+        }
+        const std::uint32_t length = entry.length;
+        if (left - 2 < kShort - 2 && length > left) {
+            // The game looks these up with the top of the same word after them.
+            const auto word = big32(bytes + 4 * ((place + left) / 32 - 1));
+            if (book.table_[std::rotl(word, static_cast<int>(kShort - left)) & 31] != kLong) count += steps.few_known;
+        }
+        const auto cost = costs.code[left][length];
+        count += cost.instructions, left = cost.left;
+        skip(length);
+        return entry.value;
+    }
+    // The number of `size` bits after it, from 1 to 15.
+    std::uint32_t number(std::uint32_t size, const Costs& costs, unsigned negative) {
+        const auto bits = static_cast<std::uint32_t>(next >> (64 - size));
+        const auto below = static_cast<std::uint32_t>(next >> 63) - 1;  // all ones if negative
+        const auto cost = costs.number[left][size];
+        count += cost.instructions + (below & negative), left = cost.left;
+        skip(size);
+        return bits - (below & ((1u << size) - 1));
+    }
+};
+
+namespace {
+
+// If the `words` instructions at `code` are those of `hash`, where their variables are. Each game has
+// them elsewhere, so the hash leaves out their addresses: those from r2, r13 or a register of `bases`.
+bool known_code(const std::uint8_t* code, std::uint32_t words, std::uint64_t hash, std::uint32_t bases, Function& found) {
+    std::array<std::uint8_t, 0x688> same;
+    if (4 * words > same.size()) return false;
+    std::memcpy(same.data(), code, 4 * words);
+    std::array<std::int32_t, std::tuple_size_v<decltype(found.variables)>> places{};
+    std::array<std::uint32_t, places.size()> from{};
+    std::size_t variables = 0;
+    std::uint32_t upper = 0, upper_register = 0;
+    for (std::uint32_t i = 0; i < words; ++i) {
+        const auto word = big32(code + 4 * i);
+        const auto opcode = word >> 26, d = word >> 21 & 31, a = word >> 16 & 31;
+        const auto low = static_cast<std::int16_t>(word);
+        if (opcode == 15 && a == 0) {  // lis, and the addi that goes with it
+            upper = word << 16, upper_register = d;
+        } else if (opcode == 14 && a == d && d == upper_register && d) {
+            found.table = upper + static_cast<std::uint32_t>(std::int32_t{low});
+            upper_register = 0;
+        } else if (opcode >= 32 && opcode < 56 && (a == 2 || a == 13)) {
+            if (variables < places.size()) places[variables] = low, from[variables++] = a;
+        } else if (opcode < 32 || opcode >= 56 || !(bases >> a & 1)) {
+            continue;
+        }
+        same[4 * i + 2] = same[4 * i + 3] = 0;
+    }
+    if (code_hash(same.data(), words) != hash) return false;
+    for (const std::uint32_t base : {2u, 13u}) {
+        std::int32_t least = 0x8000, most = -0x8000;
+        for (std::size_t i = 0; i < variables; ++i)
+            if (from[i] == base) least = std::min(least, places[i]), most = std::max(most, places[i]);
+        if (least > most) continue;
+        (base == 2 ? found.near2 : found.near13) = {.start = least, .bytes = static_cast<std::uint32_t>(most - least) + 4};
+        for (std::size_t i = 0; i < variables; ++i)
+            if (from[i] == base) found.variables[i] = static_cast<std::uint16_t>(places[i] - least);
+    }
+    return true;
+}
+
+}  // namespace
+
+Function function_at(std::span<const std::uint8_t> ram, std::size_t at) {
+    struct Known {
+        Which which;
+        std::uint32_t first, place, second, words;  // one more instruction, to tell others apart soon
+        std::uint64_t hash;
+    };
+    // stwu r1; psq_l f10,0(r3),0,qr5 or dcbz r0,r4
+    static constexpr std::array<Known, 5> kKnown{{{Which::Transform, 0x9421FF80, 26, 0xE1435000, 0x48C / 4, 0xD4745F4C4078869E},
+                                                  {Which::LowerTransform, 0x9421FF80, 26, 0xE1435000, 0x494 / 4, 0xA869A8F6793CB500},
+                                                  {Which::Luminance, 0x9421FFE0, 5, 0x7C0027EC, 0x65C / 4, 0xF6D82688E8C42657},
+                                                  {Which::Blue, 0x9421FFE0, 4, 0x7C0027EC, 0x688 / 4, 0x7D0C1EB360E66036},
+                                                  {Which::Red, 0x9421FFE0, 4, 0x7C0027EC, 0x688 / 4, 0x1100EA602D9A8148}}};
+    if (at >= ram.size() || ram.size() - at < 4) return {};
+    const auto* code = ram.data() + at;
+    for (const auto& known : kKnown) {
+        if (big32(code) != known.first || (ram.size() - at) / 4 < known.words || big32(code + 4 * known.place) != known.second) continue;
+        Function found{.which = known.which, .at = static_cast<std::uint32_t>(at), .bytes = 4 * known.words};
+        if (known_code(code, known.words, known.hash, 0, found)) return found;
+    }
+    return {};
+}
+
+namespace {
+Loop body_at(std::span<const std::uint8_t> ram, std::size_t at) {
+    struct Known {
+        std::uint32_t bases;
+        std::uint64_t hash;
+        Loop loop;
+    };
+    // For pictures 512 and 640 wide, and for the others.
+    static const std::array<Known, 3> kKnown{{
+        {1u << 26 | 1u << 28, 0xF0DEBB16E39C9386, {.words = 96, .number = 25, .place = 24, .width = 29, .half = 31, .coefficients = 27, .pictures = 30, .counting = 5}},
+        {1u << 26 | 1u << 28, 0xE56FF4AAB7063AB5, {.words = 97, .number = 25, .place = 24, .width = 29, .half = 31, .coefficients = 27, .pictures = 30, .counting = 7}},
+        {1u << 27 | 1u << 29, 0xE9EA178F7F488D8D, {.words = 97, .number = 26, .place = 25, .width = 24, .half = 31, .coefficients = 28, .pictures = 30, .counting = 7}},
+    }};
+    // lwz r3,(r13); lwz r4,(r26 or r27); bl
+    if (at >= ram.size() || ram.size() - at < 12) return {};
+    const auto* code = ram.data() + at;
+    if (big32(code) >> 16 != 0x806D || (big32(code + 4) >> 16 != 0x809A && big32(code + 4) >> 16 != 0x809B) || big32(code + 8) >> 26 != 18) return {};
+    for (const auto& known : kKnown) {
+        auto loop = known.loop;
+        if ((ram.size() - at) / 4 < loop.words || !known_code(code, loop.words, known.hash, known.bases, loop.variables)) continue;
+        // The functions it calls, by its branches there.
+        const auto called = [&](std::uint32_t word) { return function_at(ram, at + 4 * word + static_cast<std::size_t>(static_cast<std::int32_t>(big32(code + 4 * word) << 6) >> 6 & ~3)); };
+        loop.luminance = called(2), loop.blue = called(14), loop.red = called(17);
+        loop.upper = called(29), loop.lower = called(35);
+        if (loop.luminance.which == Which::Luminance && loop.blue.which == Which::Blue && loop.red.which == Which::Red &&
+            loop.upper.which == Which::Transform && loop.lower.which == Which::LowerTransform) {
+            loop.body = static_cast<std::uint32_t>(at);
+            return loop;
+        }
+    }
+    return {};
+}
+}  // namespace
+
+Loop loop_at(std::span<const std::uint8_t> ram, std::size_t at, std::size_t& step) {
+    for (step = 0; step <= kSteps.size() && 4 * start_of(step) <= at; ++step)
+        if (const auto loop = body_at(ram, at - 4 * start_of(step)); loop.words) return loop;
+    return {};
+}
+
+unsigned read_block(Which which, Stream& stream, const std::uint8_t* bytes, const Codebook& first, const Codebook& others,
+                    const std::uint8_t* zigzag, std::uint8_t* out) {
+    static constexpr auto kFirstCosts = costs_of(kFirstCode), kLuminanceCosts = costs_of(kLuminance), kChromaCosts = costs_of(kChroma);
+    const bool luminance = which == Which::Luminance;
+    // The word may be another one than the stream has now.
+    if (stream.bit - 1 > 32 || stream.word != big32(bytes)) return 0;
+    BlockReader reader{.bytes = bytes, .place = stream.bit - 1, .left = 33 - stream.bit};
+    const auto size = reader.code(first, kFirstCosts, kFirstCode);
+    if (size > 15) return 0;
+    const auto base = static_cast<std::uint16_t>(stream.base + (size ? reader.number(size, kFirstCosts, 5) : 0));
+    std::memset(out, 0, kBlockBytes);
+    const auto put = [&](std::uint32_t place, std::uint32_t v) { out[2 * place] = static_cast<std::uint8_t>(v >> 8), out[2 * place + 1] = static_cast<std::uint8_t>(v); };
+    put(0, base);
+
+    const auto& costs = luminance ? kLuminanceCosts : kChromaCosts;
+    const auto& steps = luminance ? kLuminance : kChroma;
+    for (std::uint32_t place = 1; place < 64; ++place) {
+        const auto value = reader.code(others, costs, steps);
+        const auto bits = value & 15, run = value >> 4;
+        place += run;
+        if (bits) {
+            if (place > 63) return 0;
+            put(zigzag[place] & 63u, reader.number(bits, costs, 3));
+        } else if (run == 15) {
+            reader.count += 9;
+        } else {
+            if (value > 255) return 0;
+            reader.count += 5;  // the end of the block
+            break;
+        }
+    }
+    const auto entered = (reader.place + reader.left) / 32 - 1;
+    stream = {.word = big32(bytes + 4 * entered), .bit = 33 - reader.left, .at = stream.at + 4 * entered, .base = base};
+    // Before the first code, around its number and after the block.
+    return reader.count + 7 + 2 + (luminance ? 14 + 15 + 8 : 13 + 11 + 5);
+}
 
 }  // namespace ezy::gc::thp
